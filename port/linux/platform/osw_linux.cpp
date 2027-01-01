@@ -77,6 +77,7 @@
 #include "Audio/AudioEngine.h"
 #include "Audio/PC/GameAudioEvents.h"
 #include "Renderer/PostEffects.h"
+#include "Renderer/draw.h"
 
 // ---- osw.cpp's globals that other units read (osw.h, win.h) ----
 
@@ -2524,8 +2525,17 @@ int main(int argc, char **argv)
                 if (PortSampIsActive())
                     fprintf(stderr, "samp-boot: InitialiseGame begin\n");
                 InitialiseGame();
-                if (PortSampIsActive())
-                    fprintf(stderr, "samp-boot: InitialiseGame done\n");
+                if (PortSampIsActive()) {
+                    fprintf(stderr, "samp-boot: InitialiseGame done (clearing fade & pause)\n");
+                    CTimer::EndUserPause();
+                    CTimer::m_UserPause = false;
+                    CTimer::m_CodePause = false;
+                    CDraw::FadeValue = 0;
+                    TheCamera.SetFadeColour(0, 0, 0);
+                    TheCamera.Fade(0.0f, CCamera::FADE_IN);
+                    TheCamera.ProcessFade();
+                    gamma.setGamma(FrontEndMenuManager.m_field3c / BRIGHTNESS_GAMMA_SCALE, true);
+                }
                 gGameState = GS_PLAYING_GAME;
                 FrontEndMenuManager.m_MainMenu = false;
                 AudioEngine.InitialisePostLoading();

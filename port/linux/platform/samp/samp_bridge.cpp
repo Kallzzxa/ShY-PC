@@ -21,6 +21,7 @@
 #include "Peds/copped.h"
 #include "Peds/population.h"
 #include "Renderer/Streaming.h"
+#include "Renderer/draw.h"
 #include "Renderer/weather.h"
 #include "Vehicles/Vehicle.h"
 #include "Weapons/Weapon.h"
@@ -35,6 +36,7 @@
 static int s_sampEnabled = 0;
 static int s_sampStarted = 0;
 static int s_sentAutoSpawn = 0;
+static int s_clearedInitFade = 0;
 static int s_pendingLocalSkin = -1;
 static unsigned int s_lastSyncMs = 0;
 static char s_host[128];
@@ -410,6 +412,17 @@ extern "C" void PortSampTick(void)
     if (!s_sampStarted)
         PortSampStartConnect();
 
+    if (!s_clearedInitFade) {
+        s_clearedInitFade = 1;
+        CTimer::EndUserPause();
+        CTimer::m_UserPause = false;
+        CTimer::m_CodePause = false;
+        CDraw::FadeValue = 0;
+        TheCamera.SetFadeColour(0, 0, 0);
+        TheCamera.Fade(0.0f, CCamera::FADE_IN);
+        TheCamera.ProcessFade();
+    }
+
     SampDlState st;
     SampDlPoll(&st);
     UpdateUiBuffers(st);
@@ -519,9 +532,9 @@ extern "C" void PortSampTick(void)
         SyncRemoteVehicles();
     }
 
-    // Send local sync ~25 Hz while connected
+    // Send local sync ~25 Hz ONLY once actually spawned (prevents open.mp/JGRP unspawned-sync kick)
     unsigned int now = CTimer::GetTimeInMilliseconds();
-    if (st.connState >= SAMP_STATE_CONNECTED && now - s_lastSyncMs >= 40) {
+    if (st.connState == SAMP_STATE_SPAWNED && now - s_lastSyncMs >= 40) {
         s_lastSyncMs = now;
         int wep = ped->GetWeapon() ? (int)ped->GetWeapon()->GetWeaponType() : 0;
         CVehicle *myVeh = ped->m_pMyVehicle;

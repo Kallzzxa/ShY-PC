@@ -470,14 +470,16 @@ public class TouchControlsView extends View implements Runnable {
         steerRight.showInVehicle = true;
         steerRight.steerDir = STEER_RIGHT;
 
+        boolean isSampMode = getContext().getSharedPreferences(LauncherSettings.PREFS, android.content.Context.MODE_PRIVATE)
+                .getBoolean(LauncherSettings.KEY_SAMP_MODE, false);
         // ---- SHARED GAMEPLAY CONTROLS (camera icon + cheats) ----
-        Control cam = add("shared_cam", "CAM", PAD_BACK, -1, 0.445f, 0.082f, 0.052f, GLYPH_NONE, false, iconCam);
+        Control cam = add("shared_cam", "CAM", PAD_BACK, -1, isSampMode ? 0.625f : 0.445f, 0.082f, 0.052f, GLYPH_NONE, false, iconCam);
         cam.showOnFoot = true;
         cam.showInVehicle = true;
 
         Control cheats = add("shared_cheats", "CHEATS", -1, -1, 0.565f, 0.082f, 0.030f, GLYPH_NONE, true, null);
-        cheats.showOnFoot = true;
-        cheats.showInVehicle = true;
+        cheats.showOnFoot = !isSampMode;
+        cheats.showInVehicle = !isSampMode;
         cheats.opensCheats = true;
         cheats.pillWidthScale = 1.75f;
 

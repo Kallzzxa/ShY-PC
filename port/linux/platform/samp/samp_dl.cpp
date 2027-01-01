@@ -69,6 +69,7 @@ enum {
     RPC_ScrClientMessage = 93,
     RPC_ScrSetWorldTime = 94,
     RPC_Chat = 101,
+    RPC_ClientCheck = 103,
     RPC_RequestClass = 128,
     RPC_RequestSpawn = 129,
     RPC_ConnectionRejected = 130,
@@ -86,6 +87,7 @@ enum {
     RPC_ScrWorldVehicleAdd = 164,
     RPC_ScrWorldVehicleRemove = 165,
     RPC_ScrModelRequest = 179,
+    RPC_RequestsComplete = 184,
     RPC_ScrModelsFinished = 185,
 };
 
@@ -372,12 +374,15 @@ struct ChatEntry {
 };
 
 struct OutMsg {
-    enum Kind { CHAT, COMMAND, SPAWN, REQUEST_CLASS, DIALOG_RESPONSE, ONFOOT, INCAR } kind;
+    enum Kind { CHAT, COMMAND, SPAWN, REQUEST_CLASS, DIALOG_RESPONSE, CLIENT_CHECK, MODELS_COMPLETE, ONFOOT, INCAR } kind;
     std::string text;
     int classId = 0;
     int dialogId = 0;
     int button = 0;
     int listItem = 0;
+    uint8_t checkType = 0;
+    uint32_t checkArg = 0;
+    uint8_t checkResult = 0;
     OnFootSyncWire onfoot;
     InCarSyncWire incar;
 };
@@ -507,10 +512,8 @@ static void OnRpcInitGame(RPCParameters *p)
     self.color = 0xFFFFFFFFu;
     std::snprintf(self.name, sizeof(self.name), "%s", g_nick.c_str());
 
-    OutMsg m;
-    m.kind = OutMsg::REQUEST_CLASS;
-    m.classId = 0;
-    g_outQueue.push_back(std::move(m));
+    // Wait for 0.3.DL FinishedDownloading (185) before RequestClass(0), matching open.mp/JGRP flow.
+    // (For non-model servers, NetThreadMain sends a fallback RequestClass(0) after 2 seconds.)
 }
 
 static void OnRpcClientMessage(RPCParameters *p)
@@ -1041,17 +1044,72 @@ static void OnRpcConnectionRejected(RPCParameters *p)
     SetStatusLocked(SAMP_STATE_FAILED, "Rejected (reason " + std::to_string(reason) + ")");
 }
 
-static void OnRpcModelRequest(RPCParameters *)
+static void OnRpcClientCheck(RPCParameters *p)
 {
+    RakNet::BitStream bs(p->input, (p->numberOfBitsOfData + 7) / 8, false);
+    uint8_t nType = 0;
+    uint32_t nArg = 0;
+    uint16_t nOffset = 0, nLength = 0;
+    if (!bs.Read(nType) || !bs.Read(nArg) || !bs.Read(nOffset) || !bs.Read(nLength))
+        return;
+
+    uint32_t replyArg = nArg;
+    if (nType == 0x48) {
+        auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                      std::chrono::steady_clock::now().time_since_epoch())
+                      .count();
+        replyArg = static_cast<uint32_t>(ms);
+    }
+    fprintf(stderr, "samp-dl: ClientCheck type=0x%02x arg=%u off=%u len=%u -> reply %u\n",
+            nType, nArg, nOffset, nLength, replyArg);
+
     std::lock_guard<std::mutex> lock(g_lock);
-    g_state.modelsQueued++;
+    OutMsg m;
+    m.kind = OutMsg::CLIENT_CHECK;
+    m.checkType = nType;
+    m.checkArg = replyArg;
+    m.checkResult = 0;
+    g_outQueue.push_back(std::move(m));
+}
+
+static bool g_sentModelsComplete = false;
+static bool g_sentInitialClassReq = false;
+
+static void OnRpcModelRequest(RPCParameters *p)
+{
+    RakNet::BitStream bs(p->input, (p->numberOfBitsOfData + 7) / 8, false);
+    int32_t idx = -1, cnt = 0;
+    bs.Read(idx);
+    bs.Read(cnt);
+    std::lock_guard<std::mutex> lock(g_lock);
+    g_state.modelsQueued = (cnt > g_state.modelsQueued) ? cnt : (g_state.modelsQueued + 1);
+    if (cnt > 0 && idx + 1 >= cnt && !g_sentModelsComplete) {
+        g_sentModelsComplete = true;
+        fprintf(stderr, "samp-dl: ModelInfo complete (%d/%d), sending RPC_RequestsComplete\n", idx + 1, cnt);
+        OutMsg m;
+        m.kind = OutMsg::MODELS_COMPLETE;
+        g_outQueue.push_back(std::move(m));
+    }
 }
 
 static void OnRpcModelsFinished(RPCParameters *)
 {
     std::lock_guard<std::mutex> lock(g_lock);
     g_state.modelsReady = 1;
-    PushChatLocked("0.3.DL models list ready (" + std::to_string(g_state.modelsQueued) + ")", 0x88FF88FFu);
+    if (!g_sentModelsComplete) {
+        g_sentModelsComplete = true;
+        OutMsg m;
+        m.kind = OutMsg::MODELS_COMPLETE;
+        g_outQueue.push_back(std::move(m));
+    }
+    if (!g_sentInitialClassReq) {
+        g_sentInitialClassReq = true;
+        OutMsg rc;
+        rc.kind = OutMsg::REQUEST_CLASS;
+        rc.classId = 0;
+        g_outQueue.push_back(std::move(rc));
+    }
+    PushChatLocked("0.3.DL models ready (" + std::to_string(g_state.modelsQueued) + ")", 0x88FF88FFu);
 }
 
 static void OnPacketPlayerSync(RakNet::BitStream &bs)
@@ -1186,6 +1244,18 @@ static void ProcessOutgoing()
             WriteText8(bs, m.text.c_str());
             char rpc = static_cast<char>(RPC_DialogResponse);
             g_client->RPC(&rpc, &bs, HIGH_PRIORITY, RELIABLE_ORDERED, 0, false);
+        } else if (m.kind == OutMsg::CLIENT_CHECK) {
+            RakNet::BitStream bs;
+            bs.Write(m.checkType);
+            bs.Write(m.checkArg);
+            bs.Write(m.checkResult);
+            char rpc = static_cast<char>(RPC_ClientCheck);
+            g_client->RPC(&rpc, &bs, HIGH_PRIORITY, RELIABLE_ORDERED, 0, false);
+        } else if (m.kind == OutMsg::MODELS_COMPLETE) {
+            RakNet::BitStream bs;
+            bs.Write(true);
+            char rpc = static_cast<char>(RPC_RequestsComplete);
+            g_client->RPC(&rpc, &bs, HIGH_PRIORITY, RELIABLE_ORDERED, 0, false);
         } else if (m.kind == OutMsg::ONFOOT) {
             RakNet::BitStream bs;
             bs.Write(static_cast<uint8_t>(ID_NET_PLAYER_SYNC));
@@ -1263,6 +1333,7 @@ static void NetThreadMain()
     RegisterRpc(RPC_ScrWorldVehicleAdd, OnRpcWorldVehicleAdd);
     RegisterRpc(RPC_ScrWorldVehicleRemove, OnRpcWorldVehicleRemove);
     RegisterRpc(RPC_ConnectionRejected, OnRpcConnectionRejected);
+    RegisterRpc(RPC_ClientCheck, OnRpcClientCheck);
     RegisterRpc(RPC_ScrModelRequest, OnRpcModelRequest);
     RegisterRpc(RPC_ScrModelsFinished, OnRpcModelsFinished);
 
@@ -1357,6 +1428,8 @@ extern "C" void SampDlStart(const char *host, int port, const char *nick, const 
         g_outQueue.clear();
         g_players.clear();
         g_vehicles.clear();
+        g_sentModelsComplete = false;
+        g_sentInitialClassReq = false;
         g_host = host ? host : "";
         g_port = port > 0 ? port : 7777;
         g_nick = (nick && nick[0]) ? nick : "ShYPlayer";
