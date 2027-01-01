@@ -174,11 +174,18 @@ public class TouchControlsView extends View implements Runnable {
     private boolean lookBehindTimerArmed;
     private boolean lookBehindHeld;
 
-    // Direct touch-to-click state for pause/main menus (no D-pad/OK/BACK buttons)
+    // Direct touch navigation for pause/main menus (move cursor on touch, ENTER on 2nd tap on same item,
+    // LEFT/RIGHT on horizontal swipe for sliders/toggles).
     private int menuPointer = -1;
-    private float menuLastX, menuLastY;
-    private boolean menuMouseDown;
-    private boolean menuPendingDown;
+    private float menuDownX, menuDownY, menuLastX, menuLastY;
+    private long menuDownTime;
+    private boolean menuDragged;
+    private boolean menuHasLastTap;
+    private float menuLastTapY;
+    private boolean menuEnterPulseActive;
+    private boolean menuSidePulseActive;
+    private int menuSideKey;
+    private float menuSwipeAccX;
 
     private int leftTrigger = TRIGGER_RELEASED, rightTrigger = TRIGGER_RELEASED;
 
@@ -235,26 +242,21 @@ public class TouchControlsView extends View implements Runnable {
         }
     };
 
-    private final Runnable menuDeferredDown = new Runnable() {
+    private final Runnable menuEnterPulseRelease = new Runnable() {
         @Override
         public void run() {
-            if (menuPendingDown && menuPointer != -1 && frontend) {
-                menuPendingDown = false;
-                menuMouseDown = true;
-                SDLActivity.onNativeMouse(MotionEvent.BUTTON_PRIMARY, MotionEvent.ACTION_DOWN,
-                        menuLastX, menuLastY, false);
-            }
+            menuEnterPulseActive = false;
+            SDLActivity.onNativeKeyUp(KeyEvent.KEYCODE_ENTER);
         }
     };
 
-    private final Runnable menuDeferredUp = new Runnable() {
+    private final Runnable menuSidePulseRelease = new Runnable() {
         @Override
         public void run() {
-            if (menuMouseDown) {
-                menuMouseDown = false;
-                SDLActivity.onNativeMouse(MotionEvent.BUTTON_PRIMARY, MotionEvent.ACTION_UP,
-                        menuLastX, menuLastY, false);
-            }
+            menuSidePulseActive = false;
+            if (menuSideKey != 0)
+                SDLActivity.onNativeKeyUp(menuSideKey);
+            menuSideKey = 0;
         }
     };
 
@@ -266,7 +268,7 @@ public class TouchControlsView extends View implements Runnable {
     };
 
     /** Drawn subtly at bottom-left during gameplay so screenshots confirm this build. */
-    private static final String BUILD_TAG = "CUSTOM UI 1.2.0";
+    private static final String BUILD_TAG = "CUSTOM UI 1.2.1";
 
     public TouchControlsView(Context context, float scale, float opacity, float lookSensitivity,
                              boolean invertLookX, boolean invertLookY) {
@@ -834,6 +836,7 @@ public class TouchControlsView extends View implements Runnable {
                 resetAimToggle();
             releaseHeldInputs();
             releaseMenuTouch();
+            menuHasLastTap = false;
             frontend = menu;
             changed = true;
         }
@@ -899,51 +902,93 @@ public class TouchControlsView extends View implements Runnable {
         return true;
     }
 
+    private void triggerMenuEnter() {
+        removeCallbacks(menuEnterPulseRelease);
+        menuEnterPulseActive = true;
+        SDLActivity.onNativeKeyDown(KeyEvent.KEYCODE_ENTER);
+        postDelayed(menuEnterPulseRelease, PULSE_MS);
+    }
+
+    private void triggerMenuSideKey(int keycode) {
+        if (menuSidePulseActive) {
+            removeCallbacks(menuSidePulseRelease);
+            if (menuSideKey != 0)
+                SDLActivity.onNativeKeyUp(menuSideKey);
+        }
+        menuSideKey = keycode;
+        menuSidePulseActive = true;
+        SDLActivity.onNativeKeyDown(keycode);
+        postDelayed(menuSidePulseRelease, 70L);
+    }
+
     private void handleMenuTouch(MotionEvent event) {
         int action = event.getActionMasked();
         int idx = event.getActionIndex();
+        int w = Math.max(1, getWidth());
+        int h = Math.max(1, getHeight());
         switch (action) {
             case MotionEvent.ACTION_DOWN:
-                removeCallbacks(menuDeferredDown);
-                removeCallbacks(menuDeferredUp);
-                if (menuMouseDown) {
-                    menuMouseDown = false;
-                    SDLActivity.onNativeMouse(MotionEvent.BUTTON_PRIMARY, MotionEvent.ACTION_UP,
-                            menuLastX, menuLastY, false);
-                }
                 menuPointer = event.getPointerId(idx);
-                menuLastX = event.getX(idx);
-                menuLastY = event.getY(idx);
-                menuPendingDown = true;
+                menuDownX = menuLastX = event.getX(idx);
+                menuDownY = menuLastY = event.getY(idx);
+                menuDownTime = event.getEventTime();
+                menuDragged = false;
+                menuSwipeAccX = 0f;
+                // Immediately move PC menu cursor under finger (highlights the hovered option)
                 SDLActivity.onNativeMouse(0, MotionEvent.ACTION_MOVE, menuLastX, menuLastY, false);
-                postDelayed(menuDeferredDown, 35L);
                 break;
             case MotionEvent.ACTION_MOVE: {
                 int pIdx = event.findPointerIndex(menuPointer);
                 if (pIdx != -1) {
-                    menuLastX = event.getX(pIdx);
-                    menuLastY = event.getY(pIdx);
-                    SDLActivity.onNativeMouse(0, MotionEvent.ACTION_MOVE, menuLastX, menuLastY, false);
+                    float x = event.getX(pIdx);
+                    float y = event.getY(pIdx);
+                    float dx = x - menuLastX;
+                    menuLastX = x;
+                    menuLastY = y;
+                    float totalDx = x - menuDownX;
+                    float totalDy = y - menuDownY;
+                    if (!menuDragged && Math.hypot(totalDx, totalDy) > tapSlop())
+                        menuDragged = true;
+
+                    if (menuDragged && Math.abs(totalDx) > Math.abs(totalDy) * 1.6f) {
+                        // Horizontal swipe adjusts sliders / toggle options
+                        menuSwipeAccX += dx;
+                        float step = w * 0.065f;
+                        if (menuSwipeAccX >= step) {
+                            menuSwipeAccX -= step;
+                            triggerMenuSideKey(KeyEvent.KEYCODE_DPAD_RIGHT);
+                        } else if (menuSwipeAccX <= -step) {
+                            menuSwipeAccX += step;
+                            triggerMenuSideKey(KeyEvent.KEYCODE_DPAD_LEFT);
+                        }
+                    } else {
+                        // Vertical move highlights menu items smoothly
+                        SDLActivity.onNativeMouse(0, MotionEvent.ACTION_MOVE, x, y, false);
+                    }
                 }
                 break;
             }
             case MotionEvent.ACTION_UP:
                 if (event.getPointerId(idx) == menuPointer) {
-                    menuLastX = event.getX(idx);
-                    menuLastY = event.getY(idx);
-                    if (menuPendingDown) {
-                        removeCallbacks(menuDeferredDown);
-                        menuPendingDown = false;
-                        menuMouseDown = true;
-                        SDLActivity.onNativeMouse(MotionEvent.BUTTON_PRIMARY, MotionEvent.ACTION_DOWN,
-                                menuLastX, menuLastY, false);
-                        postDelayed(menuDeferredUp, 55L);
-                    } else if (menuMouseDown) {
-                        menuMouseDown = false;
-                        SDLActivity.onNativeMouse(MotionEvent.BUTTON_PRIMARY, MotionEvent.ACTION_UP,
-                                menuLastX, menuLastY, false);
+                    float upX = event.getX(idx);
+                    float upY = event.getY(idx);
+                    long dur = event.getEventTime() - menuDownTime;
+                    if (!menuDragged && dur < 500L) {
+                        SDLActivity.onNativeMouse(0, MotionEvent.ACTION_MOVE, upX, upY, false);
+                        float rowTolerance = h * 0.055f;
+                        if (menuHasLastTap && Math.abs(upY - menuLastTapY) <= rowTolerance) {
+                            // Second tap on the same menu item -> confirm with ENTER
+                            menuHasLastTap = false;
+                            triggerMenuEnter();
+                        } else {
+                            // First tap moves selection onto that item
+                            menuHasLastTap = true;
+                            menuLastTapY = upY;
+                        }
                     }
                     menuPointer = -1;
+                    menuDragged = false;
+                    menuSwipeAccX = 0f;
                 }
                 break;
             case MotionEvent.ACTION_CANCEL:
@@ -956,15 +1001,21 @@ public class TouchControlsView extends View implements Runnable {
     }
 
     private void releaseMenuTouch() {
-        removeCallbacks(menuDeferredDown);
-        removeCallbacks(menuDeferredUp);
-        menuPendingDown = false;
-        if (menuMouseDown) {
-            menuMouseDown = false;
-            SDLActivity.onNativeMouse(MotionEvent.BUTTON_PRIMARY, MotionEvent.ACTION_UP,
-                    menuLastX, menuLastY, false);
-        }
         menuPointer = -1;
+        menuDragged = false;
+        menuSwipeAccX = 0f;
+        if (menuEnterPulseActive) {
+            removeCallbacks(menuEnterPulseRelease);
+            menuEnterPulseActive = false;
+            SDLActivity.onNativeKeyUp(KeyEvent.KEYCODE_ENTER);
+        }
+        if (menuSidePulseActive) {
+            removeCallbacks(menuSidePulseRelease);
+            menuSidePulseActive = false;
+            if (menuSideKey != 0)
+                SDLActivity.onNativeKeyUp(menuSideKey);
+            menuSideKey = 0;
+        }
     }
 
     private boolean isWeaponIconTap(float x, float y) {
