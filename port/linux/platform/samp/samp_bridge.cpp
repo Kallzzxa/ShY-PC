@@ -1,6 +1,7 @@
 // Bridges the standalone SA-MP 0.3.DL-R1 network module (samp_dl.cpp) into ShY-PC's
 // C++98 game objects (CPlayerPed, CCamera, CClock, CWeather, CStreaming, CPopulation, CCarCtrl).
 #include "samp_bridge.h"
+#include "samp_archive.h"
 #include "samp_dl.h"
 
 #include "Control/carctrl.h"
@@ -29,6 +30,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 
 static int s_sampEnabled = 0;
 static int s_sampStarted = 0;
@@ -369,6 +371,13 @@ extern "C" void PortSampInitialise(void)
     s_sampEnabled = 1;
     memset(s_remotePeds, 0, sizeof(s_remotePeds));
     memset(s_remoteVehs, 0, sizeof(s_remoteVehs));
+
+    // Load official SA-MP 0.3.DL-R1 samp.saa archive if the user placed it in the game folder.
+    if (SampArchiveLoad("samp.saa")) {
+        mkdir(".samp_cache", 0770);
+        SampArchiveExtractFile("script.img", ".samp_cache/script.img");
+    }
+
     fprintf(stderr, "samp-bridge: enabled for %s:%d as %s (0.3.DL-R1)\n", s_host, s_port, s_nick);
 }
 

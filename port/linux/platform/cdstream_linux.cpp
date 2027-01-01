@@ -9,6 +9,7 @@
 #include "platform.h"
 
 #include "modloader.h"
+#include "samp/samp_archive.h"
 
 #include "IOP/cdstream/CdStream.h"
 
@@ -152,6 +153,8 @@ int CdStreamOpen(const char *pFilename, bool)
     // this for the archives gta.dat names
     if (const char *mod = PortModLoaderFile(pFilename))
         path = mod;
+    else if (const char *saaImg = SampArchiveImgOverride(pFilename))
+        path = saaImg;
     imageFiles[i] = open(path.c_str(), O_RDONLY);
     if (imageFiles[i] < 0)
         return 0;

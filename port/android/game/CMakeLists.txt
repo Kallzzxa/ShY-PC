@@ -217,6 +217,7 @@ target_compile_options(gtasa_raknet PRIVATE -std=gnu++14 -fPIC -O2 -w)
 
 add_library(gtasa_samp STATIC
     ${PORT_LINUX}/platform/samp/samp_dl.cpp
+    ${PORT_LINUX}/platform/samp/samp_archive.cpp
     ${PORT_LINUX}/platform/samp/SHA1.cpp)
 target_include_directories(gtasa_samp PUBLIC
     ${PORT_LINUX}/platform/samp)

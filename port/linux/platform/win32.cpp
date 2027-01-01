@@ -6,6 +6,7 @@
 
 #include "platform.h"
 #include "modloader.h"
+#include "samp/samp_archive.h"
 #include "port_semaphore.h"
 
 #include <dirent.h>
@@ -720,12 +721,19 @@ static int TextClose(void *cookie)
 FILE *gtasa_fopen(const char *name, const char *mode)
 {
     std::string path = ResolvePath(name);
-    // a read of a file the player's modloader replaces (modloader.h)
+    FILE *file = NULL;
     if (mode && mode[0] == 'r' && !strchr(mode, '+')) {
-        if (const char *mod = PortModLoaderFile(name))
+        if (const char *mod = PortModLoaderFile(name)) {
             path = mod;
+        } else {
+            uint32_t saaSize = 0;
+            const uint8_t *saaData = SampArchiveGetFile(name, &saaSize);
+            if (saaData)
+                file = fmemopen((void *)saaData, saaSize, "rb");
+        }
     }
-    FILE *file = fopen(path.c_str(), mode);
+    if (!file)
+        file = fopen(path.c_str(), mode);
     if (!file && getenv("GTASA_PORT_TRACE"))
         fprintf(stderr, "fopen: no %s (%s)\n", name, path.c_str());
     if (!file || strchr(mode, 'b') || strchr(mode, 'w') || strchr(mode, 'a') || strchr(mode, '+'))
