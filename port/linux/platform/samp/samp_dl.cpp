@@ -656,12 +656,11 @@ static void ProcessOutgoing()
 
 static void NetThreadMain()
 {
-    StringCompressor::AddReference();
+    (void)StringCompressor::Instance();
     std::string ip = ResolveHostIPv4(g_host);
     if (ip.empty()) {
         std::lock_guard<std::mutex> lock(g_lock);
         SetStatusLocked(SAMP_STATE_FAILED, "DNS failed for " + g_host);
-        StringCompressor::RemoveReference();
         g_running = false;
         return;
     }
@@ -676,7 +675,6 @@ static void NetThreadMain()
     if (!g_client) {
         std::lock_guard<std::mutex> lock(g_lock);
         SetStatusLocked(SAMP_STATE_FAILED, "Failed to create RakClient");
-        StringCompressor::RemoveReference();
         g_running = false;
         return;
     }
@@ -774,7 +772,6 @@ static void NetThreadMain()
         g_client->Disconnect(300);
     RakNetworkFactory::DestroyRakClientInterface(g_client);
     g_client = nullptr;
-    StringCompressor::RemoveReference();
     g_running = false;
 }
 
