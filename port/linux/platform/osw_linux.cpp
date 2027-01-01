@@ -43,6 +43,7 @@
 #endif
 
 #include "Core/Camera.h"
+#include "Animation/CutsceneMgr.h"
 #include "Vehicles/Vehicle.h"
 #include "win/GameState.h"
 #include "win/osw.h"
@@ -2227,6 +2228,12 @@ int main(int argc, char **argv)
                 // a conversation is waiting for D-pad right (yes) or left (no)
                 if (gGameState == GS_PLAYING_GAME && PortConversationPrompt())
                     now |= 8;
+                // actively playing (hide gameplay controls on splash/title/loading screens)
+                if (gGameState == GS_PLAYING_GAME && !CLoadingScreen::IsActive())
+                    now |= 16;
+                // cutscene active (show SKIP button and hide gameplay controls)
+                if (gGameState == GS_PLAYING_GAME && (CCutsceneMgr::ms_running || TheCamera.m_WideScreenOn))
+                    now |= 32;
                 if (now != padState) {
                     padState = now;
                     SDL_AndroidSendMessage(0x8001, now);
