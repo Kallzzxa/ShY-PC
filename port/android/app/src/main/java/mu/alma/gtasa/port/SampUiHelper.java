@@ -24,6 +24,12 @@ import android.widget.RelativeLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
 
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+
 /**
  * PC-style SA-MP 0.3.DL-R1 overlays: transparent color-coded chatbox,
  * dialogs (styles 0..5 with {RRGGBB} colors), scoreboard (TAB), GameText,
@@ -36,6 +42,7 @@ final class SampUiHelper {
         void onSendChat(String text);
         void onSendDialogResponse(int dialogId, int button, int listItem, String input);
         void onSpawn();
+        void onDownloadDone(int seq, boolean success);
     }
 
     private final Activity activity;
@@ -45,12 +52,14 @@ final class SampUiHelper {
     private TextView statusView;
     private TextView chatView;
     private TextView gameTextView;
+    private SampOverlayView overlayView;
     private AlertDialog sampDialog;
     private AlertDialog scoreDialog;
     private AlertDialog chatInputDialog;
 
     private int lastDialogSeq = -1;
     private int lastGameTextSeq = -1;
+    private int activeDownloadSeq = -1;
     private int selectedListItem = 0;
 
     private final Runnable hideGameText = new Runnable() {
@@ -68,6 +77,11 @@ final class SampUiHelper {
 
     void attach(ViewGroup root) {
         float d = activity.getResources().getDisplayMetrics().density;
+
+        // Hardware-accelerated 60 FPS overlay (nametags, 3D labels, killfeed, textdraws, 0.3.DL download banner)
+        overlayView = new SampOverlayView(activity);
+        root.addView(overlayView, new RelativeLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
         // Compact status line (top-left, under FPS counter)
         statusView = new TextView(activity);
@@ -149,6 +163,65 @@ final class SampUiHelper {
                 ViewGroup.LayoutParams.WRAP_CONTENT, (int) (28 * d)));
         b.setOnClickListener(onClick);
         return b;
+    }
+
+    void updateOverlays(String overlays, String killfeed, String textDraws, String dlStatus, String dlTaskRaw) {
+        if (overlayView != null)
+            overlayView.update(overlays, killfeed, textDraws, dlStatus);
+
+        if (dlTaskRaw != null && !dlTaskRaw.isEmpty()) {
+            String[] p = dlTaskRaw.split("\n", 3);
+            if (p.length == 3) {
+                try {
+                    final int seq = Integer.parseInt(p[0]);
+                    final String urlStr = p[1];
+                    final String destPath = p[2];
+                    if (seq != activeDownloadSeq) {
+                        activeDownloadSeq = seq;
+                        startModelDownload(seq, urlStr, destPath);
+                    }
+                } catch (NumberFormatException ignored) {
+                }
+            }
+        }
+    }
+
+    private void startModelDownload(final int seq, final String urlStr, final String destPath) {
+        new Thread(() -> {
+            boolean ok = false;
+            HttpURLConnection conn = null;
+            InputStream in = null;
+            FileOutputStream out = null;
+            try {
+                File outFile = new File(destPath);
+                if (outFile.getParentFile() != null)
+                    outFile.getParentFile().mkdirs();
+                URL url = new URL(urlStr);
+                conn = (HttpURLConnection) url.openConnection();
+                conn.setInstanceFollowRedirects(true);
+                conn.setConnectTimeout(10000);
+                conn.setReadTimeout(15000);
+                conn.setRequestProperty("User-Agent", "SA-MP/0.3.DL-R1");
+                int code = conn.getResponseCode();
+                if (code >= 200 && code < 300) {
+                    in = conn.getInputStream();
+                    out = new FileOutputStream(outFile);
+                    byte[] buf = new byte[16384];
+                    int n;
+                    while ((n = in.read(buf)) > 0)
+                        out.write(buf, 0, n);
+                    ok = outFile.length() > 0;
+                }
+            } catch (Exception ignored) {
+                ok = false;
+            } finally {
+                try { if (in != null) in.close(); } catch (Exception ignored) {}
+                try { if (out != null) out.close(); } catch (Exception ignored) {}
+                if (conn != null) conn.disconnect();
+            }
+            final boolean result = ok;
+            handler.post(() -> host.onDownloadDone(seq, result));
+        }, "samp-dl-http").start();
     }
 
     void update(String hud, String chatLinesRaw, String dialogRaw, String gameTextRaw) {
@@ -463,9 +536,9 @@ final class SampUiHelper {
         panel.setPadding((int) (14 * d), (int) (10 * d), (int) (14 * d), (int) (12 * d));
 
         TextView hdr = new TextView(activity);
-        hdr.setText("ID        Player Name");
+        hdr.setText("ID     Name                      Score   Ping");
         hdr.setTextColor(0xFFA9C4E4);
-        hdr.setTextSize(13f);
+        hdr.setTextSize(12.5f);
         hdr.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
         panel.addView(hdr);
 
@@ -475,14 +548,16 @@ final class SampUiHelper {
         if (raw != null && !raw.isEmpty()) {
             for (String line : raw.split("\n")) {
                 if (line.isEmpty()) continue;
-                String[] cols = line.split("\t", 3);
+                String[] cols = line.split("\t", 5);
                 if (cols.length < 3) continue;
                 int col = Color.WHITE;
                 try { col = 0xFF000000 | Integer.parseInt(cols[1], 16); } catch (NumberFormatException ignored) {}
+                String score = cols.length >= 4 ? cols[3] : "0";
+                String ping = cols.length >= 5 ? cols[4] : "0";
                 TextView tv = new TextView(activity);
-                tv.setText(String.format("%-6s  %s", cols[0], cols[2]));
+                tv.setText(String.format("%-5s  %-24s  %-6s  %s", cols[0], cols[2], score, ping));
                 tv.setTextColor(col);
-                tv.setTextSize(12.5f);
+                tv.setTextSize(12f);
                 tv.setTypeface(Typeface.MONOSPACE, Typeface.NORMAL);
                 tv.setPadding(0, (int) (3 * d), 0, (int) (3 * d));
                 list.addView(tv);

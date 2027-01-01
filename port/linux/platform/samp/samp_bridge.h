@@ -17,6 +17,12 @@ void PortSampDialog(char *out, int size);
 void PortSampDialogRespond(int dialogId, int button, int listItem, const char *input);
 void PortSampScoreboard(char *out, int size);
 void PortSampGameText(char *out, int size);
+void PortSampOverlays(char *out, int size);
+void PortSampDownloadTask(char *out, int size);
+void PortSampDownloadDone(int seq, int success);
+void PortSampDownloadStatus(char *out, int size);
+void PortSampKillfeed(char *out, int size);
+void PortSampTextDraws(char *out, int size);
 
 #ifdef __cplusplus
 }

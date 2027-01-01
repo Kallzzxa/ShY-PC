@@ -13,8 +13,11 @@ extern "C" {
 #define SAMP_DL_MAX_REMOTE_PLAYERS 64
 #define SAMP_DL_MAX_REMOTE_VEHICLES 128
 #define SAMP_DL_MAX_SCOREBOARD_PLAYERS 64
+#define SAMP_DL_MAX_OBJECTS 128
+#define SAMP_DL_MAX_LABELS 64
+#define SAMP_DL_MAX_TEXTDRAWS 64
+#define SAMP_DL_MAX_KILLFEED 5
 #define SAMP_DL_NAME_LEN 28
-#define SAMP_DL_MAX_EVENTS 64
 
 enum SampDlConnState {
     SAMP_STATE_OFF = 0,
@@ -39,8 +42,12 @@ typedef struct SampDlRemotePlayer {
     int health;
     int armour;
     int weapon;
+    int specialAction;
     int dirtyPos;
     char name[SAMP_DL_NAME_LEN];
+    char bubble[148];
+    uint32_t bubbleColor;
+    int bubbleActive;
 } SampDlRemotePlayer;
 
 typedef struct SampDlRemoteVehicle {
@@ -56,11 +63,49 @@ typedef struct SampDlRemoteVehicle {
     int dirtyPos;
 } SampDlRemoteVehicle;
 
+typedef struct SampDlObject {
+    int active;
+    int objectId;
+    int model;
+    float pos[3];
+    float rotDeg[3];
+    int dirty;
+} SampDlObject;
+
+typedef struct SampDlLabel {
+    int active;
+    int labelId;
+    uint32_t color;
+    float pos[3];
+    float drawDist;
+    char text[256];
+} SampDlLabel;
+
+typedef struct SampDlTextDraw {
+    int active;
+    int id;
+    float x, y;
+    float letterW, letterH;
+    uint32_t letterColor;
+    uint32_t boxColor;
+    uint8_t flags;
+    uint8_t style;
+    char text[256];
+} SampDlTextDraw;
+
+typedef struct SampDlKillEntry {
+    char killer[SAMP_DL_NAME_LEN];
+    char victim[SAMP_DL_NAME_LEN];
+    int weapon;
+    uint32_t killerColor;
+    uint32_t victimColor;
+} SampDlKillEntry;
+
 typedef struct SampDlDialog {
     int active;
     int seq;
     int dialogId;
-    int style; // 0=MSGBOX, 1=INPUT, 2=LIST, 3=PASSWORD, 4=TABLIST, 5=TABLIST_HEADERS
+    int style;
     char caption[160];
     char button1[64];
     char button2[64];
@@ -69,15 +114,28 @@ typedef struct SampDlDialog {
 
 typedef struct SampDlScoreEntry {
     int playerId;
+    int score;
+    int ping;
     uint32_t color;
     char name[SAMP_DL_NAME_LEN];
 } SampDlScoreEntry;
+
+typedef struct SampDlDownloadTask {
+    int active;
+    int seq;
+    int fileType; // 1=DFF, 2=TXD
+    uint32_t crc;
+    char url[512];
+    char destPath[512];
+} SampDlDownloadTask;
 
 typedef struct SampDlState {
     int connState;
     int playerId;
     int playerCount;
     int ping;
+    int showNameTags;
+    float nameTagDrawDist;
     char hostName[SAMP_DL_HOST_LEN];
     char statusText[SAMP_DL_STATUS_LEN];
 
@@ -130,12 +188,17 @@ typedef struct SampDlState {
     int putVehicleSeat;
     int applyRemoveVehicle;
 
-    int modelsQueued;
-    int modelsReady;
+    int modelsTotal;
+    int modelsDone;
+    int isDownloading;
+    char dlStatus[160];
 
     int chatCount;
     uint32_t chatColors[SAMP_DL_MAX_CHAT_LINES];
     char chatLines[SAMP_DL_MAX_CHAT_LINES][SAMP_DL_CHAT_LINE_LEN];
+
+    int killCount;
+    SampDlKillEntry kills[SAMP_DL_MAX_KILLFEED];
 
     char gameText[208];
     int gameTextStyle;
@@ -143,16 +206,23 @@ typedef struct SampDlState {
     int gameTextSeq;
 } SampDlState;
 
+void SampDlSetCacheDir(const char *dirPath);
 void SampDlStart(const char *host, int port, const char *nick, const char *pass);
 void SampDlStop(void);
 void SampDlPoll(SampDlState *out);
 void SampDlPollRemotePlayers(SampDlRemotePlayer *out, int maxCount, int *outCount);
 void SampDlPollRemoteVehicles(SampDlRemoteVehicle *out, int maxCount, int *outCount);
+void SampDlPollObjects(SampDlObject *out, int maxCount, int *outCount);
+void SampDlPollLabels(SampDlLabel *out, int maxCount, int *outCount);
+void SampDlPollTextDraws(SampDlTextDraw *out, int maxCount, int *outCount);
 void SampDlPollScoreboard(SampDlScoreEntry *out, int maxCount, int *outCount);
 int SampDlPollDialog(SampDlDialog *out);
+int SampDlPollDownloadTask(SampDlDownloadTask *out);
+void SampDlCompleteDownloadTask(int seq, int success);
 void SampDlSendDialogResponse(int dialogId, int button, int listItem, const char *input);
 void SampDlSendLocalOnFoot(const float pos[3], float headingRad, float health, float armour,
-                           const float vel[3], int weaponId, int specialAction);
+                           const float vel[3], int weaponId, int specialAction,
+                           uint16_t lrAnalog, uint16_t udAnalog, uint16_t wKeys);
 void SampDlSendLocalInCar(int vehicleId, const float pos[3], float headingRad, float carHealth,
                           float playerHealth, float playerArmour, const float vel[3], int weaponId);
 void SampDlSendChat(const char *text);

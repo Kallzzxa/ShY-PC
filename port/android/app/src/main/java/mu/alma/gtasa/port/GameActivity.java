@@ -62,8 +62,10 @@ public class GameActivity extends SDLActivity {
         @Override
         public void run() {
             if (sampModeActive && sampUi != null) {
+                sampUi.updateOverlays(nativeSampOverlays(), nativeSampKillfeed(),
+                        nativeSampTextDraws(), nativeSampDownloadStatus(), nativeSampDownloadTask());
                 sampUi.update(nativeSampHud(), nativeSampChatLines(), nativeSampDialog(), nativeSampGameText());
-                coopHandler.postDelayed(this, 200);
+                coopHandler.postDelayed(this, 66);
                 return;
             }
             if (coopHud != null) {
@@ -148,6 +150,11 @@ public class GameActivity extends SDLActivity {
                 @Override
                 public void onSpawn() {
                     nativeSampSpawn();
+                }
+
+                @Override
+                public void onDownloadDone(int seq, boolean success) {
+                    nativeSampDownloadDone(seq, success);
                 }
             });
             sampUi.attach(mLayout);
@@ -399,6 +406,18 @@ public class GameActivity extends SDLActivity {
     private static native String nativeSampGameText();
 
     private static native void nativeSampSpawn();
+
+    private static native String nativeSampOverlays();
+
+    private static native String nativeSampKillfeed();
+
+    private static native String nativeSampTextDraws();
+
+    private static native String nativeSampDownloadStatus();
+
+    private static native String nativeSampDownloadTask();
+
+    private static native void nativeSampDownloadDone(int seq, boolean success);
 
     private static native void nativeSampChat(String text);
 

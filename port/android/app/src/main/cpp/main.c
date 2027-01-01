@@ -30,7 +30,7 @@
 /* Bumped with build.gradle's versionName: the launcher shows the same string, so a
  * report can tell a new build from an old one at a glance. */
 #ifndef PORT_VERSION
-#define PORT_VERSION "1.5.6-samp8"
+#define PORT_VERSION "1.6.0-samp9"
 #endif
 
 /* The folder the player copies the PC game into (GateActivity checks it too). */
@@ -79,6 +79,12 @@ extern void PortSampDialog(char *out, int size);
 extern void PortSampDialogRespond(int dialogId, int button, int listItem, const char *input);
 extern void PortSampScoreboard(char *out, int size);
 extern void PortSampGameText(char *out, int size);
+extern void PortSampOverlays(char *out, int size);
+extern void PortSampDownloadStatus(char *out, int size);
+extern void PortSampDownloadTask(char *out, int size);
+extern void PortSampDownloadDone(int seq, int success);
+extern void PortSampKillfeed(char *out, int size);
+extern void PortSampTextDraws(char *out, int size);
 
 /* The co-op chat dialog has the window focus while the player types; the game
  * keeps running (platform/osw_linux.cpp's focus handler). */
@@ -276,6 +282,54 @@ JNIEXPORT void JNICALL Java_mu_alma_gtasa_port_GameActivity_nativeSampSpawn(JNIE
     (void)env;
     (void)clazz;
     PortSampSpawnNow();
+}
+
+JNIEXPORT jstring JNICALL Java_mu_alma_gtasa_port_GameActivity_nativeSampOverlays(JNIEnv *env, jclass clazz)
+{
+    char text[8192];
+    (void)clazz;
+    PortSampOverlays(text, sizeof(text));
+    return (*env)->NewStringUTF(env, text);
+}
+
+JNIEXPORT jstring JNICALL Java_mu_alma_gtasa_port_GameActivity_nativeSampDownloadStatus(JNIEnv *env, jclass clazz)
+{
+    char text[256];
+    (void)clazz;
+    PortSampDownloadStatus(text, sizeof(text));
+    return (*env)->NewStringUTF(env, text);
+}
+
+JNIEXPORT jstring JNICALL Java_mu_alma_gtasa_port_GameActivity_nativeSampDownloadTask(JNIEnv *env, jclass clazz)
+{
+    char text[1200];
+    (void)clazz;
+    PortSampDownloadTask(text, sizeof(text));
+    return (*env)->NewStringUTF(env, text);
+}
+
+JNIEXPORT void JNICALL Java_mu_alma_gtasa_port_GameActivity_nativeSampDownloadDone(JNIEnv *env, jclass clazz,
+                                                                                   jint seq, jboolean success)
+{
+    (void)env;
+    (void)clazz;
+    PortSampDownloadDone((int)seq, success ? 1 : 0);
+}
+
+JNIEXPORT jstring JNICALL Java_mu_alma_gtasa_port_GameActivity_nativeSampKillfeed(JNIEnv *env, jclass clazz)
+{
+    char text[1024];
+    (void)clazz;
+    PortSampKillfeed(text, sizeof(text));
+    return (*env)->NewStringUTF(env, text);
+}
+
+JNIEXPORT jstring JNICALL Java_mu_alma_gtasa_port_GameActivity_nativeSampTextDraws(JNIEnv *env, jclass clazz)
+{
+    char text[8192];
+    (void)clazz;
+    PortSampTextDraws(text, sizeof(text));
+    return (*env)->NewStringUTF(env, text);
 }
 
 JNIEXPORT void JNICALL Java_mu_alma_gtasa_port_GameActivity_nativeSampChat(JNIEnv *env, jclass clazz, jstring text)
