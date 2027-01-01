@@ -17,6 +17,7 @@
 #include "Peds/PedIntelligence.h"
 #include "Peds/PedType.h"
 #include "Peds/PlayerPed.h"
+#include "Peds/copped.h"
 #include "Peds/population.h"
 #include "Renderer/Streaming.h"
 #include "Renderer/weather.h"
@@ -413,7 +414,7 @@ extern "C" void PortSampTick(void)
     }
     if (st.applyInterior) {
         CGame::currArea = st.setInterior;
-        ped->m_nAreaCode = (uint8)st.setInterior;
+        ped->SetAreaCode((uint8)st.setInterior);
     }
     if (st.applyControllable) {
         if (st.controllable)
@@ -520,7 +521,7 @@ extern "C" void PortSampTick(void)
             const CVector &vp = myVeh->GetPosition();
             float p[3] = {vp.x, vp.y, vp.z};
             float vel[3] = {myVeh->m_vecMoveSpeed.x, myVeh->m_vecMoveSpeed.y, myVeh->m_vecMoveSpeed.z};
-            SampDlSendLocalInCar(srvVehId, p, myVeh->GetHeading(), myVeh->m_fHealth,
+            SampDlSendLocalInCar(srvVehId, p, myVeh->GetHeading(), myVeh->m_nHealth,
                                  ped->GetHealth(), ped->m_nArmour, vel, wep);
         } else {
             const CVector &pos = ped->GetPosition();
