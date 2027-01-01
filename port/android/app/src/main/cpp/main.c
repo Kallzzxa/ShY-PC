@@ -30,7 +30,7 @@
 /* Bumped with build.gradle's versionName: the launcher shows the same string, so a
  * report can tell a new build from an old one at a glance. */
 #ifndef PORT_VERSION
-#define PORT_VERSION "1.3.1"
+#define PORT_VERSION "1.4.0-samp1"
 #endif
 
 /* The folder the player copies the PC game into (GateActivity checks it too). */
@@ -69,6 +69,10 @@ extern void PortCheatRequest(const char *code);
  * a chat line typed in the UI. */
 extern void PortCoopChat(const char *text);
 extern void PortCoopHud(char *out, int size);
+
+/* SA-MP 0.3.DL-R1 client (platform/samp/samp_bridge.cpp). */
+extern void PortSampChat(const char *text);
+extern void PortSampHud(char *out, int size);
 
 /* The co-op chat dialog has the window focus while the player types; the game
  * keeps running (platform/osw_linux.cpp's focus handler). */
@@ -200,6 +204,29 @@ JNIEXPORT void JNICALL Java_mu_alma_gtasa_port_GameActivity_nativeCoopTyping(JNI
     (void)env;
     (void)clazz;
     PortWindowLockFocus(typing ? 1 : 0);
+}
+
+JNIEXPORT jstring JNICALL Java_mu_alma_gtasa_port_GameActivity_nativeSampHud(JNIEnv *env, jclass clazz)
+{
+    char text[1400];
+
+    (void)clazz;
+    PortSampHud(text, sizeof(text));
+    return (*env)->NewStringUTF(env, text);
+}
+
+JNIEXPORT void JNICALL Java_mu_alma_gtasa_port_GameActivity_nativeSampChat(JNIEnv *env, jclass clazz, jstring text)
+{
+    const char *chars;
+
+    (void)clazz;
+    if (!text)
+        return;
+    chars = (*env)->GetStringUTFChars(env, text, NULL);
+    if (chars) {
+        PortSampChat(chars);
+        (*env)->ReleaseStringUTFChars(env, text, chars);
+    }
 }
 
 /* ---- the game's stdout/stderr into logcat and a file --------------------- */
@@ -388,6 +415,11 @@ static void read_launcher_conf(const char *internal, char *game_dir, size_t game
     unsetenv("GTASA_PORT_COOP_PORT");
     unsetenv("GTASA_PORT_COOP_ONLINE");
     unsetenv("GTASA_PORT_COOP_ROOM");
+    unsetenv("GTASA_PORT_SAMP");
+    unsetenv("GTASA_PORT_SAMP_HOST");
+    unsetenv("GTASA_PORT_SAMP_PORT");
+    unsetenv("GTASA_PORT_SAMP_NICK");
+    unsetenv("GTASA_PORT_SAMP_PASS");
 
     snprintf(path, sizeof(path), "%s/launcher.conf", internal);
     file = fopen(path, "r");
@@ -436,6 +468,16 @@ static void read_launcher_conf(const char *internal, char *game_dir, size_t game
             setenv("GTASA_PORT_COOP_ONLINE", value, 1);
         else if (!strcmp(key, "coop_room") && *value)
             setenv("GTASA_PORT_COOP_ROOM", value, 1);
+        else if (!strcmp(key, "samp") && *value)
+            setenv("GTASA_PORT_SAMP", value, 1);
+        else if (!strcmp(key, "samp_host") && *value)
+            setenv("GTASA_PORT_SAMP_HOST", value, 1);
+        else if (!strcmp(key, "samp_port") && *value)
+            setenv("GTASA_PORT_SAMP_PORT", value, 1);
+        else if (!strcmp(key, "samp_nick") && *value)
+            setenv("GTASA_PORT_SAMP_NICK", value, 1);
+        else if (!strcmp(key, "samp_pass") && *value)
+            setenv("GTASA_PORT_SAMP_PASS", value, 1);
     }
     fclose(file);
 }

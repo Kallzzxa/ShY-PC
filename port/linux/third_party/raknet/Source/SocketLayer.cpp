@@ -1,0 +1,455 @@
+/**
+* @file
+* @brief SocketLayer class implementation 
+*
+ * This file is part of RakNet Copyright 2003 Rakkarsoft LLC and Kevin Jenkins.
+ *
+ * Usage of Raknet is subject to the appropriate licence agreement.
+ * "Shareware" Licensees with Rakkarsoft LLC are subject to the
+ * shareware license found at
+ * http://www.rakkarsoft.com/shareWareLicense.html which you agreed to
+ * upon purchase of a "Shareware license" "Commercial" Licensees with
+ * Rakkarsoft LLC are subject to the commercial license found at
+ * http://www.rakkarsoft.com/sourceCodeLicense.html which you agreed
+ * to upon purchase of a "Commercial license"
+ * Custom license users are subject to the terms therein.
+ * All other users are
+ * subject to the GNU General Public License as published by the Free
+ * Software Foundation; either version 2 of the License, or (at your
+ * option) any later version.
+ *
+ * Refer to the appropriate license agreement for distribution,
+ * modification, and warranty rights.
+*/
+#include "SocketLayer.h"
+#include "DatagramEncryption.h"
+#include "RakPeer.h"
+#include <assert.h>
+#include <thread>
+
+#include <string.h> // memset
+
+#ifdef _WIN32
+#include <process.h>
+typedef int socklen_t;
+#else
+#include <unistd.h>
+#include <fcntl.h>
+#include <poll.h>
+#define closesocket close
+#endif
+
+#ifdef _MSC_VER
+#pragma warning( push )
+#endif
+
+// The client encodes every datagram here before it is sent,
+// the server decodes every datagram here before it is processed.
+// A byte more is for the checksum
+#define DATAGRAM_BUFFER_SIZE ( MAXIMUM_MTU_SIZE + 1 )
+
+#ifdef _WIN32
+extern void __stdcall ProcessNetworkPacket( const unsigned int binaryAddress, const unsigned short port, const char *data, const int length, RakPeer *rakPeer );
+#else
+extern void ProcessNetworkPacket( const unsigned int binaryAddress, const unsigned short port, const char *data, const int length, RakPeer *rakPeer );
+#endif
+
+#ifdef _DEBUG
+#include <stdio.h>
+#endif
+
+#ifdef _MSC_VER
+#pragma warning( disable : 4100 ) // warning C4100: <variable name> : unreferenced formal parameter
+#endif
+static void PrintSocketError( const char *function )
+{
+#if defined(_WIN32) && defined(_DEBUG)
+	const DWORD error = WSAGetLastError();
+	char message[ 256 ] = "";
+	FormatMessageA( FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, NULL, error, 0, message, sizeof( message ), NULL );
+	printf( "%s failed:Error code - %u\n%s", function, ( unsigned int ) error, message );
+#endif
+}
+
+SocketLayer::SocketLayer()
+{
+#ifdef _WIN32
+	WSADATA winsockInfo;
+
+	if ( WSAStartup( MAKEWORD( 2, 2 ), &winsockInfo ) != 0 )
+	{
+		PrintSocketError( "WSAStartup" );
+	}
+#endif
+}
+
+SocketLayer* SocketLayer::Instance()
+{
+	// Not a global: in a dll that would call WSAStartup from DllMain, which can hang.
+	// WSACleanup isn't allowed there either, the system does it at exit
+	static SocketLayer instance;
+	return &instance;
+}
+
+SOCKET SocketLayer::CreateBoundSocket( unsigned short port, const char *forceHostAddress )
+{
+	SOCKET listenSocket;
+	sockaddr_in listenerSocketAddress = {};
+	int ret;
+
+	listenSocket = socket( AF_INET, SOCK_DGRAM, 0 );
+
+	if ( listenSocket == INVALID_SOCKET )
+	{
+		PrintSocketError( "socket(...)" );
+		return INVALID_SOCKET;
+	}
+
+	int sock_opt = 1;
+
+	// No SO_REUSEADDR, it lets another socket take the same port
+#ifdef _WIN32
+	if ( setsockopt( listenSocket, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, ( char * ) & sock_opt, sizeof ( sock_opt ) ) == -1 )
+	{
+		PrintSocketError( "setsockopt(SO_EXCLUSIVEADDRUSE)" );
+	}
+#endif
+
+	// This doubles the max throughput rate
+	sock_opt=1024*256;
+	setsockopt(listenSocket, SOL_SOCKET, SO_RCVBUF, ( char * ) & sock_opt, sizeof ( sock_opt ) );
+	
+	// What doesn't fit is lost: 16 KB holds only about 30 datagrams sent in a row
+	sock_opt=1024*256;
+	setsockopt(listenSocket, SOL_SOCKET, SO_SNDBUF, ( char * ) & sock_opt, sizeof ( sock_opt ) );
+
+	//Set non-blocking
+#ifdef _WIN32
+	unsigned long nonblocking = 1;
+	if ( ioctlsocket( listenSocket, FIONBIO, &nonblocking ) != 0 )
+	{
+		assert( 0 );
+		closesocket( listenSocket );
+		return INVALID_SOCKET;
+	}
+#else
+	if ( fcntl( listenSocket, F_SETFL, O_NONBLOCK ) != 0 )
+	{
+		assert( 0 );
+		closesocket( listenSocket );
+		return INVALID_SOCKET;
+	}
+#endif
+
+	// Set broadcast capable
+	sock_opt=1;
+	if ( setsockopt( listenSocket, SOL_SOCKET, SO_BROADCAST, ( char * ) & sock_opt, sizeof( sock_opt ) ) == -1 )
+	{
+		PrintSocketError( "setsockopt(SO_BROADCAST)" );
+	}
+
+	// Listen on our designated Port#
+	listenerSocketAddress.sin_port = htons( port );
+
+	// Fill in the rest of the address structure
+	listenerSocketAddress.sin_family = AF_INET;
+
+	if (forceHostAddress && forceHostAddress[0])
+	{
+		listenerSocketAddress.sin_addr.s_addr = inet_addr( forceHostAddress );
+		if ( listenerSocketAddress.sin_addr.s_addr == INADDR_NONE )
+		{
+			// Linux would bind it as the broadcast address and nothing would arrive
+			closesocket( listenSocket );
+			return INVALID_SOCKET;
+		}
+	}
+	else
+	{
+		listenerSocketAddress.sin_addr.s_addr = INADDR_ANY;
+	}	
+
+	// bind our name to the socket
+	ret = bind( listenSocket, ( struct sockaddr * ) & listenerSocketAddress, sizeof( struct sockaddr ) );
+
+	if ( ret == SOCKET_ERROR )
+	{
+		PrintSocketError( "bind(...)" );
+
+		closesocket( listenSocket );
+		return INVALID_SOCKET;
+	}
+
+	return listenSocket;
+}
+
+const char* SocketLayer::DomainNameToIP( const char *domainName )
+{
+	static thread_local char ip[ INET_ADDRSTRLEN ];
+	addrinfo hints, *addresses;
+
+	memset( &hints, 0, sizeof( hints ) );
+	hints.ai_family = AF_INET;
+	hints.ai_socktype = SOCK_DGRAM;
+
+	if ( getaddrinfo( domainName, 0, &hints, &addresses ) != 0 )
+		return 0;
+
+	const char *result = inet_ntop( AF_INET, &( ( sockaddr_in* ) addresses->ai_addr )->sin_addr, ip, sizeof( ip ) );
+	freeaddrinfo( addresses );
+	return result;
+}
+
+#ifdef SAMPSRV
+// Queries are answered in the server code.
+int ProcessQueryPacket(unsigned int binaryAddress, unsigned short port, char *data, int length, SOCKET s);
+#endif
+
+int SocketLayer::RecvFrom( const SOCKET s, RakPeer *rakPeer )
+{
+	int len;
+	char data[ MAXIMUM_MTU_SIZE + 1 ];
+	sockaddr_in sa;
+
+	socklen_t len2 = sizeof( struct sockaddr_in );
+	sa.sin_family = AF_INET;
+
+#ifdef _DEBUG
+	data[ 0 ] = 0;
+	len = 0;
+	sa.sin_addr.s_addr = 0;
+#endif
+
+	if ( s == INVALID_SOCKET )
+	{
+		return SOCKET_ERROR;
+	}
+
+	len = recvfrom( s, data, sizeof( data ), 0, ( sockaddr* ) & sa, &len2 );
+
+	// Only windows reports an oversized datagram, the others cut it
+	if ( len > MAXIMUM_MTU_SIZE )
+	{
+		return 1;
+	}
+
+	if ( len != SOCKET_ERROR )
+	{
+		unsigned short portnum;
+		portnum = ntohs( sa.sin_port );
+		// An empty datagram is skipped, not an error
+		if ( len > 0 )
+		{
+#ifdef SAMPSRV
+			// Query packets are not encoded
+			if ( ProcessQueryPacket( sa.sin_addr.s_addr, portnum, (char*)data, len, s ) )
+				return 1;
+
+			unsigned char decryptBuffer[ DATAGRAM_BUFFER_SIZE ];
+			if ( !DecodeDatagram( decryptBuffer, data, &len, rakPeer->GetInternalID().port ) )
+			{
+				return 1;
+			}
+
+			ProcessNetworkPacket( sa.sin_addr.s_addr, portnum, (char*)decryptBuffer, len, rakPeer );
+#else
+			ProcessNetworkPacket( sa.sin_addr.s_addr, portnum, data, len, rakPeer );
+#endif
+		}
+
+
+		return 1;
+	}
+	else
+	{
+#ifdef _WIN32
+		// Port unreachable or an oversized datagram, there may be more to read
+		int socketError = WSAGetLastError();
+		if ( socketError == WSAECONNRESET || socketError == WSAEMSGSIZE )
+			return 1;
+
+		if ( socketError != WSAEWOULDBLOCK && socketError != WSAEINTR )
+		{
+			PrintSocketError( "recvfrom" );
+		}
+#endif
+	}
+
+	return 0; // no data
+}
+
+SOCKET SocketLayer::CreateWakeSocket( void )
+{
+	SOCKET wakeSocket = CreateBoundSocket( 0, "127.0.0.1" );
+	if ( wakeSocket == INVALID_SOCKET )
+		return INVALID_SOCKET;
+
+	sockaddr_in sa;
+	socklen_t len = sizeof( sa );
+	// Connected to itself it gets nothing from others
+	if ( getsockname( wakeSocket, ( sockaddr* ) & sa, &len ) != 0 || connect( wakeSocket, ( sockaddr* ) & sa, len ) != 0 )
+	{
+		closesocket( wakeSocket );
+		return INVALID_SOCKET;
+	}
+
+	return wakeSocket;
+}
+
+void SocketLayer::Wake( const SOCKET wakeSocket )
+{
+	const char c = 0;
+	if ( wakeSocket != INVALID_SOCKET )
+		send( wakeSocket, &c, sizeof( c ), 0 );
+}
+
+void SocketLayer::WaitForData( const SOCKET s, const SOCKET wakeSocket, int ms )
+{
+#ifdef _WIN32
+	fd_set readSet;
+	FD_ZERO( &readSet );
+	FD_SET( s, &readSet );
+	if ( wakeSocket != INVALID_SOCKET )
+		FD_SET( wakeSocket, &readSet );
+	timeval timeout;
+	timeout.tv_sec = ms / 1000;
+	timeout.tv_usec = ( ms % 1000 ) * 1000;
+
+	const bool failed = select( 0, &readSet, 0, 0, &timeout ) == SOCKET_ERROR;
+	const bool woken = failed == false && wakeSocket != INVALID_SOCKET && FD_ISSET( wakeSocket, &readSet );
+#else
+	// An fd_set has no room for a descriptor over 1023. A negative one is skipped
+	pollfd sockets[ 2 ] = { { s, POLLIN, 0 }, { wakeSocket, POLLIN, 0 } };
+
+	const bool failed = poll( sockets, 2, ms ) == SOCKET_ERROR;
+	const bool woken = failed == false && sockets[ 1 ].revents != 0;
+#endif
+
+	if ( failed )
+	{
+		std::this_thread::sleep_for( std::chrono::milliseconds( ms ) );
+		return;
+	}
+
+	if ( woken )
+	{
+		char c[ 8 ];
+		while ( recv( wakeSocket, c, sizeof( c ), 0 ) > 0 )
+			;
+	}
+}
+
+#ifdef _MSC_VER
+#pragma warning( disable : 4702 ) // warning C4702: unreachable code
+#endif
+int SocketLayer::SendTo( SOCKET s, const char *data, int length, unsigned int binaryAddress, unsigned short port )
+{
+	if ( s == INVALID_SOCKET || length <= 0 )
+	{
+		return -1;
+	}
+
+	int len;
+	sockaddr_in sa = {};
+	sa.sin_port = htons( port );
+	sa.sin_addr.s_addr = binaryAddress;
+	sa.sin_family = AF_INET;
+
+#ifndef SAMPSRV
+	// Every datagram goes out encoded
+	unsigned char encryptBuffer[ DATAGRAM_BUFFER_SIZE ];
+	if ( length >= DATAGRAM_BUFFER_SIZE )
+		return -1;
+	EncodeDatagram( encryptBuffer, data, &length, port );
+
+	len = sendto( s, (const char *) encryptBuffer, length, 0, ( const sockaddr* ) & sa, sizeof( struct sockaddr_in ) );
+#else
+	// The server sends its datagrams as they are
+	len = sendto( s, data, length, 0, ( const sockaddr* ) & sa, sizeof( struct sockaddr_in ) );
+#endif
+
+	if ( len != SOCKET_ERROR )
+		return 0;
+
+#if defined(_WIN32)
+
+	DWORD dwIOError = WSAGetLastError();
+
+	if ( dwIOError == WSAECONNRESET )
+	{
+#if defined(_DEBUG)
+		printf( "A previous send operation resulted in an ICMP Port Unreachable message.\n" );
+#endif
+
+	}
+	else if ( dwIOError != WSAEWOULDBLOCK )
+	{
+		PrintSocketError( "sendto" );
+	}
+
+	return dwIOError;
+#endif
+
+	return 1; // error
+}
+
+void SocketLayer::GetMyIP( char ipList[ 10 ][ 16 ] )
+{
+	char ac[ 80 ];
+
+	if ( gethostname( ac, sizeof( ac ) ) == SOCKET_ERROR )
+	{
+		PrintSocketError( "gethostname" );
+		return ;
+	}
+
+	addrinfo hints, *addresses;
+
+	memset( &hints, 0, sizeof( hints ) );
+	hints.ai_family = AF_INET;
+	hints.ai_socktype = SOCK_DGRAM;
+
+	if ( getaddrinfo( ac, 0, &hints, &addresses ) != 0 )
+		return ;
+
+	int i = 0;
+	for ( addrinfo *address = addresses; address != 0 && i < 10; address = address->ai_next, ++i )
+		inet_ntop( AF_INET, &( ( sockaddr_in* ) address->ai_addr )->sin_addr, ipList[ i ], sizeof( ipList[ i ] ) );
+
+	freeaddrinfo( addresses );
+}
+
+unsigned int SocketLayer::GetMyAddress( void )
+{
+	unsigned int binaryAddress = htonl( INADDR_LOOPBACK );
+	SOCKET s = socket( AF_INET, SOCK_DGRAM, 0 );
+	if ( s == INVALID_SOCKET )
+		return binaryAddress;
+
+	// Nothing is sent here, the system only picks the address to send from. The other one is reserved for examples
+	sockaddr_in sa;
+	socklen_t len = sizeof( sa );
+	memset( &sa, 0, sizeof( sa ) );
+	sa.sin_family = AF_INET;
+	sa.sin_port = htons( 9 );
+	sa.sin_addr.s_addr = inet_addr( "192.0.2.1" );
+	if ( connect( s, ( sockaddr* ) & sa, sizeof( sa ) ) == 0 && getsockname( s, ( sockaddr* ) & sa, &len ) == 0 )
+		binaryAddress = sa.sin_addr.s_addr;
+
+	closesocket( s );
+	return binaryAddress;
+}
+
+unsigned short SocketLayer::GetLocalPort ( SOCKET s )
+{
+	sockaddr_in sa;
+	socklen_t len = sizeof(sa);
+	if (getsockname(s, (sockaddr*)&sa, &len)!=0)
+		return 0;
+	return ntohs(sa.sin_port);
+}
+
+
+#ifdef _MSC_VER
+#pragma warning( pop )
+#endif

@@ -81,6 +81,8 @@ public class GateActivity extends Activity {
     private SliderRow scaleRow, opacityRow, lookRow;
     private Spinner coopModeSpinner;
     private EditText coopNameField, coopAddrField, coopPortField, coopRoomField;
+    private Switch sampModeSwitch;
+    private EditText sampNickField, sampHostField, sampPortField, sampPassField;
 
     private final List<int[]> resolutions = new ArrayList<int[]>();
     private final List<String> resolutionLabels = new ArrayList<String>();
@@ -397,6 +399,57 @@ public class GateActivity extends Activity {
         invertYSwitch = new Switch(this);
         invertYSwitch.setChecked(prefs.getBoolean(LauncherSettings.KEY_LOOK_INVERT_Y, false));
         addRow(root, "Invert camera up/down", invertYSwitch, false);
+
+        // SA-MP 0.3.DL-R1 (Stage 1: RakNet + handshake + core RPCs + chat/status HUD)
+        addSection(root, "SA-MP 0.3.DL-R1 (EXPERIMENTAL)");
+        sampModeSwitch = new Switch(this);
+        sampModeSwitch.setChecked(prefs.getBoolean(LauncherSettings.KEY_SAMP_MODE, false));
+        addRow(root, "Enable SA-MP 0.3.DL-R1", sampModeSwitch, false);
+
+        sampNickField = new EditText(this);
+        sampNickField.setSingleLine(true);
+        sampNickField.setInputType(InputType.TYPE_CLASS_TEXT);
+        sampNickField.setText(prefs.getString(LauncherSettings.KEY_SAMP_NICK,
+                LauncherSettings.DEFAULT_SAMP_NICK));
+        sampNickField.setTextColor(0xFFE8ECEE);
+        sampNickField.setHintTextColor(0xFF6B747A);
+        sampNickField.setHint("Player_Name");
+        addRow(root, "Nickname", sampNickField, true);
+
+        sampHostField = new EditText(this);
+        sampHostField.setSingleLine(true);
+        sampHostField.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+        sampHostField.setText(prefs.getString(LauncherSettings.KEY_SAMP_HOST, ""));
+        sampHostField.setTextColor(0xFFE8ECEE);
+        sampHostField.setHintTextColor(0xFF6B747A);
+        sampHostField.setHint("Server IP or hostname");
+        addRow(root, "Server host", sampHostField, true);
+
+        sampPortField = new EditText(this);
+        sampPortField.setSingleLine(true);
+        sampPortField.setInputType(InputType.TYPE_CLASS_NUMBER);
+        sampPortField.setText(String.valueOf(prefs.getInt(LauncherSettings.KEY_SAMP_PORT,
+                LauncherSettings.DEFAULT_SAMP_PORT)));
+        sampPortField.setTextColor(0xFFE8ECEE);
+        sampPortField.setHintTextColor(0xFF6B747A);
+        sampPortField.setHint("7777");
+        addRow(root, "Port", sampPortField, true);
+
+        sampPassField = new EditText(this);
+        sampPassField.setSingleLine(true);
+        sampPassField.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        sampPassField.setText(prefs.getString(LauncherSettings.KEY_SAMP_PASS, ""));
+        sampPassField.setTextColor(0xFFE8ECEE);
+        sampPassField.setHintTextColor(0xFF6B747A);
+        sampPassField.setHint("Optional server password");
+        addRow(root, "Password", sampPassField, true);
+
+        TextView sampNote = text(
+                "Stage 1 SA-MP 0.3.DL-R1 client (ReSAMP / 1therealcloud RakNet): handshake, ClientJoin, "
+                        + "core world/player RPCs, on-foot sync, and live chat/status overlay.",
+                12, 0xFF7D878D, false);
+        sampNote.setPadding(0, dp(2), 0, dp(4));
+        root.addView(sampNote);
 
         // private LAN co-op: experimental, two players, freeroam. The game itself
         // keeps running single-player and the other phone is shown as a second
@@ -794,6 +847,11 @@ public class GateActivity extends Activity {
                 .putString(LauncherSettings.KEY_COOP_ADDR, coopAddrField.getText().toString().trim())
                 .putInt(LauncherSettings.KEY_COOP_PORT, coopPort())
                 .putString(LauncherSettings.KEY_COOP_ROOM, coopRoomField.getText().toString().trim())
+                .putBoolean(LauncherSettings.KEY_SAMP_MODE, sampModeSwitch != null && sampModeSwitch.isChecked())
+                .putString(LauncherSettings.KEY_SAMP_NICK, sampNickField != null ? sampNickField.getText().toString().trim() : LauncherSettings.DEFAULT_SAMP_NICK)
+                .putString(LauncherSettings.KEY_SAMP_HOST, sampHostField != null ? sampHostField.getText().toString().trim() : "")
+                .putInt(LauncherSettings.KEY_SAMP_PORT, sampPort())
+                .putString(LauncherSettings.KEY_SAMP_PASS, sampPassField != null ? sampPassField.getText().toString() : "")
                 .apply();
     }
 
@@ -831,6 +889,19 @@ public class GateActivity extends Activity {
             // fall through to the default
         }
         return LauncherSettings.DEFAULT_COOP_PORT;
+    }
+
+    private int sampPort() {
+        if (sampPortField == null)
+            return LauncherSettings.DEFAULT_SAMP_PORT;
+        try {
+            int port = Integer.parseInt(sampPortField.getText().toString().trim());
+            if (port > 0 && port < 65536)
+                return port;
+        } catch (NumberFormatException ignored) {
+            // fall through to the default
+        }
+        return LauncherSettings.DEFAULT_SAMP_PORT;
     }
 
     /** launcher.conf is line based: a break in a name or address would add a key. */
@@ -882,6 +953,12 @@ public class GateActivity extends Activity {
         out.append("coop_addr=").append(oneLine(coopAddrField.getText().toString().trim())).append('\n');
         out.append("coop_room=").append(oneLine(coopRoomField.getText().toString().trim())).append('\n');
         out.append("coop_port=").append(coopPort()).append('\n');
+        boolean sampOn = sampModeSwitch != null && sampModeSwitch.isChecked();
+        out.append("samp=").append(sampOn ? 1 : 0).append('\n');
+        out.append("samp_nick=").append(oneLine(sampNickField != null ? sampNickField.getText().toString().trim() : LauncherSettings.DEFAULT_SAMP_NICK)).append('\n');
+        out.append("samp_host=").append(oneLine(sampHostField != null ? sampHostField.getText().toString().trim() : "")).append('\n');
+        out.append("samp_port=").append(sampPort()).append('\n');
+        out.append("samp_pass=").append(oneLine(sampPassField != null ? sampPassField.getText().toString() : "")).append('\n');
         try {
             FileWriter writer = new FileWriter(new File(getFilesDir(), "launcher.conf"));
             writer.write(out.toString());

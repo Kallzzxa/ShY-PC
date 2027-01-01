@@ -12,6 +12,7 @@
 #include "asi_loader.h"
 #include "cleo.h"
 #include "coop.h"
+#include "samp/samp_bridge.h"
 #include "limits.h"
 #include "modloader.h"
 
@@ -2167,6 +2168,9 @@ int main(int argc, char **argv)
     // The private LAN co-op (platform/coop.cpp): reads the launcher's coop
     // settings and opens its socket. Off unless the launcher asked for it.
     PortCoopInitialise();
+
+    // SA-MP 0.3.DL-R1 client (platform/samp/samp_bridge.cpp): off unless enabled in launcher.
+    PortSampInitialise();
 
     {
         // on a stack of its own, as a crash may be the stack's

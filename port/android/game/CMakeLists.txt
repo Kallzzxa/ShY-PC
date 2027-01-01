@@ -169,6 +169,7 @@ set(PLATFORM_GAME_SOURCES
     ${PORT_LINUX}/platform/osw_linux.cpp
     ${PORT_LINUX}/platform/cdstream_linux.cpp
     ${PORT_LINUX}/platform/aliases.cpp
+    ${PORT_LINUX}/platform/samp/samp_bridge.cpp
     ${WINDOW_SOURCE}
     ${RENDER_SOURCE}
     ${REPO_ROOT}/port/android/audio/usertracks_minimp3.cpp)
@@ -194,7 +195,7 @@ set(PLATFORM_SOURCES
 
 add_library(gtasa_platform OBJECT ${PLATFORM_SOURCES})
 target_link_libraries(gtasa_platform PRIVATE gtasa_port_flags SDL2::SDL2 openal)
-target_include_directories(gtasa_platform PRIVATE ${REPO_ROOT}/src/Game ${REPO_ROOT}/src/RenderWare)
+target_include_directories(gtasa_platform PRIVATE ${REPO_ROOT}/src/Game ${REPO_ROOT}/src/RenderWare ${PORT_LINUX}/platform/samp)
 foreach(source ${PLATFORM_GAME_SOURCES})
     set_property(SOURCE ${source} APPEND PROPERTY COMPILE_OPTIONS ${GAME_CXX_OPTIONS})
 endforeach()
@@ -205,6 +206,24 @@ target_include_directories(gtasa_platform PRIVATE ${REPO_ROOT}/port/android/thir
 set_property(SOURCE ${PORT_LINUX}/platform/diagnostics.cpp APPEND PROPERTY COMPILE_DEFINITIONS GTASA_PORT_SDL2)
 set_property(SOURCE ${PORT_LINUX}/stubs/render_null.cpp APPEND PROPERTY COMPILE_DEFINITIONS GTASA_PORT_GLES2)
 
+# ---- SA-MP 0.3.DL-R1 (isolated C++14 static libraries from ReSAMP/raknet) -
+
+file(GLOB RAKNET_SOURCES CONFIGURE_DEPENDS
+     ${PORT_LINUX}/third_party/raknet/Source/*.cpp)
+add_library(gtasa_raknet STATIC ${RAKNET_SOURCES})
+target_include_directories(gtasa_raknet PUBLIC
+    ${PORT_LINUX}/third_party/raknet/Include)
+target_compile_options(gtasa_raknet PRIVATE -std=gnu++14 -fPIC -O2 -w)
+
+add_library(gtasa_samp STATIC
+    ${PORT_LINUX}/platform/samp/samp_dl.cpp
+    ${PORT_LINUX}/platform/samp/SHA1.cpp)
+target_include_directories(gtasa_samp PUBLIC
+    ${PORT_LINUX}/platform/samp)
+target_link_libraries(gtasa_samp PUBLIC gtasa_raknet)
+target_compile_definitions(gtasa_samp PRIVATE SHA1_LITTLE_ENDIAN)
+target_compile_options(gtasa_samp PRIVATE -std=gnu++14 -fPIC -O2 -Wno-unused-parameter)
+
 set(GTASA_CORE_OBJECTS
     $<TARGET_OBJECTS:gtasa_game>
     $<TARGET_OBJECTS:gtasa_renderware>
@@ -212,3 +231,4 @@ set(GTASA_CORE_OBJECTS
     $<TARGET_OBJECTS:gtasa_renderer>
     $<TARGET_OBJECTS:gtasa_platform>
     PARENT_SCOPE)
+set(GTASA_SAMP_LIBS gtasa_samp gtasa_raknet PARENT_SCOPE)

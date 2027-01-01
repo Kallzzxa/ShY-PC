@@ -35,6 +35,7 @@ public class GameActivity extends SDLActivity {
     private TouchControlsView controls;
     private TextView fpsView;
     private TextView coopHud;
+    private boolean sampModeActive;
     private AlertDialog coopChatDialog;
     private AlertDialog missionDialog;
     private boolean missionDialogAnswered;
@@ -60,7 +61,7 @@ public class GameActivity extends SDLActivity {
         @Override
         public void run() {
             if (coopHud != null) {
-                String text = nativeCoopHud();
+                String text = sampModeActive ? nativeSampHud() : nativeCoopHud();
                 if (text == null)
                     text = "";
                 if (!text.contentEquals(coopHud.getText()))
@@ -119,11 +120,10 @@ public class GameActivity extends SDLActivity {
             mLayout.addView(fpsView, params);
         }
 
-        // The private co-op's status and chat. The launcher's coop mode decides
-        // whether it is there at all; the game itself reports through
-        // PortCoopHud (platform/coop.cpp), polled while it runs.
-        if (mLayout != null && !"off".equals(prefs.getString(LauncherSettings.KEY_COOP_MODE,
-                LauncherSettings.DEFAULT_COOP_MODE)))
+        // SA-MP 0.3.DL-R1 or private co-op status and chat overlay.
+        sampModeActive = prefs.getBoolean(LauncherSettings.KEY_SAMP_MODE, false);
+        if (mLayout != null && (sampModeActive || !"off".equals(prefs.getString(LauncherSettings.KEY_COOP_MODE,
+                LauncherSettings.DEFAULT_COOP_MODE))))
             buildCoopOverlay();
     }
 
@@ -191,12 +191,16 @@ public class GameActivity extends SDLActivity {
         nativeCoopTyping(true);
 
         coopChatDialog = new AlertDialog.Builder(this)
-                .setTitle("Co-op chat")
+                .setTitle(sampModeActive ? "SA-MP Chat / Command" : "Co-op chat")
                 .setView(input)
                 .setPositiveButton("Send", (dialog, which) -> {
                     String text = input.getText().toString().trim();
-                    if (!text.isEmpty())
-                        nativeCoopChat(text);
+                    if (!text.isEmpty()) {
+                        if (sampModeActive)
+                            nativeSampChat(text);
+                        else
+                            nativeCoopChat(text);
+                    }
                 })
                 .setNegativeButton("Cancel", null)
                 .create();
@@ -344,6 +348,10 @@ public class GameActivity extends SDLActivity {
     private static native void nativeCoopChat(String text);
 
     private static native void nativeCoopTyping(boolean typing);
+
+    private static native String nativeSampHud();
+
+    private static native void nativeSampChat(String text);
 
     @Override
     public void onWindowFocusChanged(boolean hasFocus) {

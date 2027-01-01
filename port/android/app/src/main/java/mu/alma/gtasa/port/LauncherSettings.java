@@ -22,12 +22,19 @@ final class LauncherSettings {
     static final String KEY_COOP_ADDR = "coop_addr";
     static final String KEY_COOP_PORT = "coop_port";
     static final String KEY_COOP_ROOM = "coop_room";
+    static final String KEY_SAMP_MODE = "samp_mode";
+    static final String KEY_SAMP_HOST = "samp_host";
+    static final String KEY_SAMP_PORT = "samp_port";
+    static final String KEY_SAMP_NICK = "samp_nick";
+    static final String KEY_SAMP_PASS = "samp_pass";
 
     static final String DEFAULT_DIR = "/storage/emulated/0/Android/data/com.sampmobile.shy";
     static final String DEFAULT_SHADOWS = "low";
     static final String DEFAULT_COOP_MODE = "off";
     static final String DEFAULT_COOP_NAME = "Player";
     static final int DEFAULT_COOP_PORT = 7777;
+    static final String DEFAULT_SAMP_NICK = "ShYPlayer";
+    static final int DEFAULT_SAMP_PORT = 7777;
     static final String RENDERER = "gles2";
 
     private LauncherSettings() {

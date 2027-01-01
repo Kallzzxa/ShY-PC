@@ -1,0 +1,292 @@
+/// \file
+/// \brief \b [Internal] Datagram reliable, ordered, unordered and sequenced sends.  Flow control.  Message splitting, reassembly, and coalescence.
+///
+/// This file is part of RakNet Copyright 2003 Kevin Jenkins.
+///
+/// Usage of RakNet is subject to the appropriate license agreement.
+/// Creative Commons Licensees are subject to the
+/// license found at
+/// http://creativecommons.org/licenses/by-nc/2.5/
+/// Single application licensees are subject to the license found at
+/// http://www.rakkarsoft.com/SingleApplicationLicense.html
+/// Custom license users are subject to the terms therein.
+/// GPL license users are subject to the GNU General Public
+/// License as published by the Free
+/// Software Foundation; either version 2 of the License, or (at your
+/// option) any later version.
+
+#ifndef __RELIABILITY_LAYER_H
+#define __RELIABILITY_LAYER_H
+
+#include "SocketLayer.h"
+#include "BitStream.h"
+#include "InternalPacket.h"
+#include "RakNetStatistics.h"
+#include "RangeList.h"
+#include <atomic>
+#include <deque>
+#include <map>
+#include <mutex>
+#include <vector>
+
+class PluginInterface;
+
+/// Sizeof an UDP header in byte
+#define UDP_HEADER_SIZE 28
+
+/// Number of ordered streams available. You can use up to 32 ordered streams
+#define NUMBER_OF_ORDERED_STREAMS 32 // 2^5
+
+#include "BitStream.h"
+
+struct SplitPacketChannel
+{
+	RakNetTimeNS lastUpdateTime;
+	std::map<SplitPacketIndexType, InternalPacket*> splitPacketList;
+};
+
+/// Datagram reliable, ordered, unordered and sequenced sends.  Flow control.  Message splitting, reassembly, and coalescence.
+class ReliabilityLayer
+{
+public:
+
+	/// Constructor
+	ReliabilityLayer();
+
+	/// Destructor
+	~ReliabilityLayer();
+
+	/// Resets the layer for reuse
+	void Reset( bool resetVariables );
+
+	/// Set the time, in MS, to use before considering ourselves disconnected after not being able to deliver a reliable packet
+	/// Default time is 10,000 or 10 seconds in release and 30,000 or 30 seconds in debug.
+	/// \param[in] time Time, in MS
+	void SetTimeoutTime( RakNetTime time );
+
+	/// Returns the value passed to SetTimeoutTime. or the default if it was never called
+	/// \param[out] the value passed to SetTimeoutTime
+	RakNetTime GetTimeoutTime(void);
+
+	/// Packets are read directly from the socket layer and skip the reliability layer because unconnected players do not use the reliability layer
+	/// This function takes packet data after a player has been confirmed as connected.
+	/// \param[in] buffer The socket data
+	/// \param[in] length The length of the socket data
+	/// \param[in] playerId The player that this data is from
+	/// \param[in] messageHandlerList A list of registered plugins
+	/// \param[in] MTUSize maximum datagram size
+	/// \retval true Success
+	/// \retval false Modified packet
+	bool HandleSocketReceiveFromConnectedPlayer( const char *buffer, int length, PlayerID playerId, std::vector<PluginInterface*> &messageHandlerList, int MTUSize, bool *protocolViolation );
+
+	/// This allocates bytes and writes a user-level message to those bytes.
+	/// \param[out] data The message
+	/// \return Returns number of BITS put into the buffer
+	int Receive( unsigned char**data );
+
+	/// Puts data on the send queue
+	/// \param[in] data The data to send
+	/// \param[in] numberOfBitsToSend The length of \a data in bits
+	/// \param[in] priority The priority level for the send
+	/// \param[in] reliability The reliability type for the send
+	/// \param[in] orderingChannel 0 to 31.  Specifies what channel to use, for relational ordering and sequencing of packets.
+	/// \param[in] makeDataCopy If true \a data will be copied.  Otherwise, only a pointer will be stored.
+	/// \param[in] MTUSize maximum datagram size
+	/// \param[in] currentTime Current time, as per RakNet::GetTime()
+	/// \return True or false for success or failure.
+	bool Send( char *data, int numberOfBitsToSend, PacketPriority priority, PacketReliability reliability, unsigned char orderingChannel, bool makeDataCopy, int MTUSize, RakNetTimeNS currentTime );
+
+	/// Call once per game cycle.  Handles internal lists and actually does the send.
+	/// \param[in] s the communication  end point
+	/// \param[in] playerId The Unique Player Identifier who shouldhave sent some packets
+	/// \param[in] MTUSize maximum datagram size
+	/// \param[in] time current system time
+	/// \param[in] messageHandlerList A list of registered plugins
+	void Update(  SOCKET s, PlayerID playerId, int MTUSize, RakNetTimeNS time, std::vector<PluginInterface*> &messageHandlerList );
+
+	/// Were you ever unable to deliver a packet despite retries?
+	/// \return true means the connection has been lost.  Otherwise not.
+	bool IsDeadConnection( void ) const;
+
+	/// Sets the ping, which is used by the reliability layer to determine how long to wait for resends.  Mostly for flow control.
+	/// \param[in] The ping time.
+	void SetPing( RakNetTime i );
+
+	/// Get Statistics
+	/// \return A pointer to a static struct, filled out with current statistical information.
+	RakNetStatisticsStruct * const GetStatistics( bool includeResendListDataSize );
+
+	/// Copy of the statistics for the user thread, at most 100 ms old
+	void GetStatisticsSnapshot( RakNetStatisticsStruct *output );
+
+	///Are we waiting for any data to be sent out or be processed by the player?
+	bool IsDataWaiting(void);
+	bool AreAcksWaiting(void);
+
+	// Set outgoing lag and packet loss properties
+	void ApplyNetworkSimulator( double _maxSendBPS, RakNetTime _minExtraPing, RakNetTime _extraPingVariance );
+
+	void SetSplitMessageProgressInterval(int interval);
+	void SetUnreliableTimeout(RakNetTime timeoutMS);
+
+private:
+
+	/// Generates a datagram (coalesced packets)
+	/// \param[out] output The resulting BitStream
+	/// \param[in] Current MTU size
+	/// \param[in] time Current time
+	/// \param[in] playerId Who we are sending to
+	/// \param[in] messageHandlerList A list of registered plugins
+	void GenerateDatagram( RakNet::BitStream *output, int MTUSize, RakNetTimeNS time, PlayerID playerId, std::vector<PluginInterface*> &messageHandlerList );
+
+	/// Send the contents of a bitstream to the socket
+	/// \param[in] s The socket used for sending data
+	/// \param[in] playerId The address and port to send to
+	/// \param[in] bitStream The data to send.
+	void SendBitStream( SOCKET s, PlayerID playerId, RakNet::BitStream *bitStream );
+
+	///Parse an internalPacket and create a bitstream to represent this dataReturns number of bits used
+	int WriteToBitStreamFromInternalPacket( RakNet::BitStream *bitStream, const InternalPacket *const internalPacket );
+
+	/// Parse a bitstream and create an internal packet to represent this data
+	InternalPacket* CreateInternalPacketFromBitStream( RakNet::BitStream *bitStream, RakNetTimeNS time );
+
+	/// Does what the function name says
+	unsigned RemovePacketFromResendListAndDeleteOlderReliableSequenced( const MessageNumberType messageNumber, RakNetTimeNS time );
+
+	/// Keep the average time to an ack and how much it varies
+	/// \param[in] delay How long the last one took
+	void UpdateAckDelay( RakNetTimeNS delay );
+
+	/// How long to wait for an ack before the message is most likely lost, in microseconds
+	RakNetTimeNS LikelyLostTime( void ) const;
+
+	/// Resend sooner what was sent before a datagram that got through
+	/// \param[in] packetNumber The last datagram known to have got through
+	void ResendSkippedMessages( unsigned packetNumber );
+
+	/// Put a message before the ones that are resent later than it
+	/// \param[in] index Where it is in the queue now
+	void MoveUpInResendQueue( size_t index );
+
+	/// Acknowledge receipt of the packet with the specified messageNumber
+	void SendAcknowledgementPacket( const MessageNumberType messageNumber, RakNetTimeNS time );
+
+	/// Parse an internalPacket and figure out how many header bits would be written.  Returns that number
+	int GetBitStreamHeaderLength( const InternalPacket *const internalPacket );
+
+	/// Returns true if newPacketOrderingIndex is older than the waitingForPacketOrderingIndex
+	bool IsOlderOrderedPacket( OrderingIndexType newPacketOrderingIndex, OrderingIndexType waitingForPacketOrderingIndex );
+
+	/// Split the passed packet into chunks under MTU_SIZE bytes (including headers) and save those new chunks
+	void SplitPacket( InternalPacket *internalPacket, int MTUSize );
+
+	/// Insert a packet into the split packet list
+	void InsertIntoSplitPacketList( InternalPacket * internalPacket, RakNetTimeNS time );
+
+	/// Take all split chunks with the specified splitPacketId and try to reconstruct a packet. If we can, allocate and return it.  Otherwise return 0
+	InternalPacket * BuildPacketFromSplitPacketList( SplitPacketIdType splitPacketId, RakNetTimeNS time );
+
+	/// Free the parts of a split packet
+	void FreeSplitPackets( SplitPacketChannel &channel );
+
+	/// Delete any unreliable split packets that have long since expired
+	void DeleteOldUnreliableSplitPackets( RakNetTimeNS time );
+
+	/// Creates a copy of the specified internal packet with data copied from the original starting at dataByteOffset for dataByteLength bytes.
+	/// Does not copy any split data parameters as that information is always generated does not have any reason to be copied
+	InternalPacket * CreateInternalPacketCopy( InternalPacket *original, int dataByteOffset, int dataByteLength, RakNetTimeNS time );
+
+	/// Add the internal packet to the ordering list in order based on order index
+	void AddToOrderingList( InternalPacket * internalPacket );
+
+	/// Inserts a packet into the resend list in order
+	void InsertPacketIntoResendList( InternalPacket *internalPacket, RakNetTimeNS time, bool firstResend );
+
+	/// Memory handling
+	void FreeMemory( void );
+
+	// Initialize the variables
+	void InitializeVariables( void );
+
+	// Make it so we don't do resends within a minimum threshold of time
+	void UpdateNextActionTime(void);
+
+	/// How many elements are waiting to be resent?
+	unsigned int GetResendListDataSize(void) const;
+
+	/// Ordered packets waiting for the ones before them, by the ordering channel and index
+	std::map<unsigned char, std::map<OrderingIndexType, InternalPacket*> > orderingList;
+	std::deque<InternalPacket*> outputQueue;
+	DataStructures::RangeList<MessageNumberType> acknowlegements;
+	RakNetTimeNS nextAckTime;
+	std::atomic<int> splitMessageProgressInterval;
+	std::atomic<RakNetTimeNS> unreliableTimeout;
+	
+	std::map<MessageNumberType, InternalPacket*> resendList;
+	std::deque<InternalPacket*> resendQueue;
+	
+	std::deque<InternalPacket*> sendPacketSet[ NUMBER_OF_PRIORITIES ];
+	std::map<SplitPacketIdType, SplitPacketChannel> splitPacketChannelList;
+	MessageNumberType messageNumber;
+	RakNetTimeNS lastAckTime;
+	RakNet::BitStream updateBitStream;
+	OrderingIndexType waitingForOrderedPacketWriteIndex[ NUMBER_OF_ORDERED_STREAMS ], waitingForSequencedPacketWriteIndex[ NUMBER_OF_ORDERED_STREAMS ];
+
+	// STUFF TO NOT MUTEX HERE (called from non-conflicting threads, or value is not important)
+	OrderingIndexType waitingForOrderedPacketReadIndex[ NUMBER_OF_ORDERED_STREAMS ], waitingForSequencedPacketReadIndex[ NUMBER_OF_ORDERED_STREAMS ];
+	bool deadConnection;
+	RakNetTime ping;
+	double ackDelay, ackDelayVariance; // In microseconds, only used by the network thread
+	SplitPacketIdType splitPacketId;
+	std::atomic<RakNetTime> timeoutTime; // How long to wait in MS before timing someone out
+	RakNetStatisticsStruct statistics, statisticsSnapshot;
+	std::mutex statisticsSnapshotMutex;
+	RakNetTimeNS nextStatisticsSnapshotTime;
+	void UpdateStatisticsSnapshot( void );
+	unsigned int reliabilitySizeInBits;
+
+	/// Memory-efficient receivedPackets algorithm:
+	/// receivedPacketsBaseIndex is the packet number we are expecting
+	/// Everything under receivedPacketsBaseIndex is a packet we already got
+	/// Everything over receivedPacketsBaseIndex is stored in hasReceivedPacketQueue
+	/// It stores the time to stop waiting for a particular packet number, where the packet number is receivedPacketsBaseIndex + the index into the queue
+	/// If 0, we got got that packet.  Otherwise, the time to give up waiting for that packet.
+	/// If we get a packet number where (receivedPacketsBaseIndex-packetNumber) is less than half the range of receivedPacketsBaseIndex then it is a duplicate
+	/// Otherwise, it is a duplicate packet (and ignore it).
+	std::deque<RakNetTimeNS> hasReceivedPacketQueue;
+	MessageNumberType receivedPacketsBaseIndex;
+	bool resetReceivedPackets;
+
+	RakNetTimeNS lastUpdateTime;
+
+	RakNetTimeNS histogramEndTime, histogramStartTime;
+	unsigned histogramReceiveMarker;
+	int noPacketlossIncreaseCount;
+	unsigned histogramPlossCount, histogramAckCount;
+	double lowBandwidth, highBandwidth, currentBandwidth; // In bits per second
+	double availableBandwidth;
+	bool continuousSend;
+
+	unsigned sendPacketCount, receivePacketCount;
+	RakNetTimeNS ackTimeIncrement;
+
+#ifndef _RELEASE
+	struct DataAndTime
+	{
+		char data[ MAXIMUM_MTU_SIZE ];
+		int length;
+		RakNetTimeNS sendTime;
+	};
+	std::vector<DataAndTime*> delayList;
+
+	// Internet simulator
+	double maxSendBPS;
+	RakNetTime minExtraPing, extraPingVariance;
+#endif
+
+	// This has to be a member because it's not threadsafe when I removed the mutexes
+	InternalPacketPool internalPacketPool;
+};
+
+#endif

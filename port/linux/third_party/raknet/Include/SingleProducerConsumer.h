@@ -1,0 +1,221 @@
+/// \file
+/// \brief \b [Internal] Passes queued data between threads using a circular buffer with read and write pointers
+///
+/// This file is part of RakNet Copyright 2003 Kevin Jenkins.
+///
+/// Usage of RakNet is subject to the appropriate license agreement.
+/// Creative Commons Licensees are subject to the
+/// license found at
+/// http://creativecommons.org/licenses/by-nc/2.5/
+/// Single application licensees are subject to the license found at
+/// http://www.rakkarsoft.com/SingleApplicationLicense.html
+/// Custom license users are subject to the terms therein.
+/// GPL license users are subject to the GNU General Public
+/// License as published by the Free
+/// Software Foundation; either version 2 of the License, or (at your
+/// option) any later version.
+
+#ifndef __SINGLE_PRODUCER_CONSUMER_H
+#define __SINGLE_PRODUCER_CONSUMER_H
+
+#include <assert.h>
+#include <atomic>
+
+static const int MINIMUM_LIST_SIZE=8;
+
+#include "Export.h"
+
+/// The namespace DataStructures was only added to avoid compiler errors for commonly named data structures
+/// As these data structures are stand-alone, you can use them outside of RakNet for your own projects if you wish.
+namespace DataStructures
+{
+	/// \brief A single producer consumer implementation without critical sections.
+	template <class SingleProducerConsumerType>
+	class RAK_DLL_EXPORT SingleProducerConsumer
+	{
+	public:
+		/// Constructor
+		SingleProducerConsumer();
+
+		/// Destructor
+		~SingleProducerConsumer();
+
+		/// WriteLock must be immediately followed by WriteUnlock.  These two functions must be called in the same thread.
+		/// \return A pointer to a block of data you can write to.
+		SingleProducerConsumerType* WriteLock(void);
+
+		/// Call when you are done writing to a block of memory returned by WriteLock()
+		void WriteUnlock(void);
+
+		/// ReadLock must be immediately followed by ReadUnlock. These two functions must be called in the same thread.
+		/// \retval 0 No data is availble to read
+		/// \retval Non-zero The data previously written to, in another thread, by WriteLock followed by WriteUnlock.
+		SingleProducerConsumerType* ReadLock(void);
+
+		// Cancelling locks cancels all locks back up to the data passed.  So if you lock twice and cancel using the first lock, the second lock is ignored
+		/// param[in] Which ReadLock() to cancel.
+		void CancelReadLock(SingleProducerConsumerType* cancelToLocation);
+
+		/// Signals that we are done reading the the data from the least recent call of ReadLock.
+		/// At this point that pointer is no longer valid, and should no longer be read.
+		void ReadUnlock(void);
+
+		/// Clear is not thread-safe and none of the lock or unlock functions should be called while it is running.
+		void Clear(void);
+
+	private:
+		struct DataPlusPtr
+		{
+			SingleProducerConsumerType object;
+
+			// Ready to read is so we can use an equality boolean comparison, in case the writePointer var is trashed while context switching.
+			// atomic: gcc's volatile doesn't order the object's writes against the flag like msvc's does
+			std::atomic<bool> readyToRead{false};
+			volatile DataPlusPtr *next;
+		};
+		volatile DataPlusPtr *readAheadPointer;
+		volatile DataPlusPtr *writeAheadPointer;
+		std::atomic<volatile DataPlusPtr *> readPointer;
+		std::atomic<volatile DataPlusPtr *> writePointer;
+	};
+
+	template <class SingleProducerConsumerType>
+		SingleProducerConsumer<SingleProducerConsumerType>::SingleProducerConsumer()
+	{
+		// Preallocate
+		readPointer = new DataPlusPtr;
+		writePointer=readPointer.load();
+		readPointer.load()->next = new DataPlusPtr;
+		int listSize;
+#ifdef _DEBUG
+		assert(MINIMUM_LIST_SIZE>=3);
+#endif
+		for (listSize=2; listSize < MINIMUM_LIST_SIZE; listSize++)
+		{
+			readPointer=readPointer.load()->next;
+			readPointer.load()->next = new DataPlusPtr;
+		}
+		readPointer.load()->next->next=writePointer.load(); // last to next = start
+		readPointer=writePointer.load();
+		readAheadPointer=readPointer.load();
+		writeAheadPointer=writePointer.load();
+	}
+
+	template <class SingleProducerConsumerType>
+		SingleProducerConsumer<SingleProducerConsumerType>::~SingleProducerConsumer()
+	{
+		volatile DataPlusPtr *next;
+		readPointer=writeAheadPointer->next;
+		while (readPointer.load()!=writeAheadPointer)
+		{
+			next=readPointer.load()->next;
+			delete (DataPlusPtr*) readPointer.load();
+			readPointer=next;
+		}
+		delete (DataPlusPtr*) readPointer.load();
+	}
+
+	template <class SingleProducerConsumerType>
+		SingleProducerConsumerType* SingleProducerConsumer<SingleProducerConsumerType>::WriteLock( void )
+	{
+		if (writeAheadPointer->next==readPointer.load() ||
+			writeAheadPointer->next->readyToRead.load(std::memory_order_acquire))
+		{
+			volatile DataPlusPtr *originalNext=writeAheadPointer->next;
+			writeAheadPointer->next=new DataPlusPtr;
+			assert(writeAheadPointer->next);
+			writeAheadPointer->next->next=originalNext;
+		}
+
+		volatile DataPlusPtr *last;
+		last=writeAheadPointer;
+		writeAheadPointer=writeAheadPointer->next;
+
+		return (SingleProducerConsumerType*) last;
+	}
+
+	template <class SingleProducerConsumerType>
+		void SingleProducerConsumer<SingleProducerConsumerType>::WriteUnlock( void )
+	{
+#ifdef _DEBUG
+		assert(writePointer.load()->next!=readPointer.load());
+		assert(writePointer.load()!=writeAheadPointer);
+#endif
+
+		// User is done with the data, allow send by updating the write pointer
+		writePointer.load()->readyToRead.store(true, std::memory_order_release);
+		writePointer=writePointer.load()->next;
+	}
+
+	template <class SingleProducerConsumerType>
+		SingleProducerConsumerType* SingleProducerConsumer<SingleProducerConsumerType>::ReadLock( void )
+	{
+			if (readAheadPointer==writePointer.load() ||
+				!readAheadPointer->readyToRead.load(std::memory_order_acquire))
+			{
+				return 0;
+			}
+
+			volatile DataPlusPtr *last;
+			last=readAheadPointer;
+			readAheadPointer=readAheadPointer->next;
+			return (SingleProducerConsumerType*)last;
+	}
+
+	template <class SingleProducerConsumerType>
+		void SingleProducerConsumer<SingleProducerConsumerType>::CancelReadLock( SingleProducerConsumerType* cancelToLocation )
+	{
+#ifdef _DEBUG
+		assert(readPointer.load()!=writePointer.load());
+#endif
+		readAheadPointer=(DataPlusPtr *)cancelToLocation;
+	}
+
+	template <class SingleProducerConsumerType>
+		void SingleProducerConsumer<SingleProducerConsumerType>::ReadUnlock( void )
+	{
+#ifdef _DEBUG
+		assert(readAheadPointer!=readPointer.load()); // If hits, then called ReadUnlock before ReadLock
+		assert(readPointer.load()!=writePointer.load()); // If hits, then called ReadUnlock when Read returns 0
+#endif
+		// Taken before the block is allowed to be written, a writer may insert after it at once
+		volatile DataPlusPtr *next=readPointer.load()->next;
+
+		// Allow writes to this memory block
+		readPointer.load()->readyToRead.store(false, std::memory_order_release);
+		readPointer=next;
+	}
+
+	template <class SingleProducerConsumerType>
+		void SingleProducerConsumer<SingleProducerConsumerType>::Clear( void )
+	{
+		// Shrink the list down to MINIMUM_LIST_SIZE elements
+		volatile DataPlusPtr *next;
+		writePointer=readPointer.load()->next;
+
+		int listSize=1;
+		next=readPointer.load()->next;
+		while (next!=readPointer.load())
+		{
+			listSize++;
+			next=next->next;
+		}
+
+		while (listSize-- > MINIMUM_LIST_SIZE)
+		{
+			next=writePointer.load()->next;
+#ifdef _DEBUG
+			assert(writePointer.load()!=readPointer.load());
+#endif
+			delete (DataPlusPtr*) writePointer.load();
+			writePointer=next;
+		}
+
+		readPointer.load()->next=writePointer.load();
+		writePointer=readPointer.load();
+		readAheadPointer=readPointer.load();
+		writeAheadPointer=writePointer.load();
+	}
+}
+
+#endif

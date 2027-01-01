@@ -1,0 +1,2114 @@
+/// \file
+///
+/// This file is part of RakNet Copyright 2003 Kevin Jenkins.
+///
+/// Usage of RakNet is subject to the appropriate license agreement.
+/// Creative Commons Licensees are subject to the
+/// license found at
+/// http://creativecommons.org/licenses/by-nc/2.5/
+/// Single application licensees are subject to the license found at
+/// http://www.rakkarsoft.com/SingleApplicationLicense.html
+/// Custom license users are subject to the terms therein.
+/// GPL license users are subject to the GNU General Public
+/// License as published by the Free
+/// Software Foundation; either version 2 of the License, or (at your
+/// option) any later version.
+
+#include "ReliabilityLayer.h"
+#include "SocketLayer.h"
+#include "PluginInterface.h"
+#include "PacketEnumerations.h"
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+#ifndef _RELEASE
+#include <random>
+
+// For the network simulator, each network thread has its own
+static thread_local std::mt19937 simulatorRandom;
+#endif
+
+#ifdef SAMPSRV
+// The server's flood limits and player timeout (server.cfg
+// messageholelimit, messageslimit, ackslimit, playertimeout) and its log function
+// live in the server code.
+int GetMessageHoleLimit();
+int GetMessagesLimit();
+int GetAcksLimit();
+int GetPlayerTimeout();
+void logprintf(char* format, ...);
+#endif
+
+// alloca
+#ifdef _WIN32
+#include <malloc.h>
+#else
+#include <stdlib.h>
+#endif
+
+static const float PACKETLOSS_TOLERANCE=.02f; // What percentile packetloss we are willing to accept as background noise.
+static const double MINIMUM_SEND_BPS=144400.0; // Won't go below this send rate
+static const double STARTING_SEND_BPS=512000.0; // What send rate to start at.
+static const float PING_MULTIPLIER_TO_RESEND=3.0; // So internet ping variation doesn't cause needless resends
+static const RakNetTime MIN_PING_TO_RESEND=30; // So system timer changes and CPU lag don't send needless resends
+static const RakNetTimeNS TIME_TO_NEW_SAMPLE=500000; // How many ns to wait before starting a new sample.  This way buffers have time to overflow or relax at the new send rate, if they are indeed going to overflow.
+static const RakNetTimeNS MAX_TIME_TO_SAMPLE=250000; // How many ns to sample the connection before deciding on a course of action(increase or decrease throughput). You must be at full send rate the whole time
+#ifndef SAMPSRV
+static const unsigned MAX_HOLES_KEPT=16384; // Half of the numbers that aren't taken for old ones
+#endif
+
+#ifdef _MSC_VER
+#pragma warning( push )
+#endif
+
+#ifdef _WIN32
+	//#define _DEBUG_LOGGER
+	#ifdef _DEBUG_LOGGER
+	#include <windows.h>
+	#endif
+#endif
+
+//-------------------------------------------------------------------------------------------------------
+// Constructor
+//-------------------------------------------------------------------------------------------------------
+ReliabilityLayer::ReliabilityLayer() : updateBitStream( DEFAULT_MTU_SIZE )   // preallocate the update bitstream so we can avoid a lot of reallocs at runtime
+{
+#ifdef _DEBUG
+	// Wait longer to disconnect in debug so I don't get disconnected while tracing
+	timeoutTime=30000;
+#elif defined(SAMPSRV)
+	// server.cfg playertimeout
+	timeoutTime=GetPlayerTimeout();
+#else
+	timeoutTime=10000;
+#endif
+
+#ifndef _RELEASE
+	maxSendBPS=minExtraPing=extraPingVariance=0;
+#endif
+
+	InitializeVariables();
+}
+
+//-------------------------------------------------------------------------------------------------------
+// Destructor
+//-------------------------------------------------------------------------------------------------------
+ReliabilityLayer::~ReliabilityLayer()
+{
+	FreeMemory();
+}
+
+//-------------------------------------------------------------------------------------------------------
+// Resets the layer for reuse
+//-------------------------------------------------------------------------------------------------------
+void ReliabilityLayer::Reset( bool resetVariables )
+{
+	FreeMemory(); // Call Reset from a single thread
+	if (resetVariables)
+		InitializeVariables();
+}
+
+//-------------------------------------------------------------------------------------------------------
+// Set the time, in MS, to use before considering ourselves disconnected after not being able to deliver a reliable packet
+//-------------------------------------------------------------------------------------------------------
+void ReliabilityLayer::SetTimeoutTime( RakNetTime time )
+{
+	timeoutTime=time;
+}
+
+//-------------------------------------------------------------------------------------------------------
+// Returns the value passed to SetTimeoutTime. or the default if it was never called
+//-------------------------------------------------------------------------------------------------------
+RakNetTime ReliabilityLayer::GetTimeoutTime(void)
+{
+	return timeoutTime;
+}
+
+//-------------------------------------------------------------------------------------------------------
+// Initialize the variables
+//-------------------------------------------------------------------------------------------------------
+void ReliabilityLayer::InitializeVariables( void )
+{
+	memset( waitingForOrderedPacketReadIndex, 0, NUMBER_OF_ORDERED_STREAMS * sizeof(OrderingIndexType));
+	memset( waitingForSequencedPacketReadIndex, 0, NUMBER_OF_ORDERED_STREAMS * sizeof(OrderingIndexType) );
+	memset( waitingForOrderedPacketWriteIndex, 0, NUMBER_OF_ORDERED_STREAMS * sizeof(OrderingIndexType) );
+	memset( waitingForSequencedPacketWriteIndex, 0, NUMBER_OF_ORDERED_STREAMS * sizeof(OrderingIndexType) );
+	memset( &statistics, 0, sizeof( statistics ) );
+	statistics.connectionStartTime = RakNet::GetTime();
+	statistics.messagesSampleTime = RakNet::GetTime();
+	statistics.messagesThisSecond = 0;
+	statistics.messagesPerSecond = 0;
+	statistics.acksSampleTime = RakNet::GetTime();
+	statistics.acksThisSecond = 0;
+	statistics.acksPerSecond = 0;
+	nextStatisticsSnapshotTime = 0;
+	statisticsSnapshotMutex.lock();
+	statisticsSnapshot = statistics;
+	statisticsSnapshotMutex.unlock();
+	reliabilitySizeInBits = 4;
+	splitPacketId = 0;
+	messageNumber = 0;
+	availableBandwidth=0;
+	lastUpdateTime= RakNet::GetTimeNS();
+	currentBandwidth=STARTING_SEND_BPS;
+
+	deadConnection = false;
+	lastAckTime = 0;
+	ackDelay = ackDelayVariance = 0;
+
+	lowBandwidth=STARTING_SEND_BPS;
+	histogramStartTime=lastUpdateTime+TIME_TO_NEW_SAMPLE+ping*2*1000;
+	histogramEndTime=histogramStartTime+MAX_TIME_TO_SAMPLE;
+
+	highBandwidth=0;
+	histogramPlossCount=0;
+	histogramAckCount=0;
+	continuousSend=false;
+	histogramReceiveMarker=0;
+	noPacketlossIncreaseCount=0;
+	nextAckTime=statistics.connectionStartTime;
+
+	receivedPacketsBaseIndex=0;
+	resetReceivedPackets=true;
+	sendPacketCount=receivePacketCount=0;
+	SetPing( 1000 );
+}
+
+//-------------------------------------------------------------------------------------------------------
+// Frees all allocated memory
+//-------------------------------------------------------------------------------------------------------
+void ReliabilityLayer::FreeMemory( void )
+{
+	unsigned i,j;
+	InternalPacket *internalPacket;
+
+	for (auto &channel : splitPacketChannelList)
+		FreeSplitPackets(channel.second);
+	splitPacketChannelList.clear();
+	statistics.messagesWaitingForReassembly = 0;
+
+	while ( outputQueue.size() > 0 )
+	{
+		internalPacket = outputQueue.front();
+		outputQueue.pop_front();
+		delete [] internalPacket->data;
+		internalPacketPool.ReleasePointer( internalPacket );
+	}
+
+	outputQueue.clear();
+
+	for (auto &channel : orderingList)
+	{
+		for (auto &waiting : channel.second)
+		{
+			delete [] waiting.second->data;
+			internalPacketPool.ReleasePointer( waiting.second );
+		}
+	}
+	orderingList.clear();
+
+	resendList.clear();
+	while ( resendQueue.size() )
+	{
+		// The resend Queue can have NULL pointer holes.  This is so we can deallocate blocks without having to compress the array
+		internalPacket = resendQueue.front();
+		resendQueue.pop_front();
+
+		if ( internalPacket )
+		{
+			delete [] internalPacket->data;
+			internalPacketPool.ReleasePointer( internalPacket );
+		}
+	}
+	resendQueue.clear();
+
+
+	for ( i = 0; i < NUMBER_OF_PRIORITIES; i++ )
+	{
+		j = 0;
+		for ( ; j < sendPacketSet[ i ].size(); j++ )
+		{
+		delete [] ( sendPacketSet[ i ] ) [ j ]->data;
+		internalPacketPool.ReleasePointer( ( sendPacketSet[ i ] ) [ j ] );
+		}
+
+		sendPacketSet[ i ].clear();
+	}
+
+#ifndef _RELEASE
+	for (unsigned i = 0; i < delayList.size(); i++ )
+		delete delayList[ i ];
+	delayList.clear();
+#endif
+
+	internalPacketPool.ClearPool();
+
+	acknowlegements.Clear();
+}
+
+//-------------------------------------------------------------------------------------------------------
+// Packets are read directly from the socket layer and skip the reliability
+//layer  because unconnected players do not use the reliability layer
+// This function takes packet data after a player has been confirmed as
+//connected.  The game should not use that data directly
+// because some data is used internally, such as packet acknowledgement and
+//split packets
+//-------------------------------------------------------------------------------------------------------
+bool ReliabilityLayer::HandleSocketReceiveFromConnectedPlayer( const char *buffer, int length, PlayerID playerId, std::vector<PluginInterface*> &messageHandlerList, int MTUSize, bool *protocolViolation )
+{
+#ifdef _DEBUG
+	assert( !( length <= 0 || buffer == 0 ) );
+#endif
+
+	*protocolViolation = false;
+
+
+	if ( length <= 1 || buffer == 0 )   // Length of 1 is a connection request resend that we just ignore
+		return true;
+
+	RakNetTimeNS time;
+	MessageNumberType holeCount;
+	unsigned i;
+	unsigned ackedHistogramCounter;
+	bool hasAcks=false;
+	bool anyMessageAcked=false;
+	unsigned lastAckedPacketNumber=0;
+
+#ifdef SAMPSRV
+	const int messageHoleLimit = GetMessageHoleLimit();
+	const int messagesLimit = GetMessagesLimit();
+	const int acksLimit = GetAcksLimit();
+#endif
+    const RakNetTime receiveTime = RakNet::GetTime();
+
+	statistics.bitsReceived += length * 8;
+	statistics.packetsReceived++;
+
+	RakNet::BitStream socketData( (unsigned char*) buffer, length, false ); // Convert the incoming data to a bitstream for easy parsing
+	time = RakNet::GetTimeNS();
+
+	DataStructures::RangeList<MessageNumberType> incomingAcks;
+	socketData.Read(hasAcks);
+	if (hasAcks)
+	{
+		MessageNumberType messageNumber;
+		if (incomingAcks.Deserialize(&socketData)==false)
+			return false;
+		for (i=0; i<incomingAcks.ranges.size();i++)
+		{
+			if (incomingAcks.ranges[i].minIndex>incomingAcks.ranges[i].maxIndex)
+			{
+				assert(incomingAcks.ranges[i].minIndex<=incomingAcks.ranges[i].maxIndex);
+				return false;
+			}
+
+#ifdef SAMPSRV
+			if (incomingAcks.ranges[i].maxIndex - incomingAcks.ranges[i].minIndex > messageHoleLimit)
+			{
+				logprintf("[warning] client exceeded 'messageholelimit' (1) %s (%d) Limit: %d",
+					playerId.ToString(true), incomingAcks.ranges[i].maxIndex - incomingAcks.ranges[i].minIndex, messageHoleLimit);
+				*protocolViolation = true;
+				return true;
+			}
+#endif
+
+			for (messageNumber=incomingAcks.ranges[i].minIndex; messageNumber >= incomingAcks.ranges[i].minIndex && messageNumber <= incomingAcks.ranges[i].maxIndex; messageNumber++)
+			{
+				hasAcks=true;
+				++statistics.acksThisSecond;
+
+				auto acked=resendList.find(messageNumber);
+				if (acked!=resendList.end() && acked->second->resent==false)
+				{
+					UpdateAckDelay( time-acked->second->sendTime );
+					// The subtraction unsigned overflow is intentional
+					if (anyMessageAcked==false || (int)(acked->second->packetNumber-lastAckedPacketNumber) > 0)
+					{
+						anyMessageAcked=true;
+						lastAckedPacketNumber=acked->second->packetNumber;
+					}
+				}
+
+				ackedHistogramCounter=RemovePacketFromResendListAndDeleteOlderReliableSequenced( messageNumber, time );
+
+
+#ifdef _DEBUG_LOGGER
+				{
+					char temp[256];
+					sprintf(temp, "%p: Got ack for %i. Resend queue size=%i\n", this, messageNumber, (int)resendQueue.size());
+					OutputDebugStr(temp);
+				}
+#endif
+
+				if (time >= histogramStartTime && ackedHistogramCounter!=(unsigned)-1 && ackedHistogramCounter==histogramReceiveMarker)
+					++histogramAckCount;
+
+				if ( resendList.empty() )
+				{
+					lastAckTime = 0; // Not resending anything so clear this var so we don't drop the connection on not getting any more acks
+				}
+				else
+				{
+					lastAckTime = time; // Just got an ack.  Record when we got it so we know the connection is alive
+				}
+
+				// A range ending at the type's maximum would wrap messageNumber back into the range and never end
+				if (messageNumber==incomingAcks.ranges[i].maxIndex)
+					break;
+			}
+
+#ifdef SAMPSRV
+			if ((RakNetTime)(receiveTime - statistics.acksSampleTime) > 1000)
+			{
+				statistics.acksSampleTime = receiveTime;
+				statistics.acksPerSecond = statistics.acksThisSecond;
+				statistics.acksThisSecond = 0;
+			}
+			if (statistics.acksPerSecond > acksLimit)
+			{
+				logprintf("[warning] client exceeded 'ackslimit' %s (%d) Limit: %d/sec",
+					playerId.ToString(true), statistics.acksPerSecond, acksLimit);
+				*protocolViolation = true;
+				return true;
+			}
+#endif
+
+		}
+
+		if (anyMessageAcked)
+			ResendSkippedMessages( lastAckedPacketNumber );
+	}
+
+
+	// Parse the bitstream to create an internal packet
+	InternalPacket* internalPacket = CreateInternalPacketFromBitStream( &socketData, time );
+
+	if (internalPacket==0)
+		return hasAcks;
+
+	while ( internalPacket )
+	{
+		for (i=0; i < messageHandlerList.size(); i++)
+			messageHandlerList[i]->OnInternalPacket(internalPacket, receivePacketCount, playerId, (RakNetTime)(time/(RakNetTimeNS)1000), false);
+
+		{
+#ifdef _DEBUG_LOGGER
+			{
+				char temp[256];
+				sprintf(temp, "%p: Got packet %i data: %i bitlen: %i\n", this, internalPacket->messageNumber, (unsigned char) internalPacket->data[0], internalPacket->dataBitLength);
+				OutputDebugStr(temp);
+			}
+#endif
+
+			if ( internalPacket->reliability == RELIABLE_SEQUENCED || internalPacket->reliability == RELIABLE_ORDERED || internalPacket->reliability == RELIABLE )
+			{
+				SendAcknowledgementPacket( internalPacket->messageNumber, time );
+			}
+
+			// resetReceivedPackets is set from a non-threadsafe function.
+			// We do the actual reset in this function so the data is not modified by multiple threads
+			if (resetReceivedPackets)
+			{
+				hasReceivedPacketQueue.clear();
+				receivedPacketsBaseIndex=0;
+				resetReceivedPackets=false;
+			}
+
+
+			// If the following conditional is true then this either a duplicate packet
+			// or an older out of order packet
+			// The subtraction unsigned overflow is intentional
+			holeCount = (MessageNumberType)(internalPacket->messageNumber-receivedPacketsBaseIndex);
+			const int typeRange = (MessageNumberType)-1;
+
+#ifdef SAMPSRV
+			if ((short)holeCount > messageHoleLimit || (short)holeCount < -messageHoleLimit)
+			{
+				logprintf("[warning] client exceeded 'messageholelimit' (2) %s (%d) Limit: %d",
+					playerId.ToString(true), (short)holeCount, messageHoleLimit);
+				delete [] internalPacket->data;
+				internalPacketPool.ReleasePointer( internalPacket );
+				*protocolViolation = true;
+				return true;
+			}
+#endif
+
+			if (holeCount==0)
+			{
+				// Got what we were expecting
+				if (hasReceivedPacketQueue.size())
+					hasReceivedPacketQueue.pop_front();
+				++receivedPacketsBaseIndex;
+			}
+			else if (holeCount > typeRange-typeRange/2)
+			{
+				// Underflow - got a packet we have already counted past
+				statistics.duplicateMessagesReceived++;
+
+				// Duplicate packet
+				delete [] internalPacket->data;
+				internalPacketPool.ReleasePointer( internalPacket );
+				goto CONTINUE_SOCKET_DATA_PARSE_LOOP;
+			}
+			else if (holeCount<hasReceivedPacketQueue.size())
+			{
+				// Got a higher count out of order packet that was missing in the sequence or we already got
+				if (hasReceivedPacketQueue[holeCount]!=0) // non-zero means this is a hole
+				{
+					// Fill in the hole
+					hasReceivedPacketQueue[holeCount]=0; // We got the packet at holeCount
+				}
+				else
+				{
+					// Not a hole - just a duplicate packet
+					statistics.duplicateMessagesReceived++;
+
+					// Duplicate packet
+					delete [] internalPacket->data;
+					internalPacketPool.ReleasePointer( internalPacket );
+					goto CONTINUE_SOCKET_DATA_PARSE_LOOP;
+				}
+			}
+			else // holeCount>=receivedPackets.Size()
+			{
+				// Got a higher count out of order packet whose messageNumber is higher than we have ever got
+
+				// Add 0 times to the queue until (messageNumber - baseIndex) < queue size.
+				while ((MessageNumberType)(holeCount) > hasReceivedPacketQueue.size())
+					hasReceivedPacketQueue.push_back(time+(RakNetTimeNS)timeoutTime*1000); // Didn't get this packet - set the time to give up waiting
+				hasReceivedPacketQueue.push_back(0); // Got the packet
+#ifdef _DEBUG
+				// If this assert hits then MessageNumberType has overflowed
+				assert(hasReceivedPacketQueue.size() < (unsigned int)((MessageNumberType)(-1)));
+#endif
+			}
+
+			// Pop all expired times.  0 means we got the packet, in which case we don't track this index either.
+#ifdef SAMPSRV
+			while ( hasReceivedPacketQueue.size()>0 && hasReceivedPacketQueue.front() < time )
+#else
+			// What comes after its time is up is dropped as a duplicate, though it's acknowledged. A message of a higher
+			// priority may get ahead of everything that waits on the server for longer than that, so keep the holes while there's room
+			while ( hasReceivedPacketQueue.size()>0 && ( hasReceivedPacketQueue.front() == 0 ||
+				( hasReceivedPacketQueue.front() < time && hasReceivedPacketQueue.size() > MAX_HOLES_KEPT ) ) )
+#endif
+			{
+				hasReceivedPacketQueue.pop_front();
+				++receivedPacketsBaseIndex;
+			}
+
+			statistics.messagesReceived++;
+
+            ++statistics.messagesThisSecond;
+            if ((RakNetTime)(receiveTime - statistics.messagesSampleTime) > 1000)
+            {
+                statistics.messagesSampleTime = receiveTime;
+                statistics.messagesPerSecond = statistics.messagesThisSecond;
+                statistics.messagesThisSecond = 0;
+            }
+#ifdef SAMPSRV
+			if (statistics.messagesPerSecond > messagesLimit)
+			{
+				logprintf("[warning] client exceeded 'messageslimit' %s (%d) Limit: %d/sec",
+					playerId.ToString(true), statistics.messagesPerSecond, messagesLimit);
+				delete [] internalPacket->data;
+				internalPacketPool.ReleasePointer( internalPacket );
+				*protocolViolation = true;
+				return true;
+			}
+#endif
+
+			// Keep on top of deleting old unreliable split packets so they don't clog the list.
+			if ( internalPacket->splitPacketCount > 0 )
+				DeleteOldUnreliableSplitPackets( time );
+
+			if ( internalPacket->reliability == RELIABLE_SEQUENCED || internalPacket->reliability == UNRELIABLE_SEQUENCED )
+			{
+#ifdef _DEBUG
+				assert( internalPacket->orderingChannel < NUMBER_OF_ORDERED_STREAMS );
+#endif
+
+				if ( internalPacket->orderingChannel >= NUMBER_OF_ORDERED_STREAMS )
+				{
+					// Invalid packet
+#ifdef _DEBUG
+					printf( "Got invalid packet\n" );
+#endif
+
+					delete [] internalPacket->data;
+					internalPacketPool.ReleasePointer( internalPacket );
+					goto CONTINUE_SOCKET_DATA_PARSE_LOOP;
+				}
+
+				if ( IsOlderOrderedPacket( internalPacket->orderingIndex, waitingForSequencedPacketReadIndex[ internalPacket->orderingChannel ] ) == false )
+				{
+					statistics.sequencedMessagesInOrder++;
+
+
+					// Is this a split packet?
+					if ( internalPacket->splitPacketCount > 0 )
+					{
+						// Generate the split
+						// Verify some parameters to make sure we don't get junk data
+
+
+						// Check for a rebuilt packet
+						SplitPacketIdType receivedSplitPacketId = internalPacket->splitPacketId;
+						InsertIntoSplitPacketList( internalPacket, time );
+
+						// Sequenced
+						internalPacket = BuildPacketFromSplitPacketList( receivedSplitPacketId, time );
+
+						// The rebuilt packet takes its header from the lowest split index, which may be an unsequenced
+						// split part with the same id, whose orderingChannel was set to 255 below
+						if ( internalPacket && internalPacket->orderingChannel >= NUMBER_OF_ORDERED_STREAMS )
+						{
+							delete [] internalPacket->data;
+							internalPacketPool.ReleasePointer( internalPacket );
+							internalPacket = 0;
+						}
+
+						if ( internalPacket )
+						{
+							// Update our index to the newest packet
+							waitingForSequencedPacketReadIndex[ internalPacket->orderingChannel ] = internalPacket->orderingIndex + 1;
+
+							// If there is a rebuilt packet, add it to the output queue
+							outputQueue.push_back( internalPacket );
+							internalPacket = 0;
+						}
+
+						// else don't have all the parts yet
+					}
+
+					else
+					{
+						// Update our index to the newest packet
+						waitingForSequencedPacketReadIndex[ internalPacket->orderingChannel ] = internalPacket->orderingIndex + 1;
+
+						// Not a split packet. Add the packet to the output queue
+						outputQueue.push_back( internalPacket );
+						internalPacket = 0;
+					}
+				}
+				else
+				{
+					statistics.sequencedMessagesOutOfOrder++;
+
+					// Older sequenced packet. Discard it
+					delete [] internalPacket->data;
+					internalPacketPool.ReleasePointer( internalPacket );
+				}
+
+				goto CONTINUE_SOCKET_DATA_PARSE_LOOP;
+			}
+
+			// Is this an unsequenced split packet?
+			if ( internalPacket->splitPacketCount > 0 )
+			{
+				// An unsequenced split packet.  May be ordered though.
+
+				// Check for a rebuilt packet
+				if ( internalPacket->reliability != RELIABLE_ORDERED )
+					internalPacket->orderingChannel = 255; // Use 255 to designate not sequenced and not ordered
+
+				SplitPacketIdType receivedSplitPacketId = internalPacket->splitPacketId;
+				InsertIntoSplitPacketList( internalPacket, time );
+
+				internalPacket = BuildPacketFromSplitPacketList( receivedSplitPacketId, time );
+
+				if ( internalPacket == 0 )
+				{
+
+					// Don't have all the parts yet
+					goto CONTINUE_SOCKET_DATA_PARSE_LOOP;
+				}
+
+				// else continue down to handle RELIABLE_ORDERED
+			}
+
+			if ( internalPacket->reliability == RELIABLE_ORDERED )
+			{
+#ifdef _DEBUG
+				assert( internalPacket->orderingChannel < NUMBER_OF_ORDERED_STREAMS );
+#endif
+
+				if ( internalPacket->orderingChannel >= NUMBER_OF_ORDERED_STREAMS )
+				{
+#ifdef _DEBUG
+					printf("Got invalid ordering channel %i from packet %i\n", internalPacket->orderingChannel, internalPacket->messageNumber);
+#endif
+					// Invalid packet
+					delete [] internalPacket->data;
+					internalPacketPool.ReleasePointer( internalPacket );
+					goto CONTINUE_SOCKET_DATA_PARSE_LOOP;
+				}
+
+				if ( waitingForOrderedPacketReadIndex[ internalPacket->orderingChannel ] == internalPacket->orderingIndex )
+				{
+					unsigned char orderingChannelCopy = internalPacket->orderingChannel;
+
+					statistics.orderedMessagesInOrder++;
+
+					// Push the packet for the user to read
+					outputQueue.push_back( internalPacket );
+					internalPacket = 0; // Don't reference this any longer since other threads access it
+
+					// Wait for the next ordered packet in sequence
+					waitingForOrderedPacketReadIndex[ orderingChannelCopy ] ++; // This wraps
+
+					// Push the ones that were waiting for this one
+					auto channel = orderingList.find( orderingChannelCopy );
+					if ( channel != orderingList.end() )
+					{
+						auto next = channel->second.find( waitingForOrderedPacketReadIndex[ orderingChannelCopy ] );
+						while ( next != channel->second.end() )
+						{
+							outputQueue.push_back( next->second );
+							channel->second.erase( next );
+							waitingForOrderedPacketReadIndex[ orderingChannelCopy ]++; // This wraps
+							next = channel->second.find( waitingForOrderedPacketReadIndex[ orderingChannelCopy ] );
+						}
+					}
+
+					internalPacket = 0;
+				}
+				else
+				{
+					statistics.orderedMessagesOutOfOrder++;
+
+					if ( IsOlderOrderedPacket( internalPacket->orderingIndex, waitingForOrderedPacketReadIndex[ internalPacket->orderingChannel ] ) )
+					{
+						// Already delivered this index, it would stay in the list until the index wraps
+						delete [] internalPacket->data;
+						internalPacketPool.ReleasePointer( internalPacket );
+						goto CONTINUE_SOCKET_DATA_PARSE_LOOP;
+					}
+
+#ifdef SAMPSRV
+					auto outOfOrderList = orderingList.find( internalPacket->orderingChannel );
+					if ( outOfOrderList != orderingList.end() && (int)outOfOrderList->second.size() > messageHoleLimit )
+					{
+						logprintf("[warning] Too many out-of-order messages from player %s (%d) Limit: %u (messageholelimit)",
+							playerId.ToString(true), (int)outOfOrderList->second.size(), messageHoleLimit);
+						delete [] internalPacket->data;
+						internalPacketPool.ReleasePointer( internalPacket );
+						*protocolViolation = true;
+						return true;
+					}
+#endif
+
+					// This is a newer ordered packet than we are waiting for. Store it for future use
+					AddToOrderingList( internalPacket );
+				}
+
+				goto CONTINUE_SOCKET_DATA_PARSE_LOOP;
+			}
+
+			// Nothing special about this packet.  Add it to the output queue
+			outputQueue.push_back( internalPacket );
+
+			internalPacket = 0;
+		}
+
+		// Used for a goto to jump to the next packet immediately
+
+	CONTINUE_SOCKET_DATA_PARSE_LOOP:
+		// Parse the bitstream to create an internal packet
+		internalPacket = CreateInternalPacketFromBitStream( &socketData, time );
+	}
+
+	// Counted here rather than in GetStatistics, which the user thread calls while this thread frees split channels
+	statistics.messagesWaitingForReassembly = 0;
+	for (auto &channel : splitPacketChannelList)
+		statistics.messagesWaitingForReassembly+=(unsigned)channel.second.splitPacketList.size();
+
+	receivePacketCount++;
+
+	return true;
+}
+
+//-------------------------------------------------------------------------------------------------------
+// This gets an end-user packet already parsed out. Returns number of BITS put into the buffer
+//-------------------------------------------------------------------------------------------------------
+int ReliabilityLayer::Receive( unsigned char **data )
+{
+	InternalPacket * internalPacket;
+
+	if ( outputQueue.size() > 0 )
+	{
+		internalPacket = outputQueue.front();
+		outputQueue.pop_front();
+
+		int bitLength;
+		*data = internalPacket->data;
+		bitLength = internalPacket->dataBitLength;
+		internalPacketPool.ReleasePointer( internalPacket );
+		return bitLength;
+	}
+
+	else
+	{
+		return 0;
+	}
+
+}
+
+//-------------------------------------------------------------------------------------------------------
+// Puts data on the send queue
+// bitStream contains the data to send
+// priority is what priority to send the data at
+// reliability is what reliability to use
+// ordering channel is from 0 to 255 and specifies what stream to use
+//-------------------------------------------------------------------------------------------------------
+bool ReliabilityLayer::Send( char *data, int numberOfBitsToSend, PacketPriority priority, PacketReliability reliability, unsigned char orderingChannel, bool makeDataCopy, int MTUSize, RakNetTimeNS currentTime )
+{
+#ifdef _DEBUG
+	assert( !( reliability > RELIABLE_SEQUENCED || reliability < 0 ) );
+	assert( !( priority > NUMBER_OF_PRIORITIES || priority < 0 ) );
+	assert( !( orderingChannel < 0 || orderingChannel >= NUMBER_OF_ORDERED_STREAMS ) );
+	assert( numberOfBitsToSend > 0 );
+#endif
+
+	// Fix any bad parameters
+	if ( reliability > RELIABLE_SEQUENCED || reliability < 0 )
+		reliability = RELIABLE;
+
+	if ( priority >= NUMBER_OF_PRIORITIES || priority < 0 )
+		priority = HIGH_PRIORITY;
+
+	if ( orderingChannel >= NUMBER_OF_ORDERED_STREAMS )
+		orderingChannel = 0;
+
+	int numberOfBytesToSend=BITS_TO_BYTES(numberOfBitsToSend);
+	if ( numberOfBitsToSend == 0 )
+	{
+#ifdef _DEBUG
+		printf( "Error!! ReliabilityLayer::Send bitStream->GetNumberOfBytesUsed()==0\n" );
+#endif
+
+		return false;
+	}
+	InternalPacket * internalPacket = internalPacketPool.GetPointer();
+#ifdef _DEBUG
+	// Remove accessing undefined memory warning
+	memset( internalPacket, 255, sizeof( InternalPacket ) );
+#endif
+
+	internalPacket->creationTime = currentTime;
+
+	if ( makeDataCopy )
+	{
+		internalPacket->data = new unsigned char [ numberOfBytesToSend ];
+		memcpy( internalPacket->data, data, numberOfBytesToSend );
+	}
+	else
+	{
+		// Allocated the data elsewhere, delete it in here
+		internalPacket->data = ( unsigned char* ) data;
+	}
+
+	internalPacket->dataBitLength = numberOfBitsToSend;
+	internalPacket->nextActionTime = 0;
+
+	internalPacket->messageNumber = messageNumber;
+
+	internalPacket->priority = priority;
+	internalPacket->reliability = reliability;
+	internalPacket->splitPacketCount = 0;
+
+	// Calculate if I need to split the packet
+	int headerLength = BITS_TO_BYTES( GetBitStreamHeaderLength( internalPacket ) );
+
+	int maxDataSize = MTUSize - UDP_HEADER_SIZE - headerLength;
+
+	bool splitPacket = numberOfBytesToSend > maxDataSize;
+
+	// If a split packet, we might have to upgrade the reliability
+	if ( splitPacket )
+		statistics.numberOfSplitMessages++;
+	else
+		statistics.numberOfUnsplitMessages++;
+
+	++messageNumber;
+
+
+	if ( internalPacket->reliability == RELIABLE_SEQUENCED || internalPacket->reliability == UNRELIABLE_SEQUENCED )
+	{
+		// Assign the sequence stream and index
+		internalPacket->orderingChannel = orderingChannel;
+		internalPacket->orderingIndex = waitingForSequencedPacketWriteIndex[ orderingChannel ] ++;
+
+		// This packet supersedes all other sequenced packets on the same ordering channel
+		// Delete all packets in all send lists that are sequenced and on the same ordering channel
+		// UPDATE:
+		// Disabled.  We don't have enough info to consistently do this.  Sometimes newer data does supercede
+		// older data such as with constantly declining health, but not in all cases.
+		// For example, with sequenced unreliable sound packets just because you send a newer one doesn't mean you
+		// don't need the older ones because the odds are they will still arrive in order
+	}
+
+	else
+		if ( internalPacket->reliability == RELIABLE_ORDERED )
+		{
+			// Assign the ordering channel and index
+			internalPacket->orderingChannel = orderingChannel;
+			internalPacket->orderingIndex = waitingForOrderedPacketWriteIndex[ orderingChannel ] ++;
+		}
+
+	if ( splitPacket )   // If it uses a secure header it will be generated here
+	{
+		// Must split the packet.  It also adds it to the send list.
+		SplitPacket( internalPacket, MTUSize );
+		return true;
+	}
+
+	sendPacketSet[ internalPacket->priority ].push_back( internalPacket );
+
+	return true;
+}
+
+//-------------------------------------------------------------------------------------------------------
+// Run this once per game cycle.  Handles internal lists and actually does the send
+//-------------------------------------------------------------------------------------------------------
+void ReliabilityLayer::Update( SOCKET s, PlayerID playerId, int MTUSize, RakNetTimeNS time, std::vector<PluginInterface*> &messageHandlerList )
+{
+	// This line is necessary because the timer isn't accurate
+	if (time <= lastUpdateTime)
+	{
+		// Always set the last time in case of overflow
+		lastUpdateTime=time;
+		return;
+	}
+
+	RakNetTimeNS elapsedTime = time - lastUpdateTime;
+	availableBandwidth+=currentBandwidth * ((double)elapsedTime/1000000.0f);
+	if (availableBandwidth > currentBandwidth)
+		availableBandwidth = currentBandwidth;
+	lastUpdateTime=time;
+
+	if (time >= nextStatisticsSnapshotTime)
+	{
+		nextStatisticsSnapshotTime=time+100000;
+		UpdateStatisticsSnapshot();
+	}
+
+	// Due to thread vagarities and the way I store the time to avoid slow calls to RakNet::GetTime
+	// time may be less than lastAck
+	if ( resendList.empty()==false && time > lastAckTime && lastAckTime && time - lastAckTime > (RakNetTimeNS)timeoutTime*1000 )
+	{
+		// We've waited a very long time for a reliable packet to get an ack and it never has
+		deadConnection = true;
+		return;
+	}
+
+	// Water canister has to have enough room to put more water in :)
+	double requiredBuffer=(float)((MTUSize+UDP_HEADER_SIZE)*8);
+	if (requiredBuffer > currentBandwidth)
+		requiredBuffer=currentBandwidth;
+
+	while ( availableBandwidth > requiredBuffer )
+	{
+		updateBitStream.Reset();
+		GenerateDatagram( &updateBitStream, MTUSize, time, playerId, messageHandlerList );
+		if ( updateBitStream.GetNumberOfBitsUsed() > 0 )
+		{
+#ifndef _RELEASE
+			if (minExtraPing > 0 || extraPingVariance > 0)
+			{
+				// Delay the send to simulate lag
+				DataAndTime *dt;
+				dt = new DataAndTime;
+				memcpy( dt->data, updateBitStream.GetData(), updateBitStream.GetNumberOfBytesUsed() );
+				dt->length = updateBitStream.GetNumberOfBytesUsed();
+				dt->sendTime = time + (RakNetTimeNS)minExtraPing*1000;
+				if (extraPingVariance > 0)
+					dt->sendTime += (RakNetTimeNS)( simulatorRandom() % (int)extraPingVariance )*1000;
+				delayList.push_back( dt );
+			}
+			else
+#endif
+			SendBitStream( s, playerId, &updateBitStream );
+
+			availableBandwidth-=updateBitStream.GetNumberOfBitsUsed()+UDP_HEADER_SIZE*8;
+		}
+		else
+			break;
+	}
+
+	bool lastContinuousSend=continuousSend;
+	continuousSend=availableBandwidth < requiredBuffer;
+
+	if (continuousSend==true && lastContinuousSend==false)
+	{
+		histogramAckCount=0;
+		histogramPlossCount=0;
+		histogramStartTime=time+ping*2*1000;
+		histogramEndTime=histogramStartTime+MAX_TIME_TO_SAMPLE;
+		if (++histogramReceiveMarker==(unsigned)-1)
+			histogramReceiveMarker=0;
+	}
+
+	if (time >= histogramEndTime )
+	{
+		float packetloss;
+
+		double delta;
+		if (histogramAckCount+histogramPlossCount)
+			packetloss=(float)histogramPlossCount / ((float)histogramAckCount+(float)histogramPlossCount);
+		else
+			packetloss=0.0f; // This line can be true if we are sending only acks
+
+		if (continuousSend==false)
+		{
+			if (packetloss > PACKETLOSS_TOLERANCE)
+			{
+				highBandwidth=currentBandwidth;
+				if (packetloss > .2)
+				{
+					lowBandwidth/=2;
+				}
+				else
+				{
+					lowBandwidth*=.9;
+				}
+
+				if (lowBandwidth < MINIMUM_SEND_BPS)
+					lowBandwidth=MINIMUM_SEND_BPS;
+
+				delta = (highBandwidth-lowBandwidth)/2;
+				currentBandwidth=delta+lowBandwidth;
+				noPacketlossIncreaseCount=0;
+			}
+		}
+		else
+		{
+			if (packetloss <= PACKETLOSS_TOLERANCE)
+				lowBandwidth=currentBandwidth;
+			else
+				highBandwidth=currentBandwidth;
+
+			if (packetloss==0.0)
+			{
+				// If no packetloss for many increases in a row, drop the high range and go into search mode.
+				if (++noPacketlossIncreaseCount==10)
+				{
+					noPacketlossIncreaseCount=0;
+					highBandwidth=0;
+				}
+			}
+			else
+				noPacketlossIncreaseCount=0;
+			if (highBandwidth!=0.0)
+			{
+				// If a lot of packetloss at any time, decrease the low range by half
+				if (packetloss > .2)
+				{
+					lowBandwidth/=2;
+					if (lowBandwidth < MINIMUM_SEND_BPS)
+						lowBandwidth=MINIMUM_SEND_BPS;
+				}
+
+				delta = (highBandwidth-lowBandwidth)/2;
+				if (delta < MINIMUM_SEND_BPS/4)
+				{
+					// If no packetloss and done searching, increase the high range by 50%
+					if (packetloss==0.0)
+					{
+						highBandwidth*=1.5;
+					}
+					else if (packetloss < PACKETLOSS_TOLERANCE)
+					{
+						// If some packetloss and done searching, increase the high range by 5%
+						highBandwidth*=1.05;
+					}
+					else if (packetloss < PACKETLOSS_TOLERANCE*2)
+					{
+						// If some packetloss, but not a huge amount and done searching, decrease the low range by 10%
+						lowBandwidth*=.9;
+						if (lowBandwidth < MINIMUM_SEND_BPS)
+							lowBandwidth=MINIMUM_SEND_BPS;
+					}
+					delta = (highBandwidth-lowBandwidth)/2;
+				}
+				currentBandwidth=delta+lowBandwidth;
+			}
+			else
+			{
+				// Don't know the maximum bandwidth, so keep doubling to find out
+				currentBandwidth*=2.0;
+			}
+		}
+
+		histogramPlossCount=0;
+		histogramAckCount=0;
+		histogramStartTime=time+TIME_TO_NEW_SAMPLE+ping*2*1000;
+		histogramEndTime=histogramStartTime+MAX_TIME_TO_SAMPLE;
+		if (++histogramReceiveMarker==(unsigned)-1)
+			histogramReceiveMarker=0;
+	}
+
+#ifndef _RELEASE
+	// Do any lagged sends
+	unsigned i = 0;
+	while ( i < delayList.size() )
+	{
+		if ( delayList[ i ]->sendTime < time )
+		{
+			updateBitStream.Reset();
+			updateBitStream.Write( delayList[ i ]->data, delayList[ i ]->length );
+			// Send it now
+			SendBitStream( s, playerId, &updateBitStream );
+
+			delete delayList[ i ];
+			delayList[ i ] = delayList.back();
+			delayList.pop_back();
+		}
+
+		else
+			i++;
+	}
+#endif
+
+}
+
+//-------------------------------------------------------------------------------------------------------
+// Writes a bitstream to the socket
+//-------------------------------------------------------------------------------------------------------
+void ReliabilityLayer::SendBitStream( SOCKET s, PlayerID playerId, RakNet::BitStream *bitStream )
+{
+#ifndef _RELEASE
+	if (maxSendBPS>0)
+	{
+		double chanceToLosePacket = (double)currentBandwidth / (double)maxSendBPS;
+		if (std::uniform_real_distribution<float>(0.0f, 1.0f)(simulatorRandom) < (float)chanceToLosePacket)
+			return;
+
+	}
+#endif
+
+	const int length = bitStream->GetNumberOfBytesUsed();
+
+	statistics.packetsSent++;
+	statistics.totalBitsSent += length * 8;
+
+	SocketLayer::Instance()->SendTo( s, ( char* ) bitStream->GetData(), length, playerId.binaryAddress, playerId.port );
+}
+
+//-------------------------------------------------------------------------------------------------------
+// Generates a datagram (coalesced packets)
+//-------------------------------------------------------------------------------------------------------
+void ReliabilityLayer::GenerateDatagram( RakNet::BitStream *output, int MTUSize, RakNetTimeNS time, PlayerID playerId, std::vector<PluginInterface*> &messageHandlerList )
+{
+	InternalPacket * internalPacket;
+	int maxDataBitSize;
+	int nextPacketBitLength;
+	unsigned i, messageHandlerIndex;
+	bool isReliable;
+	bool writeFalseToHeader;
+
+	maxDataBitSize = MTUSize - UDP_HEADER_SIZE;
+
+	maxDataBitSize <<= 3;
+
+	if (time > nextAckTime)
+	{
+		if (acknowlegements.Size()>0)
+		{
+			output->Write(true);
+			statistics.acknowlegementBitsSent +=acknowlegements.Serialize(output, (MTUSize-UDP_HEADER_SIZE)*8-1, true);
+			if (acknowlegements.Size()==0)
+				nextAckTime=time; // for samp compatibility: no ping delay
+
+			writeFalseToHeader=false;
+		}
+		else
+		{
+			writeFalseToHeader=true;
+			nextAckTime=time; // for samp compatibility: no ping delay
+		}
+	}
+	else
+		writeFalseToHeader=true;
+
+	while ( resendQueue.size() > 0 )
+	{
+		internalPacket = resendQueue.front();
+		// The resend Queue can have holes.  This is so we can deallocate blocks without having to compress the array
+		if ( internalPacket->nextActionTime == 0 )
+		{
+			resendQueue.pop_front();
+			delete [] internalPacket->data;
+			internalPacketPool.ReleasePointer( internalPacket );
+			continue; // This was a hole
+		}
+
+		if ( resendQueue.front()->nextActionTime < time )
+		{
+			internalPacket = resendQueue.front();
+			resendQueue.pop_front();
+
+			nextPacketBitLength = GetBitStreamHeaderLength( internalPacket ) + internalPacket->dataBitLength;
+
+			if ( output->GetNumberOfBitsUsed() + nextPacketBitLength > maxDataBitSize )
+			{
+				resendQueue.push_front( internalPacket ); // Not enough room to use this packet after all!
+
+				goto END_OF_GENERATE_FRAME;
+			}
+
+			assert(internalPacket->priority >= 0);
+
+#ifdef _DEBUG_LOGGER
+			{
+				char temp[256];
+				sprintf(temp, "%p: Resending packet %i data: %i bitlen: %i\n", this, internalPacket->messageNumber, (unsigned char) internalPacket->data[0], internalPacket->dataBitLength);
+				OutputDebugStr(temp);
+			}
+#endif
+
+			for (messageHandlerIndex=0; messageHandlerIndex < messageHandlerList.size(); messageHandlerIndex++)
+				messageHandlerList[messageHandlerIndex]->OnInternalPacket(internalPacket, sendPacketCount, playerId, (RakNetTime)(time/(RakNetTimeNS)1000), true);
+
+			// Write to the output bitstream
+			statistics.messageResends++;
+			statistics.messageDataBitsResent += internalPacket->dataBitLength;
+
+			if (writeFalseToHeader)
+			{
+				output->Write(false);
+				writeFalseToHeader=false;
+			}
+			statistics.messagesTotalBitsResent += WriteToBitStreamFromInternalPacket( output, internalPacket );
+			internalPacket->packetNumber=sendPacketCount;
+
+			statistics.packetsContainingOnlyAcknowlegementsAndResends++;
+
+			internalPacket->sendTime = time;
+			internalPacket->resent = true;
+			internalPacket->nextActionTime = time + ackTimeIncrement;
+			if (time >= histogramStartTime && internalPacket->histogramMarker==histogramReceiveMarker)
+				histogramPlossCount++;
+
+			internalPacket->histogramMarker=histogramReceiveMarker;
+
+			// Put the packet back into the resend list at the correct spot
+			// Don't make a copy since I'm reinserting an allocated struct
+			InsertPacketIntoResendList( internalPacket, time, false );
+
+		}
+		else
+		{
+			break;
+		}
+	}
+
+
+	// From highest to lowest priority, fill up the output bitstream from the send lists
+	for ( i = 0; i < NUMBER_OF_PRIORITIES; i++ )
+	{
+		while ( sendPacketSet[ i ].size() )
+		{
+			internalPacket = sendPacketSet[ i ].front();
+			sendPacketSet[ i ].pop_front();
+
+			nextPacketBitLength = GetBitStreamHeaderLength( internalPacket ) + internalPacket->dataBitLength;
+
+			if (unreliableTimeout!=0 &&
+				(internalPacket->reliability==UNRELIABLE || internalPacket->reliability==UNRELIABLE_SEQUENCED) &&
+				time > internalPacket->creationTime+(RakNetTimeNS)unreliableTimeout)
+			{
+				// Unreliable packets are deleted
+				delete [] internalPacket->data;
+				internalPacketPool.ReleasePointer( internalPacket );
+				continue;
+			}
+
+
+			if ( output->GetNumberOfBitsUsed() + nextPacketBitLength > maxDataBitSize )
+			{
+				// This output won't fit.
+				sendPacketSet[ i ].push_front( internalPacket ); // Push this back at the head so it is the next thing to go out
+				break;
+			}
+
+			if ( internalPacket->reliability == RELIABLE || internalPacket->reliability == RELIABLE_SEQUENCED || internalPacket->reliability == RELIABLE_ORDERED )
+				isReliable = true;
+			else
+				isReliable = false;
+
+			// Write to the output bitstream
+			statistics.messagesSent[ i ] ++;
+			if ( isReliable )
+				statistics.reliableMessagesSent[ i ] ++;
+			statistics.messageDataBitsSent[ i ] += internalPacket->dataBitLength;
+
+#ifdef _DEBUG_LOGGER
+			{
+				char temp[256];
+				sprintf(temp, "%p: Sending packet %i data: %i bitlen: %i\n", this, internalPacket->messageNumber, (unsigned char) internalPacket->data[0], internalPacket->dataBitLength);
+				OutputDebugStr(temp);
+			}
+#endif
+
+			for (messageHandlerIndex=0; messageHandlerIndex < messageHandlerList.size(); messageHandlerIndex++)
+				messageHandlerList[messageHandlerIndex]->OnInternalPacket(internalPacket, sendPacketCount, playerId, (RakNetTime)(time/(RakNetTimeNS)1000), true);
+
+			if (writeFalseToHeader)
+			{
+				output->Write(false);
+				writeFalseToHeader=false;
+			}
+			statistics.messageTotalBitsSent[ i ] += WriteToBitStreamFromInternalPacket( output, internalPacket );
+			internalPacket->packetNumber=sendPacketCount;
+
+			if ( isReliable )
+			{
+				// Reliable packets are saved to resend later
+				internalPacket->sendTime = time;
+				internalPacket->resent = false;
+				internalPacket->nextActionTime = time + ackTimeIncrement;
+				// Nothing sent later may come to tell that it's lost
+				if ( ackDelay > 0 && LikelyLostTime() < ackTimeIncrement )
+					internalPacket->nextActionTime = time + LikelyLostTime();
+				internalPacket->histogramMarker=histogramReceiveMarker;
+				resendList.emplace( internalPacket->messageNumber, internalPacket );
+				InsertPacketIntoResendList( internalPacket, time, true );
+			}
+			else
+			{
+				// Unreliable packets are deleted
+				delete [] internalPacket->data;
+				internalPacketPool.ReleasePointer( internalPacket );
+			}
+		}
+	}
+
+END_OF_GENERATE_FRAME:
+	;
+
+	if (output->GetNumberOfBitsUsed()>0)
+		sendPacketCount++;
+}
+
+//-------------------------------------------------------------------------------------------------------
+// Are we waiting for any data to be sent out or be processed by the player?
+//-------------------------------------------------------------------------------------------------------
+bool ReliabilityLayer::IsDataWaiting(void)
+{
+	unsigned i;
+	for ( i = 0; i < NUMBER_OF_PRIORITIES; i++ )
+	{
+		if (sendPacketSet[ i ].size() > 0)
+			return true;
+	}
+
+	// Incomplete incoming data does not count, it may never complete
+	return acknowlegements.Size() > 0 || resendList.empty()==false || outputQueue.size() > 0;
+}
+
+bool ReliabilityLayer::AreAcksWaiting(void)
+{
+	return acknowlegements.Size() > 0;
+}
+
+//-------------------------------------------------------------------------------------------------------
+void ReliabilityLayer::ApplyNetworkSimulator( double _maxSendBPS, RakNetTime _minExtraPing, RakNetTime _extraPingVariance )
+{
+#ifndef _RELEASE
+	maxSendBPS=_maxSendBPS;
+	minExtraPing=_minExtraPing;
+	extraPingVariance=_extraPingVariance;
+	if (ping < (unsigned int)(minExtraPing+extraPingVariance)*2)
+		ping=(minExtraPing+extraPingVariance)*2;
+#endif
+}
+//-------------------------------------------------------------------------------------------------------
+void ReliabilityLayer::SetSplitMessageProgressInterval(int interval)
+{
+	splitMessageProgressInterval=interval;
+}
+//-------------------------------------------------------------------------------------------------------
+void ReliabilityLayer::SetUnreliableTimeout(RakNetTime timeoutMS)
+{
+	unreliableTimeout=(RakNetTimeNS)timeoutMS*(RakNetTimeNS)1000;
+}
+
+//-------------------------------------------------------------------------------------------------------
+// Does what the function name says
+//-------------------------------------------------------------------------------------------------------
+unsigned ReliabilityLayer::RemovePacketFromResendListAndDeleteOlderReliableSequenced( const MessageNumberType messageNumber, RakNetTimeNS time )
+{
+	InternalPacket * internalPacket;
+
+	auto acked=resendList.find(messageNumber);
+	if (acked!=resendList.end())
+	{
+		internalPacket = acked->second;
+		resendList.erase(acked);
+		internalPacket->nextActionTime=0; // Will be freed in the update function
+		statistics.acknowlegementsReceived++;
+		return internalPacket->histogramMarker;
+
+	}
+	else
+	{
+
+		statistics.duplicateAcknowlegementsReceived++;
+	}
+
+	return (unsigned)-1;
+}
+
+//-------------------------------------------------------------------------------------------------------
+// Keep the average time to an ack and how much it varies, weighted as in TCP
+//-------------------------------------------------------------------------------------------------------
+void ReliabilityLayer::UpdateAckDelay( RakNetTimeNS delay )
+{
+	if ( ackDelay == 0 )
+	{
+		ackDelay = (double)delay;
+		ackDelayVariance = ackDelay/2;
+		return;
+	}
+
+	const double difference = (double)delay - ackDelay;
+	ackDelayVariance += ( ( difference < 0 ? -difference : difference ) - ackDelayVariance )/4;
+	ackDelay += difference/8;
+}
+
+//-------------------------------------------------------------------------------------------------------
+// How long an ack may take, with some time left for datagrams that come in another order
+//-------------------------------------------------------------------------------------------------------
+RakNetTimeNS ReliabilityLayer::LikelyLostTime( void ) const
+{
+	const RakNetTimeNS longestAckDelay = (RakNetTimeNS)(ackDelay+ackDelayVariance*4);
+	RakNetTimeNS wait = (RakNetTimeNS)ping*1000*9/8;
+	if ( wait < longestAckDelay )
+		wait = longestAckDelay;
+	return wait;
+}
+
+//-------------------------------------------------------------------------------------------------------
+// A later datagram got through, so what was sent before it and has no ack is most likely lost
+//-------------------------------------------------------------------------------------------------------
+void ReliabilityLayer::ResendSkippedMessages( unsigned packetNumber )
+{
+	const RakNetTimeNS wait = LikelyLostTime();
+
+	for ( size_t i = 0; i < resendQueue.size(); i++ )
+	{
+		InternalPacket *internalPacket = resendQueue[ i ];
+		if ( internalPacket->nextActionTime == 0 )
+			continue; // Acknowledged already
+
+		if ( (int)(packetNumber-internalPacket->packetNumber) <= 0 )
+			continue; // Sent later
+
+		if ( internalPacket->sendTime + wait < internalPacket->nextActionTime )
+		{
+			internalPacket->nextActionTime = internalPacket->sendTime + wait;
+			MoveUpInResendQueue( i );
+		}
+	}
+}
+
+//-------------------------------------------------------------------------------------------------------
+// Put a message before the ones that are resent later than it
+//-------------------------------------------------------------------------------------------------------
+void ReliabilityLayer::MoveUpInResendQueue( size_t index )
+{
+	const RakNetTimeNS nextActionTime = resendQueue[ index ]->nextActionTime;
+
+	// What is acknowledged already has no time
+	for ( ; index > 0 && ( resendQueue[ index-1 ]->nextActionTime == 0 || resendQueue[ index-1 ]->nextActionTime > nextActionTime ); index-- )
+		std::swap( resendQueue[ index-1 ], resendQueue[ index ] );
+}
+
+//-------------------------------------------------------------------------------------------------------
+// Acknowledge receipt of the packet with the specified messageNumber
+//-------------------------------------------------------------------------------------------------------
+void ReliabilityLayer::SendAcknowledgementPacket( const MessageNumberType messageNumber, RakNetTimeNS time )
+{
+	statistics.acknowlegementsSent++;
+ 	acknowlegements.Insert(messageNumber);
+}
+
+//-------------------------------------------------------------------------------------------------------
+// Parse an internalPacket and figure out how many header bits would be
+// written.  Returns that number
+//-------------------------------------------------------------------------------------------------------
+int ReliabilityLayer::GetBitStreamHeaderLength( const InternalPacket *const internalPacket )
+{
+#ifdef _DEBUG
+	assert( internalPacket );
+#endif
+
+	int bitLength;
+
+	bitLength=sizeof(MessageNumberType)*2*8;
+
+	// Write the PacketReliability.  This is encoded in 4 bits
+	bitLength += reliabilitySizeInBits;
+
+	// If the reliability requires an ordering channel and ordering index, we Write those.
+	if ( internalPacket->reliability == UNRELIABLE_SEQUENCED || internalPacket->reliability == RELIABLE_SEQUENCED || internalPacket->reliability == RELIABLE_ORDERED )
+	{
+		// ordering channel encoded in 5 bits (from 0 to 31)
+		bitLength+=5;
+
+		// ordering index is one byte
+		bitLength+=sizeof(OrderingIndexType)*8;
+	}
+
+	// Write if this is a split packet (1 bit)
+	bool isSplitPacket = internalPacket->splitPacketCount > 0;
+
+	bitLength += 1;
+
+	if ( isSplitPacket )
+	{
+		// split packet indices are two bytes (so one packet can be split up to 65535
+		// times - maximum packet size would be about 500 * 65535)
+		bitLength += (sizeof(SplitPacketIdType) + sizeof(SplitPacketIndexType) * 2) * 8;
+	}
+
+	// Read how many bits the packet data is.  Stored in 16 bits
+	bitLength += 16;
+
+	return bitLength;
+}
+
+//-------------------------------------------------------------------------------------------------------
+// Parse an internalPacket and create a bitstream to represent this data
+//-------------------------------------------------------------------------------------------------------
+int ReliabilityLayer::WriteToBitStreamFromInternalPacket( RakNet::BitStream *bitStream, const InternalPacket *const internalPacket )
+{
+#ifdef _DEBUG
+	assert( bitStream && internalPacket );
+#endif
+
+	int start = bitStream->GetNumberOfBitsUsed();
+	const unsigned char c = (unsigned char) internalPacket->reliability;
+
+	// Write the message number (2 bytes)
+	bitStream->Write( internalPacket->messageNumber );
+
+	// Acknowledgment packets have no more data than the messageNumber and whether it is anacknowledgment
+
+
+#ifdef _DEBUG
+	assert( internalPacket->dataBitLength > 0 );
+#endif
+
+	// Write the PacketReliability.  This is encoded in 4 bits
+	bitStream->WriteBits( (const unsigned char *)&c, reliabilitySizeInBits, true );
+
+	// If the reliability requires an ordering channel and ordering index, we Write those.
+	if ( internalPacket->reliability == UNRELIABLE_SEQUENCED || internalPacket->reliability == RELIABLE_SEQUENCED || internalPacket->reliability == RELIABLE_ORDERED )
+	{
+		// ordering channel encoded in 5 bits (from 0 to 31)
+		bitStream->WriteBits( ( unsigned char* ) & ( internalPacket->orderingChannel ), 5, true );
+
+		// One or two bytes
+		bitStream->Write( internalPacket->orderingIndex );
+	}
+
+	// Write if this is a split packet (1 bit)
+	bool isSplitPacket = internalPacket->splitPacketCount > 0;
+
+	bitStream->Write( isSplitPacket );
+
+	if ( isSplitPacket )
+	{
+		bitStream->Write( internalPacket->splitPacketId );
+		bitStream->WriteCompressed( internalPacket->splitPacketIndex );
+		bitStream->WriteCompressed( internalPacket->splitPacketCount );
+	}
+
+	// Write how many bits the packet data is. Stored in 13 bits
+#ifdef _DEBUG
+	assert( BITS_TO_BYTES( internalPacket->dataBitLength ) < MAXIMUM_MTU_SIZE ); // I never send more than MTU_SIZE bytes
+
+#endif
+
+	unsigned short length = ( unsigned short ) internalPacket->dataBitLength; // Ignore the 2 high bytes for WriteBits
+
+	bitStream->WriteCompressed( length );
+
+	// Write the actual data.
+	bitStream->WriteAlignedBytes( ( unsigned char* ) internalPacket->data, BITS_TO_BYTES( internalPacket->dataBitLength ) );
+
+	return bitStream->GetNumberOfBitsUsed() - start;
+}
+
+//-------------------------------------------------------------------------------------------------------
+// Parse a bitstream and create an internal packet to represent this data
+//-------------------------------------------------------------------------------------------------------
+InternalPacket* ReliabilityLayer::CreateInternalPacketFromBitStream( RakNet::BitStream *bitStream, RakNetTimeNS time )
+{
+	bool bitStreamSucceeded;
+	InternalPacket* internalPacket;
+
+	if ( bitStream->GetNumberOfUnreadBits() < (int) sizeof( internalPacket->messageNumber ) * 8 )
+		return 0; // leftover bits
+
+	internalPacket = internalPacketPool.GetPointer();
+
+#ifdef _DEBUG
+	// Remove accessing undefined memory error
+	memset( internalPacket, 255, sizeof( InternalPacket ) );
+#endif
+	internalPacket->priority = HIGH_PRIORITY; // Not sent over the network
+
+	internalPacket->creationTime = time;
+
+	// Read the packet number (2 bytes)
+	bitStreamSucceeded = bitStream->Read( internalPacket->messageNumber );
+
+
+	if ( bitStreamSucceeded == false )
+	{
+		internalPacketPool.ReleasePointer( internalPacket );
+		return 0;
+	}
+
+	// Read the PacketReliability. This is encoded in 4 bits
+	unsigned char reliability;
+
+	bitStreamSucceeded = bitStream->ReadBits( ( unsigned char* ) ( &( reliability ) ), reliabilitySizeInBits );
+
+	internalPacket->reliability = ( const PacketReliability ) reliability;
+
+
+	// Reject reliability values 0..5
+	if ( reliability < UNRELIABLE || reliability > RELIABLE_SEQUENCED || bitStreamSucceeded == false )
+	{
+		internalPacketPool.ReleasePointer( internalPacket );
+		return 0;
+	}
+
+	// If the reliability requires an ordering channel and ordering index, we read those.
+	if ( internalPacket->reliability == UNRELIABLE_SEQUENCED || internalPacket->reliability == RELIABLE_SEQUENCED || internalPacket->reliability == RELIABLE_ORDERED )
+	{
+		// ordering channel encoded in 5 bits (from 0 to 31)
+		bitStreamSucceeded = bitStream->ReadBits( ( unsigned char* ) & ( internalPacket->orderingChannel ), 5 );
+
+		if ( bitStreamSucceeded == false )
+		{
+			internalPacketPool.ReleasePointer( internalPacket );
+			return 0;
+		}
+
+		bitStreamSucceeded = bitStream->Read( internalPacket->orderingIndex );
+
+
+		if ( bitStreamSucceeded == false )
+		{
+			internalPacketPool.ReleasePointer( internalPacket );
+			return 0;
+		}
+	}
+
+	// Read if this is a split packet (1 bit)
+	bool isSplitPacket = false;
+
+	bitStreamSucceeded = bitStream->Read( isSplitPacket );
+
+
+	if ( bitStreamSucceeded == false )
+	{
+		internalPacketPool.ReleasePointer( internalPacket );
+		return 0;
+	}
+
+#ifdef SAMPSRV
+	// The server does not accept split packets from clients
+	if ( isSplitPacket )
+	{
+		logprintf("[warning] dropping a split packet from client");
+		internalPacketPool.ReleasePointer( internalPacket );
+		return 0;
+	}
+
+	internalPacket->splitPacketCount = internalPacket->splitPacketIndex = 0;
+#else
+	if ( isSplitPacket )
+	{
+		bitStreamSucceeded = bitStream->Read( internalPacket->splitPacketId );
+
+		if ( bitStreamSucceeded == false )
+		{
+			internalPacketPool.ReleasePointer( internalPacket );
+			return 0;
+		}
+
+		bitStreamSucceeded = bitStream->ReadCompressed( internalPacket->splitPacketIndex );
+
+		if ( bitStreamSucceeded == false )
+		{
+			internalPacketPool.ReleasePointer( internalPacket );
+			return 0;
+		}
+
+		bitStreamSucceeded = bitStream->ReadCompressed( internalPacket->splitPacketCount );
+
+		if ( bitStreamSucceeded == false )
+		{
+			internalPacketPool.ReleasePointer( internalPacket );
+			return 0;
+		}
+	}
+
+	else
+		internalPacket->splitPacketCount = internalPacket->splitPacketIndex = 0;
+#endif
+
+
+	unsigned short length;
+
+	bitStreamSucceeded = bitStream->ReadCompressed( length );
+
+	// Read into an unsigned short.  Otherwise the data would be offset too high by two bytes
+
+	if ( bitStreamSucceeded == false )
+	{
+		internalPacketPool.ReleasePointer( internalPacket );
+		return 0;
+	}
+
+	internalPacket->dataBitLength = length;
+	if ( ! ( internalPacket->dataBitLength > 0 && BITS_TO_BYTES( internalPacket->dataBitLength ) < MAXIMUM_MTU_SIZE ) )
+	{
+		internalPacketPool.ReleasePointer( internalPacket );
+		return 0;
+	}
+
+	// Allocate memory to hold our data
+	internalPacket->data = new unsigned char [ BITS_TO_BYTES( internalPacket->dataBitLength ) ];
+
+	// Set the last byte to 0 so if ReadBits does not read a multiple of 8 the last bits are 0'ed out
+	internalPacket->data[ BITS_TO_BYTES( internalPacket->dataBitLength ) - 1 ] = 0;
+
+	// Read the data the packet holds
+	bitStreamSucceeded = bitStream->ReadAlignedBytes( ( unsigned char* ) internalPacket->data, BITS_TO_BYTES( internalPacket->dataBitLength ) );
+
+
+	if ( bitStreamSucceeded == false )
+	{
+		delete [] internalPacket->data;
+		internalPacketPool.ReleasePointer( internalPacket );
+		return 0;
+	}
+
+	return internalPacket;
+}
+
+//-------------------------------------------------------------------------------------------------------
+// Returns true if newPacketOrderingIndex is older than the waitingForPacketOrderingIndex
+//-------------------------------------------------------------------------------------------------------
+bool ReliabilityLayer::IsOlderOrderedPacket( OrderingIndexType newPacketOrderingIndex, OrderingIndexType waitingForPacketOrderingIndex )
+{
+	// This should give me 255 or 65535
+	OrderingIndexType maxRange = (OrderingIndexType) -1;
+
+	if ( waitingForPacketOrderingIndex > maxRange/2 )
+	{
+		if ( newPacketOrderingIndex >= waitingForPacketOrderingIndex - maxRange/2+1 && newPacketOrderingIndex < waitingForPacketOrderingIndex )
+		{
+			return true;
+		}
+	}
+
+	else
+		if ( newPacketOrderingIndex >= ( OrderingIndexType ) ( waitingForPacketOrderingIndex - (( OrderingIndexType ) maxRange/2+1) ) ||
+			newPacketOrderingIndex < waitingForPacketOrderingIndex )
+		{
+			return true;
+		}
+
+	// Old packet
+	return false;
+}
+
+//-------------------------------------------------------------------------------------------------------
+// Split the passed packet into chunks under MTU_SIZEbytes (including headers) and save those new chunks
+// Optimized version
+//-------------------------------------------------------------------------------------------------------
+void ReliabilityLayer::SplitPacket( InternalPacket *internalPacket, int MTUSize )
+{
+	// Doing all sizes in bytes in this function so I don't write partial bytes with split packets
+	internalPacket->splitPacketCount = 1; // This causes GetBitStreamHeaderLength to account for the split packet header
+	int headerLength = BITS_TO_BYTES( GetBitStreamHeaderLength( internalPacket ) );
+	int dataByteLength = BITS_TO_BYTES( internalPacket->dataBitLength );
+	int maxDataSize;
+	int maximumSendBlock, byteOffset, bytesToSend;
+	SplitPacketIndexType splitPacketIndex;
+	int i;
+	InternalPacket **internalPacketArray;
+
+	maxDataSize = MTUSize - UDP_HEADER_SIZE;
+
+#ifdef _DEBUG
+	// Make sure we need to split the packet to begin with
+	assert( dataByteLength > maxDataSize - headerLength );
+#endif
+
+	// How much to send in the largest block
+	maximumSendBlock = maxDataSize - headerLength;
+
+	// Calculate how many packets we need to create
+	internalPacket->splitPacketCount = ( ( dataByteLength - 1 ) / ( maximumSendBlock ) + 1 );
+
+	statistics.totalSplits += internalPacket->splitPacketCount;
+
+	bool usedAlloca=false;
+	if (sizeof( InternalPacket* ) * internalPacket->splitPacketCount < MAX_ALLOCA_STACK_ALLOCATION)
+	{
+		internalPacketArray = ( InternalPacket** ) alloca( sizeof( InternalPacket* ) * internalPacket->splitPacketCount );
+		usedAlloca=true;
+	}
+	else
+		internalPacketArray = new InternalPacket*[internalPacket->splitPacketCount];
+
+	for ( i = 0; i < ( int ) internalPacket->splitPacketCount; i++ )
+	{
+		internalPacketArray[ i ] = internalPacketPool.GetPointer();
+		memcpy( internalPacketArray[ i ], internalPacket, sizeof( InternalPacket ) );
+	}
+
+	// This identifies which packet this is in the set
+	splitPacketIndex = 0;
+
+	// Do a loop to send out all the packets
+	do
+	{
+		byteOffset = splitPacketIndex * maximumSendBlock;
+		bytesToSend = dataByteLength - byteOffset;
+
+		if ( bytesToSend > maximumSendBlock )
+			bytesToSend = maximumSendBlock;
+
+		// Copy over our chunk of data
+		internalPacketArray[ splitPacketIndex ]->data = new unsigned char[ bytesToSend ];
+
+		memcpy( internalPacketArray[ splitPacketIndex ]->data, internalPacket->data + byteOffset, bytesToSend );
+
+		if ( bytesToSend != maximumSendBlock )
+			internalPacketArray[ splitPacketIndex ]->dataBitLength = internalPacket->dataBitLength - splitPacketIndex * ( maximumSendBlock << 3 );
+		else
+			internalPacketArray[ splitPacketIndex ]->dataBitLength = bytesToSend << 3;
+
+		internalPacketArray[ splitPacketIndex ]->splitPacketIndex = splitPacketIndex;
+		internalPacketArray[ splitPacketIndex ]->splitPacketId = splitPacketId;
+		internalPacketArray[ splitPacketIndex ]->splitPacketCount = internalPacket->splitPacketCount;
+
+		if ( splitPacketIndex > 0 )   // For the first split packet index we keep the messageNumber already assigned
+		{
+			// For every further packet we use a new messageNumber.
+			// Note that all split packets are reliable
+			internalPacketArray[ splitPacketIndex ]->messageNumber = messageNumber;
+
+			++messageNumber;
+
+		}
+	}
+
+	while ( ++splitPacketIndex < internalPacket->splitPacketCount );
+
+	splitPacketId++; // It's ok if this wraps to 0
+
+	// Copy all the new packets into the split packet list
+	for ( i = 0; i < ( int ) internalPacket->splitPacketCount; i++ )
+	{
+		sendPacketSet[ internalPacket->priority ].push_back( internalPacketArray[ i ] );
+	}
+
+	// Delete the original
+	delete [] internalPacket->data;
+	internalPacketPool.ReleasePointer( internalPacket );
+
+	if (usedAlloca==false)
+		delete [] internalPacketArray;
+}
+
+//-------------------------------------------------------------------------------------------------------
+// Insert a packet into the split packet list
+//-------------------------------------------------------------------------------------------------------
+void ReliabilityLayer::InsertIntoSplitPacketList( InternalPacket * internalPacket, RakNetTimeNS time )
+{
+	SplitPacketChannel &channel = splitPacketChannelList[internalPacket->splitPacketId];
+	if (channel.splitPacketList.emplace(internalPacket->splitPacketIndex, internalPacket).second==false)
+	{
+		// Already have this part
+		delete [] internalPacket->data;
+		internalPacketPool.ReleasePointer( internalPacket );
+		return;
+	}
+	channel.lastUpdateTime=time;
+
+	InternalPacket *firstPacket = channel.splitPacketList.begin()->second;
+	if (splitMessageProgressInterval &&
+		firstPacket->splitPacketIndex==0 &&
+		channel.splitPacketList.size()!=firstPacket->splitPacketCount &&
+		(channel.splitPacketList.size()%splitMessageProgressInterval)==0)
+	{
+		// Return ID_DOWNLOAD_PROGRESS
+		// Write splitPacketIndex (SplitPacketIndexType)
+		// Write splitPacketCount (SplitPacketIndexType)
+		// Write byteLength (4)
+		// Write data, firstPacket->data
+		InternalPacket *progressIndicator = internalPacketPool.GetPointer();
+		unsigned int length = sizeof(MessageID) + sizeof(unsigned int)*2 + sizeof(unsigned int) + BITS_TO_BYTES(firstPacket->dataBitLength);
+		progressIndicator->data = new unsigned char [length];
+		progressIndicator->dataBitLength=BYTES_TO_BITS(length);
+		progressIndicator->data[0]=(MessageID)ID_DOWNLOAD_PROGRESS;
+		unsigned int temp;
+		temp=(unsigned int)channel.splitPacketList.size();
+		memcpy(progressIndicator->data+sizeof(MessageID), &temp, sizeof(unsigned int));
+		temp=(unsigned int)internalPacket->splitPacketCount;
+		memcpy(progressIndicator->data+sizeof(MessageID)+sizeof(unsigned int)*1, &temp, sizeof(unsigned int));
+		temp=BITS_TO_BYTES(firstPacket->dataBitLength);
+		memcpy(progressIndicator->data+sizeof(MessageID)+sizeof(unsigned int)*2, &temp, sizeof(unsigned int));
+		memcpy(progressIndicator->data+sizeof(MessageID)+sizeof(unsigned int)*3, firstPacket->data, BITS_TO_BYTES(firstPacket->dataBitLength));
+		outputQueue.push_back(progressIndicator);
+	}
+}
+
+//-------------------------------------------------------------------------------------------------------
+// Take all split chunks with the specified splitPacketId and try to
+//reconstruct a packet.  If we can, allocate and return it.  Otherwise return 0
+// Optimized version
+//-------------------------------------------------------------------------------------------------------
+InternalPacket * ReliabilityLayer::BuildPacketFromSplitPacketList( SplitPacketIdType splitPacketId, RakNetTimeNS time )
+{
+	unsigned byteProgress;
+	InternalPacket * internalPacket;
+
+	auto channel=splitPacketChannelList.find(splitPacketId);
+#ifdef _DEBUG
+	assert(channel!=splitPacketChannelList.end());
+#endif
+
+	auto &splitPacketList = channel->second.splitPacketList;
+	if (splitPacketList.size()==splitPacketList.begin()->second->splitPacketCount)
+	{
+		// Reconstruct
+		internalPacket = CreateInternalPacketCopy( splitPacketList.begin()->second, 0, 0, time );
+		internalPacket->dataBitLength=0;
+		unsigned allocationLength = 0;
+		for (auto &part : splitPacketList)
+		{
+			internalPacket->dataBitLength+=part.second->dataBitLength;
+			allocationLength += BITS_TO_BYTES(part.second->dataBitLength);
+		}
+
+		internalPacket->data = new unsigned char[allocationLength];
+
+		byteProgress=0;
+		for (auto &part : splitPacketList)
+		{
+			memcpy(internalPacket->data+byteProgress, part.second->data, BITS_TO_BYTES(part.second->dataBitLength));
+			byteProgress+=BITS_TO_BYTES(part.second->dataBitLength);
+		}
+
+		FreeSplitPackets(channel->second);
+		splitPacketChannelList.erase(channel);
+
+		return internalPacket;
+	}
+
+	return 0;
+}
+
+// Free the parts of a split packet
+void ReliabilityLayer::FreeSplitPackets( SplitPacketChannel &channel )
+{
+	for (auto &part : channel.splitPacketList)
+	{
+		delete [] part.second->data;
+		internalPacketPool.ReleasePointer( part.second );
+	}
+	channel.splitPacketList.clear();
+}
+
+// Delete any unreliable split packets that have long since expired
+void ReliabilityLayer::DeleteOldUnreliableSplitPackets( RakNetTimeNS time )
+{
+	auto channel = splitPacketChannelList.begin();
+	while (channel != splitPacketChannelList.end())
+	{
+		PacketReliability reliability = channel->second.splitPacketList.begin()->second->reliability;
+		if (time > channel->second.lastUpdateTime + 10000000 &&
+			(reliability==UNRELIABLE || reliability==UNRELIABLE_SEQUENCED))
+		{
+			FreeSplitPackets(channel->second);
+			channel = splitPacketChannelList.erase(channel);
+		}
+		else
+			++channel;
+	}
+}
+
+//-------------------------------------------------------------------------------------------------------
+// Creates a copy of the specified internal packet with data copied from the original starting at dataByteOffset for dataByteLength bytes.
+// Does not copy any split data parameters as that information is always generated does not have any reason to be copied
+//-------------------------------------------------------------------------------------------------------
+InternalPacket * ReliabilityLayer::CreateInternalPacketCopy( InternalPacket *original, int dataByteOffset, int dataByteLength, RakNetTimeNS time )
+{
+	InternalPacket * copy = internalPacketPool.GetPointer();
+#ifdef _DEBUG
+	// Remove accessing undefined memory error
+	memset( copy, 255, sizeof( InternalPacket ) );
+#endif
+	// Copy over our chunk of data
+
+	if ( dataByteLength > 0 )
+	{
+		copy->data = new unsigned char[ dataByteLength ];
+		memcpy( copy->data, original->data + dataByteOffset, dataByteLength );
+	}
+	else
+		copy->data = 0;
+
+	copy->dataBitLength = dataByteLength << 3;
+	copy->creationTime = time;
+	copy->nextActionTime = 0;
+	copy->orderingIndex = original->orderingIndex;
+	copy->orderingChannel = original->orderingChannel;
+	copy->messageNumber = original->messageNumber;
+	copy->priority = original->priority;
+	copy->reliability = original->reliability;
+
+	return copy;
+}
+
+//-------------------------------------------------------------------------------------------------------
+// Add the internal packet to the ordering list in order based on order index
+//-------------------------------------------------------------------------------------------------------
+void ReliabilityLayer::AddToOrderingList( InternalPacket * internalPacket )
+{
+#ifdef _DEBUG
+	assert( internalPacket->orderingChannel < NUMBER_OF_ORDERED_STREAMS );
+#endif
+
+	if ( internalPacket->orderingChannel >= NUMBER_OF_ORDERED_STREAMS )
+	{
+		return;
+	}
+
+	if ( orderingList[ internalPacket->orderingChannel ].emplace( internalPacket->orderingIndex, internalPacket ).second == false )
+	{
+		// Already have this index
+		delete [] internalPacket->data;
+		internalPacketPool.ReleasePointer( internalPacket );
+	}
+}
+
+//-------------------------------------------------------------------------------------------------------
+// Inserts a packet into the resend list in order
+//-------------------------------------------------------------------------------------------------------
+void ReliabilityLayer::InsertPacketIntoResendList( InternalPacket *internalPacket, RakNetTimeNS time, bool firstResend )
+{
+	// lastAckTime is the time we last got an acknowledgment - however we also initialize the value if this is the first resend and
+	// either we never got an ack before or we are inserting into an empty resend queue
+	if ( firstResend && (lastAckTime == 0 || resendList.empty()))
+	{
+		lastAckTime = time; // Start the timer for the ack of this packet if we aren't already waiting for an ack
+	}
+
+	assert(internalPacket->nextActionTime!=0);
+
+	resendQueue.push_back( internalPacket );
+	MoveUpInResendQueue( resendQueue.size()-1 );
+}
+
+//-------------------------------------------------------------------------------------------------------
+//  Were you ever unable to deliver a packet despite retries?
+//-------------------------------------------------------------------------------------------------------
+bool ReliabilityLayer::IsDeadConnection( void ) const
+{
+	return deadConnection;
+}
+
+//-------------------------------------------------------------------------------------------------------
+// How long to wait between packet resends
+//-------------------------------------------------------------------------------------------------------
+void ReliabilityLayer::SetPing( RakNetTime i )
+{
+	if (i > timeoutTime)
+		ping=500;
+	else
+		ping = i;
+	if (ping < 30)
+		ping=30; // Leave a buffer for variations in ping
+#ifndef _RELEASE
+	if (ping < (RakNetTime)(minExtraPing+extraPingVariance)*2)
+		ping=(minExtraPing+extraPingVariance)*2;
+#endif
+
+	UpdateNextActionTime();
+}
+
+//-------------------------------------------------------------------------------------------------------
+void ReliabilityLayer::UpdateNextActionTime(void)
+{
+	if (ping*(RakNetTime)PING_MULTIPLIER_TO_RESEND < MIN_PING_TO_RESEND)
+		ackTimeIncrement=(RakNetTimeNS)MIN_PING_TO_RESEND*1000;
+	else
+		ackTimeIncrement=(RakNetTimeNS)(ping*(RakNetTime)PING_MULTIPLIER_TO_RESEND)*1000;
+}
+
+//-------------------------------------------------------------------------------------------------------
+// Statistics
+//-------------------------------------------------------------------------------------------------------
+RakNetStatisticsStruct * const ReliabilityLayer::GetStatistics( bool includeResendListDataSize )
+{
+	unsigned i;
+
+	for ( i = 0; i < NUMBER_OF_PRIORITIES; i++ )
+	{
+		statistics.messageSendBuffer[i] = sendPacketSet[i].size();
+	}
+
+	statistics.acknowlegementsPending = acknowlegements.Size();
+	// messagesWaitingForReassembly is kept by HandleSocketReceiveFromConnectedPlayer
+	statistics.internalOutputQueueSize = outputQueue.size();
+	statistics.bitsPerSecond = currentBandwidth;
+	if (!includeResendListDataSize)
+		statistics.messagesOnResendQueue = GetResendListDataSize();
+	else
+		statistics.messagesOnResendQueue = 0;
+
+	return &statistics;
+}
+
+//-------------------------------------------------------------------------------------------------------
+void ReliabilityLayer::UpdateStatisticsSnapshot( void )
+{
+	GetStatistics( false );
+	statisticsSnapshotMutex.lock();
+	statisticsSnapshot = statistics;
+	statisticsSnapshotMutex.unlock();
+}
+
+//-------------------------------------------------------------------------------------------------------
+void ReliabilityLayer::GetStatisticsSnapshot( RakNetStatisticsStruct *output )
+{
+	statisticsSnapshotMutex.lock();
+	*output = statisticsSnapshot;
+	statisticsSnapshotMutex.unlock();
+}
+
+//-------------------------------------------------------------------------------------------------------
+// Returns the number of packets in the resend queue, not counting holes
+//-------------------------------------------------------------------------------------------------------
+unsigned int ReliabilityLayer::GetResendListDataSize(void) const
+{
+	// Not accurate but thread-safe.
+	return (unsigned int)resendList.size();
+}
+
+#ifdef _MSC_VER
+#pragma warning( pop )
+#endif

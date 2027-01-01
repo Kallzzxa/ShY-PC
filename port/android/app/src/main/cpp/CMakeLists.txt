@@ -76,6 +76,7 @@ target_link_libraries(main
     SDL2::SDL2
     openal
     gtasa_vorbis
+    ${GTASA_SAMP_LIBS}
     OpenSLES
     android
     log
