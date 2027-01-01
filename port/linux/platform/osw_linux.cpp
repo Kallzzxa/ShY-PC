@@ -44,6 +44,8 @@
 
 #include "Core/Camera.h"
 #include "Animation/CutsceneMgr.h"
+#include "Core/Pools.h"
+#include "Weapons/WeaponInfo.h"
 #include "Vehicles/Vehicle.h"
 #include "win/GameState.h"
 #include "win/osw.h"
@@ -1707,6 +1709,43 @@ static bool PortConversationPrompt()
     return false;
 }
 
+// True when the player is holding a weapon with aiming/scope capability.
+static bool PortCanScopeWeapon()
+{
+    CPed *ped = FindPlayerPed(0);
+    if (!ped)
+        return false;
+    CWeapon *weapon = ped->GetWeapon();
+    if (!weapon)
+        return false;
+    eWeaponType type = weapon->GetWeaponType();
+    CWeaponInfo *info = CWeaponInfo::GetWeaponInfo(type, WEAPONSKILL_STD);
+    if (!info)
+        return false;
+    return info->bCanAim || info->bOnlyFreeAim || info->bFirstPerson;
+}
+
+// True when a live (non-destroyed) vehicle is close enough to enter.
+static bool PortIsNearVehicle()
+{
+    CPed *ped = FindPlayerPed(0);
+    if (!ped)
+        return false;
+    CVehiclePool &pool = CPools::GetVehiclePool();
+    int size = pool.GetSize();
+    const CVector &pos = ped->GetPosition();
+    const float maxDistSq = 6.5f * 6.5f;
+    for (int i = 0; i < size; i++) {
+        CVehicle *veh = pool.GetSlot(i);
+        if (!veh || veh->m_nHealth <= 0.0f)
+            continue;
+        CVector diff = veh->GetPosition() - pos;
+        if (diff.MagnitudeSqr() <= maxDistSq)
+            return true;
+    }
+    return false;
+}
+
 // The minimap's tap, as mobile San Andreas has: a touch on the radar sets the
 // waypoint, and a second one clears it. The UI thread only records the point
 // (PortRadarTap, main.c's JNI); the game thread places the blip in PortRadarTick,
@@ -2218,7 +2257,9 @@ int main(int argc, char **argv)
                 }
                 static int padState = -1;
                 int now = 0;
-                if (gGameState == GS_PLAYING_GAME && FindPlayerVehicle(0))
+                bool inPlay = (gGameState == GS_PLAYING_GAME && !CLoadingScreen::IsActive());
+                bool driving = (inPlay && FindPlayerVehicle(0));
+                if (driving)
                     now |= 1;
                 if (gGameState == GS_FRONTEND || FrontEndMenuManager.m_field5c)
                     now |= 2;
@@ -2229,11 +2270,17 @@ int main(int argc, char **argv)
                 if (gGameState == GS_PLAYING_GAME && PortConversationPrompt())
                     now |= 8;
                 // actively playing (hide gameplay controls on splash/title/loading screens)
-                if (gGameState == GS_PLAYING_GAME && !CLoadingScreen::IsActive())
+                if (inPlay)
                     now |= 16;
                 // cutscene active (show SKIP button and hide gameplay controls)
                 if (gGameState == GS_PLAYING_GAME && (CCutsceneMgr::IsCutsceneRunning() || TheCamera.m_WideScreenOn))
                     now |= 32;
+                // scope button: only when holding an aimable/scoped weapon on foot
+                if (inPlay && !driving && PortCanScopeWeapon())
+                    now |= 64;
+                // enter-vehicle button: only when near a usable vehicle on foot
+                if (inPlay && !driving && PortIsNearVehicle())
+                    now |= 128;
                 if (now != padState) {
                     padState = now;
                     SDL_AndroidSendMessage(0x8001, now);

@@ -261,7 +261,8 @@ public class GameActivity extends SDLActivity {
             int state = (Integer) param;
             if (controls != null)
                 controls.setGameState((state & 1) != 0, (state & 2) != 0, (state & 4) != 0,
-                        (state & 8) != 0, (state & 16) != 0, (state & 32) != 0);
+                        (state & 8) != 0, (state & 16) != 0, (state & 32) != 0,
+                        (state & 64) != 0, (state & 128) != 0);
             return true;
         }
         // The game reports a failed mission: (failures << 1) | skipAvailable, or
@@ -396,6 +397,6 @@ public class GameActivity extends SDLActivity {
     @Override
     public void onBackPressed() {
         SDLActivity.onNativeKeyDown(KeyEvent.KEYCODE_ESCAPE);
-        SDLActivity.onNativeKeyUp(KeyEvent.KEYCODE_ESCAPE);
+        fpsHandler.postDelayed(() -> SDLActivity.onNativeKeyUp(KeyEvent.KEYCODE_ESCAPE), 100L);
     }
 }

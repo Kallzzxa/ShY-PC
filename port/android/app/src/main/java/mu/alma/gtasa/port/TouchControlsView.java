@@ -70,10 +70,10 @@ public class TouchControlsView extends View implements Runnable {
     // Bottom-left tap zone covering GTA:SA PC's HUD minimap/radar (Radar.h):
     // RADAR_LEFT=40, RADAR_TOP_FROM_BOTTOM=104, RADAR_WIDTH=94, RADAR_HEIGHT=76 on 640x448.
     // Tapping the minimap pauses the game (replaces the old PAUSE button).
-    private static final float RADAR_TAP_LEFT = 0.030f;
-    private static final float RADAR_TAP_RIGHT = 0.225f;
-    private static final float RADAR_TAP_TOP = 0.745f;
-    private static final float RADAR_TAP_BOTTOM = 0.970f;
+    private static final float RADAR_TAP_LEFT = 0.020f;
+    private static final float RADAR_TAP_RIGHT = 0.245f;
+    private static final float RADAR_TAP_TOP = 0.715f;
+    private static final float RADAR_TAP_BOTTOM = 0.985f;
 
     private static final long PULSE_MS = 90L;
     private static final long FLASH_MS = 220L;
@@ -95,6 +95,8 @@ public class TouchControlsView extends View implements Runnable {
         boolean onlyConversation = false;
         boolean onlyCutscene = false;
         boolean toggleAim = false;
+        boolean requiresScope = false;
+        boolean requiresNearVehicle = false;
         boolean skipsCutscene = false;
         boolean opensCheats = false;
         float pillWidthScale = 1.65f;
@@ -117,7 +119,8 @@ public class TouchControlsView extends View implements Runnable {
         }
 
         boolean visible(boolean inGame, boolean inVehicle, boolean frontend,
-                        boolean inCutscene, boolean conversation) {
+                        boolean inCutscene, boolean conversation,
+                        boolean canScope, boolean nearVehicle) {
             if (frontend || !inGame)
                 return false;
             if (inCutscene)
@@ -126,6 +129,10 @@ public class TouchControlsView extends View implements Runnable {
                 return false;
             if (onlyConversation)
                 return conversation;
+            if (requiresScope && !canScope)
+                return false;
+            if (requiresNearVehicle && !nearVehicle)
+                return false;
             return inVehicle ? showInVehicle : showOnFoot;
         }
     }
@@ -192,6 +199,7 @@ public class TouchControlsView extends View implements Runnable {
     // Pulse states & visual flashes
     private boolean weaponPulseActive;
     private boolean skipPulseActive;
+    private boolean pausePulseActive;
     private long weaponFlashUntil;
     private float weaponFlashX, weaponFlashY;
 
@@ -202,6 +210,8 @@ public class TouchControlsView extends View implements Runnable {
     private boolean conversation;
     private boolean inGame;
     private boolean inCutscene;
+    private boolean canScope;
+    private boolean nearVehicle;
 
     private final Runnable weaponPulseRelease = new Runnable() {
         @Override
@@ -227,6 +237,14 @@ public class TouchControlsView extends View implements Runnable {
             skipPulseActive = false;
             SDLActivity.onNativeKeyUp(KeyEvent.KEYCODE_SPACE);
             invalidate();
+        }
+    };
+
+    private final Runnable pausePulseRelease = new Runnable() {
+        @Override
+        public void run() {
+            pausePulseActive = false;
+            SDLActivity.onNativeKeyUp(KeyEvent.KEYCODE_ESCAPE);
         }
     };
 
@@ -268,7 +286,7 @@ public class TouchControlsView extends View implements Runnable {
     };
 
     /** Drawn subtly at bottom-left during gameplay so screenshots confirm this build. */
-    private static final String BUILD_TAG = "CUSTOM UI 1.2.1";
+    private static final String BUILD_TAG = "CUSTOM UI 1.2.2";
 
     public TouchControlsView(Context context, float scale, float opacity, float lookSensitivity,
                              boolean invertLookX, boolean invertLookY) {
@@ -305,9 +323,11 @@ public class TouchControlsView extends View implements Runnable {
         Control scope = add("SCOPE", PAD_RIGHT_SHOULDER, -1, 0.730f, 0.620f, 0.065f, GLYPH_NONE, false, iconScope);
         scope.showOnFoot = true;
         scope.toggleAim = true;
+        scope.requiresScope = true;
 
         Control enterCar = add("ENTER", PAD_Y, -1, 0.735f, 0.840f, 0.064f, GLYPH_NONE, false, iconEnterCar);
         enterCar.showOnFoot = true;
+        enterCar.requiresNearVehicle = true;
 
         Control jump = add("JUMP", PAD_X, -1, 0.925f, 0.805f, 0.056f, GLYPH_JUMP, false, null);
         jump.showOnFoot = true;
@@ -626,7 +646,7 @@ public class TouchControlsView extends View implements Runnable {
 
         // Visible buttons
         for (Control c : controls) {
-            if (!c.visible(inGame, inVehicle, frontend, inCutscene, conversation))
+            if (!c.visible(inGame, inVehicle, frontend, inCutscene, conversation, canScope, nearVehicle))
                 continue;
             if (c.icon != null)
                 drawIconButton(canvas, c, baseAlpha);
@@ -812,7 +832,8 @@ public class TouchControlsView extends View implements Runnable {
     // ---- game state ------------------------------------------------------
 
     public void setGameState(boolean vehicle, boolean menu, boolean map, boolean talk,
-                             boolean playing, boolean cutscene) {
+                             boolean playing, boolean cutscene, boolean weaponCanScope,
+                             boolean isNearVehicle) {
         boolean changed = false;
         if (playing != inGame) {
             if (!playing)
@@ -842,6 +863,24 @@ public class TouchControlsView extends View implements Runnable {
         }
         if (map != mapScreen) {
             mapScreen = map;
+            changed = true;
+        }
+        if (weaponCanScope != canScope) {
+            if (!weaponCanScope)
+                resetAimToggle();
+            canScope = weaponCanScope;
+            changed = true;
+        }
+        if (isNearVehicle != nearVehicle) {
+            if (!isNearVehicle) {
+                for (Control c : controls) {
+                    if (c.requiresNearVehicle && (c.pressed || c.pointerId != -1)) {
+                        release(c);
+                        c.pointerId = -1;
+                    }
+                }
+            }
+            nearVehicle = isNearVehicle;
             changed = true;
         }
         if (talk != conversation) {
@@ -1062,8 +1101,10 @@ public class TouchControlsView extends View implements Runnable {
     }
 
     private void triggerPause() {
+        removeCallbacks(pausePulseRelease);
+        pausePulseActive = true;
         SDLActivity.onNativeKeyDown(KeyEvent.KEYCODE_ESCAPE);
-        SDLActivity.onNativeKeyUp(KeyEvent.KEYCODE_ESCAPE);
+        postDelayed(pausePulseRelease, 100L);
     }
 
     private void pointerDown(MotionEvent event, int index) {
@@ -1075,7 +1116,7 @@ public class TouchControlsView extends View implements Runnable {
         Control hit = null;
         float best = Float.MAX_VALUE;
         for (Control c : controls) {
-            if (!c.visible(inGame, inVehicle, frontend, inCutscene, conversation))
+            if (!c.visible(inGame, inVehicle, frontend, inCutscene, conversation, canScope, nearVehicle))
                 continue;
             float distance = hitDistance(c, x, y);
             if (distance <= 1.15f && distance < best) {
@@ -1458,6 +1499,11 @@ public class TouchControlsView extends View implements Runnable {
             removeCallbacks(skipPulseRelease);
             skipPulseActive = false;
             SDLActivity.onNativeKeyUp(KeyEvent.KEYCODE_SPACE);
+        }
+        if (pausePulseActive) {
+            removeCallbacks(pausePulseRelease);
+            pausePulseActive = false;
+            SDLActivity.onNativeKeyUp(KeyEvent.KEYCODE_ESCAPE);
         }
         invalidate();
     }
