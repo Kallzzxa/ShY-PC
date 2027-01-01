@@ -8,6 +8,9 @@
 
 #if defined(GTA_PORT)
 extern "C" void PortNoteMapScreen(void);  // port/linux/platform/osw_linux.cpp
+#if defined(__ANDROID__)
+extern "C" int PortMapConsumeTouch(float *out);  // 8 floats: panDx, panDy, zoomFactor, zoomCx, zoomCy, tapFlag, tapX, tapY
+#endif
 #endif
 // ahead of what brings in handlingMgr.h, as the original's .bss has Camera.h's MIN_HORIZONTAL_ACCEL first
 #include "../Core/Camera.h"
@@ -918,6 +921,14 @@ void CMenuManager::DrawStandardMenus(bool8 DrawingCurrentScreen)
                 else
                     pMainString = TheText.Get("FEJ_TIT");
             }
+#if defined(GTA_PORT) && defined(__ANDROID__)
+            else if (aScreens[CurrentScreen].m_aEntries[OptionLoop].m_nAction == MENUOPT_EDIT_BUTTONS)
+            {
+                static GxtChar s_editButtonsLabel[16];
+                AsciiToGxtChar("EDIT BUTTON", s_editButtonsLabel);
+                pMainString = s_editButtonsLabel;
+            }
+#endif
             else
                 pMainString = TheText.Get(aScreens[CurrentScreen].m_aEntries[OptionLoop].m_szName);
 
@@ -2704,6 +2715,119 @@ void CMenuManager::AdditionalOptionInput(bool8 *pGoUpMenu, bool8 *pGoDownMenu)
             Int32 max_e = MAP_WINDOW_RIGHT;
 
             FrontEndMenuManager.DisplayingMap = true;
+
+#if defined(GTA_PORT) && defined(__ANDROID__)
+            {
+                float mt[8];
+                if (PortMapConsumeTouch(mt))
+                {
+                    float panDx = mt[0];
+                    float panDy = mt[1];
+                    float zoomFactor = mt[2];
+                    float zoomCx = mt[3];
+                    float zoomCy = mt[4];
+                    int tapMode = (int)mt[5];  // 0=none, 1=single tap (place/move), 2=double tap (remove)
+                    float tapNx = mt[6];
+                    float tapNy = mt[7];
+
+                    if (zoomFactor > 0.0f && zoomFactor != 1.0f)
+                    {
+                        float px = zoomCx * DEFAULT_HUD_WIDTH;
+                        float py = zoomCy * DEFAULT_HUD_HEIGHT;
+                        float relX = (px - MAP_OFFSET_X) / NEW_MAP_SCALE;
+                        float relY = (py - MAP_OFFSET_Y) / NEW_MAP_SCALE;
+                        float nextScale = NEW_MAP_SCALE * zoomFactor;
+                        if (nextScale < MAP_MIN_SCALE)
+                            nextScale = MAP_MIN_SCALE;
+                        if (nextScale > MAP_MAX_SCALE)
+                            nextScale = MAP_MAX_SCALE;
+                        NEW_MAP_SCALE = nextScale;
+                        MAP_OFFSET_X = px - relX * NEW_MAP_SCALE;
+                        MAP_OFFSET_Y = py - relY * NEW_MAP_SCALE;
+                    }
+
+                    if (panDx != 0.0f || panDy != 0.0f)
+                    {
+                        MAP_OFFSET_X += panDx * DEFAULT_HUD_WIDTH;
+                        MAP_OFFSET_Y += panDy * DEFAULT_HUD_HEIGHT;
+                    }
+
+                    float limTop, limBot, limLeft, limRight;
+                    CalculateMapLimits(&limTop, &limBot, &limLeft, &limRight);
+                    if (limLeft > max_w)
+                        MAP_OFFSET_X -= limLeft - max_w;
+                    if (limRight < max_e)
+                        MAP_OFFSET_X += max_e - limRight;
+                    if (limTop > max_n)
+                        MAP_OFFSET_Y -= limTop - max_n;
+                    if (limBot < max_s)
+                        MAP_OFFSET_Y += max_s - limBot;
+
+                    if (tapMode != 0 && !CTheScripts::HideAllFrontEndMapBlips && !CTheScripts::bPlayerIsOffTheMap)
+                    {
+                        float sx = tapNx * DEFAULT_HUD_WIDTH;
+                        float sy = tapNy * DEFAULT_HUD_HEIGHT;
+                        if (sx >= max_w && sx <= max_e && sy >= max_n && sy <= max_s)
+                        {
+                            CVector2D tapRadar((sx - MAP_OFFSET_X) / NEW_MAP_SCALE,
+                                               (MAP_OFFSET_Y - sy) / NEW_MAP_SCALE);
+                            CVector2D tapWorld;
+                            CRadar::TransformRadarPointToRealWorldSpace(tapWorld, tapRadar);
+                            if (tapWorld.x > RADAR_MAP_HALF_WIDTH)
+                                tapWorld.x = RADAR_MAP_HALF_WIDTH;
+                            if (tapWorld.x < -RADAR_MAP_HALF_WIDTH)
+                                tapWorld.x = -RADAR_MAP_HALF_WIDTH;
+                            if (tapWorld.y > RADAR_MAP_HALF_WIDTH)
+                                tapWorld.y = RADAR_MAP_HALF_WIDTH;
+                            if (tapWorld.y < -RADAR_MAP_HALF_WIDTH)
+                                tapWorld.y = -RADAR_MAP_HALF_WIDTH;
+
+                            if (tapMode == 2)
+                            {
+                                // Double-tap near the existing waypoint clears it
+                                if (m_field2c)
+                                {
+                                    int32 idx = CRadar::GetActualBlipArrayIndex(m_field2c);
+                                    bool remove = false;
+                                    if (idx >= 0 && idx < NUM_RADAR_TRACES)
+                                    {
+                                        CVector2D wpRadar, wpScreen;
+                                        CVector wpPos = CRadar::ms_RadarTrace[idx].position;
+                                        CRadar::TransformRealWorldPointToRadarSpace(wpRadar, CVector2D(wpPos.x, wpPos.y));
+                                        CRadar::TransformRadarPointToScreenSpace(wpScreen, wpRadar);
+                                        float dx = wpScreen.x - sx;
+                                        float dy = wpScreen.y - sy;
+                                        if (dx * dx + dy * dy <= 44.0f * 44.0f)
+                                            remove = true;
+                                    }
+                                    if (remove)
+                                    {
+                                        AudioEngine.ReportFrontendAudioEvent(AUDIO_EVENT_FRONTEND_BACK, 0.0f, 1.0f);
+                                        CRadar::ClearBlip(m_field2c);
+                                        m_field2c = 0;
+                                    }
+                                }
+                            }
+                            else
+                            {
+                                // Single tap places or moves the waypoint marker directly to tap position
+                                if (m_field2c)
+                                {
+                                    CRadar::ClearBlip(m_field2c);
+                                    m_field2c = 0;
+                                }
+                                m_field70 = tapWorld.x;
+                                m_field74 = tapWorld.y;
+                                AudioEngine.ReportFrontendAudioEvent(AUDIO_EVENT_FRONTEND_SELECT, 0.0f, 1.0f);
+                                m_field2c = CRadar::SetCoordBlip(BLIPTYPE_COORDS, CVector(tapWorld.x, tapWorld.y, 0.0f),
+                                                                 0, BLIPDISPLAY_BLIPONLY, "CODEWAY");
+                                CRadar::SetBlipSprite(m_field2c, RADAR_SPRITE_WAYPOINT);
+                            }
+                        }
+                    }
+                }
+            }
+#endif
 
             float map_limit_top, map_limit_bottom, map_limit_left, map_limit_right;
             CalculateMapLimits(&map_limit_top, &map_limit_bottom, &map_limit_left, &map_limit_right);

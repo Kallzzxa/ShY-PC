@@ -30,7 +30,7 @@
 /* Bumped with build.gradle's versionName: the launcher shows the same string, so a
  * report can tell a new build from an old one at a glance. */
 #ifndef PORT_VERSION
-#define PORT_VERSION "1.2.2"
+#define PORT_VERSION "1.3.0"
 #endif
 
 /* The folder the player copies the PC game into (GateActivity checks it too). */
@@ -53,6 +53,9 @@ extern int PortFrameRate(void);
 
 /* A tap on the minimap, 0 to 1 across the screen (platform/osw_linux.cpp). */
 extern void PortRadarTap(float x, float y);
+extern void PortMapPan(float dx, float dy);
+extern void PortMapZoom(float factor, float cx, float cy);
+extern void PortMapTap(float nx, float ny, int isDoubleTap);
 
 /* Mission retry/skip (platform/mission_tools.cpp). The failure dialog calls these. */
 extern void PortMissionRetry(void);
@@ -112,6 +115,30 @@ JNIEXPORT void JNICALL Java_mu_alma_gtasa_port_TouchControlsView_nativeRadarTap(
     (void)env;
     (void)clazz;
     PortRadarTap((float)x, (float)y);
+}
+
+JNIEXPORT void JNICALL Java_mu_alma_gtasa_port_TouchControlsView_nativeMapPan(JNIEnv *env, jclass clazz, jfloat dx,
+                                                                              jfloat dy)
+{
+    (void)env;
+    (void)clazz;
+    PortMapPan((float)dx, (float)dy);
+}
+
+JNIEXPORT void JNICALL Java_mu_alma_gtasa_port_TouchControlsView_nativeMapZoom(JNIEnv *env, jclass clazz,
+                                                                               jfloat factor, jfloat cx, jfloat cy)
+{
+    (void)env;
+    (void)clazz;
+    PortMapZoom((float)factor, (float)cx, (float)cy);
+}
+
+JNIEXPORT void JNICALL Java_mu_alma_gtasa_port_TouchControlsView_nativeMapTap(JNIEnv *env, jclass clazz, jfloat nx,
+                                                                              jfloat ny, jboolean isDoubleTap)
+{
+    (void)env;
+    (void)clazz;
+    PortMapTap((float)nx, (float)ny, isDoubleTap ? 1 : 0);
 }
 
 JNIEXPORT void JNICALL Java_mu_alma_gtasa_port_TouchControlsView_nativePadAxis(JNIEnv *env, jclass clazz, jint axis,

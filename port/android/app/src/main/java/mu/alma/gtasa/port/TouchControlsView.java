@@ -3,10 +3,12 @@ package mu.alma.gtasa.port;
 import android.app.AlertDialog;
 import android.content.Context;
 import android.content.DialogInterface;
+import android.content.SharedPreferences;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.DashPathEffect;
 import android.graphics.Paint;
 import android.graphics.Path;
 import android.graphics.RectF;
@@ -15,6 +17,7 @@ import android.os.SystemClock;
 import android.text.InputType;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
+import android.view.ScaleGestureDetector;
 import android.view.View;
 import android.widget.EditText;
 
@@ -26,22 +29,23 @@ import java.util.List;
 /**
  * Custom mobile touch controls for ShY-PC (GTA:SA PC Matching Android port).
  *
- * Verified against ControllerConfig.cpp's generic joypad branch (else branch)
- * and window_sdl2.cpp's controllerButtons[] table:
- *
- *   SDL PAD_B              (1) -> buttons[0] -> JOYBUTTON_ONE   : Fire / Punch
- *   SDL PAD_A              (0) -> buttons[1] -> JOYBUTTON_TWO   : Sprint / Gas
- *   SDL PAD_X              (2) -> buttons[2] -> JOYBUTTON_THREE : Jump / Brake & Reverse
- *   SDL PAD_Y              (3) -> buttons[3] -> JOYBUTTON_FOUR  : Enter / Exit Vehicle
- *   SDL PAD_LEFT_SHOULDER  (9) -> buttons[6] -> JOYBUTTON_SEVEN : Phone / Alt Fire
- *   SDL PAD_RIGHT_SHOULDER(10) -> buttons[7] -> JOYBUTTON_EIGHT : Lock Target (toggle) / Handbrake
- *   SDL PAD_BACK           (4) -> buttons[8] -> JOYBUTTON_NINE  : Change Camera
- *   SDL PAD_LEFT_STICK     (7) -> buttons[9] -> JOYBUTTON_TEN   : Crouch (double-tap stick) / Horn
- *   SDL PAD_RIGHT_STICK    (8) -> buttons[10]-> JOYBUTTON_ELEVEN: Look Behind (2s hold on right screen)
- *   AXIS_TRIGGER_RIGHT     (5) -> buttons[5] -> JOYBUTTON_SIX   : Cycle Weapon (tap fist/weapon icon)
- *   AXIS_LEFT_X / Y      (0,1) -> left stick / vehicle steer left & right
+ * Features:
+ *  - Custom circular grey/white icon buttons + matching tactical analog stick
+ *  - Verified generic joypad mapping (ControllerConfig.cpp else branch)
+ *  - Toggle scope/aim (only visible when holding an aimable/scoped weapon)
+ *  - Contextual enter-vehicle button (only visible near a usable vehicle)
+ *  - Tight elliptical minimap tap-to-pause hitbox matching Radar.h
+ *  - Weapon/fist icon: tap to cycle weapon, hold to view player stats
+ *  - 1.5s hold on right screen to look behind
+ *  - Double-tap analog stick to toggle crouch (analog hidden in vehicles)
+ *  - Interactive map screen: 1-finger pan, 2-finger pinch zoom, tap to place
+ *    waypoint, double-tap on marker to remove, BACK button to exit
+ *  - Built-in Edit Button overlay (Options -> Controller Setup -> Edit Button)
+ *    with drag-to-move and [-]/[+] resize persisted in SharedPreferences
  */
 public class TouchControlsView extends View implements Runnable {
+
+    private static final String LAYOUT_PREFS = "shy_custom_layout";
 
     // SDL_GameControllerAxis
     private static final int AXIS_LEFT_X = 0, AXIS_LEFT_Y = 1, AXIS_RIGHT_X = 2, AXIS_RIGHT_Y = 3;
@@ -60,6 +64,11 @@ public class TouchControlsView extends View implements Runnable {
     private static final int STEER_NONE = 0, STEER_LEFT = -1, STEER_RIGHT = 1;
 
     private static final float STICK_DEAD = 0.30f;
+    private static final float DEFAULT_STICK_NX = 0.155f;
+    private static final float DEFAULT_STICK_NY = 0.560f;
+    private static final float MIN_SIZE_MULT = 0.55f;
+    private static final float MAX_SIZE_MULT = 1.75f;
+    private static final float SIZE_STEP = 0.10f;
 
     // Top-right tap zone covering GTA:SA PC's HUD weapon/fist icon (dma.h).
     private static final float WEAPON_TAP_LEFT = 0.745f;
@@ -67,24 +76,31 @@ public class TouchControlsView extends View implements Runnable {
     private static final float WEAPON_TAP_TOP = 0.015f;
     private static final float WEAPON_TAP_BOTTOM = 0.225f;
 
-    // Bottom-left tap zone covering GTA:SA PC's HUD minimap/radar (Radar.h):
+    // Exact elliptical minimap hitbox matching Radar.h:
     // RADAR_LEFT=40, RADAR_TOP_FROM_BOTTOM=104, RADAR_WIDTH=94, RADAR_HEIGHT=76 on 640x448.
-    // Tapping the minimap pauses the game (replaces the old PAUSE button).
-    private static final float RADAR_TAP_LEFT = 0.020f;
-    private static final float RADAR_TAP_RIGHT = 0.245f;
-    private static final float RADAR_TAP_TOP = 0.715f;
-    private static final float RADAR_TAP_BOTTOM = 0.985f;
+    private static final float RADAR_CX = 87.0f / 640.0f;    // 0.1359375f
+    private static final float RADAR_CY = 382.0f / 448.0f;   // 0.8526786f
+    private static final float RADAR_RX = 47.0f / 640.0f;    // 0.0734375f
+    private static final float RADAR_RY = 38.0f / 448.0f;    // 0.0848214f
 
     private static final long PULSE_MS = 90L;
     private static final long FLASH_MS = 220L;
     private static final long DOUBLE_TAP_MS = 340L;
-    private static final long LOOK_BEHIND_HOLD_MS = 2000L;
+    private static final long STATS_HOLD_MS = 300L;
+    private static final long LOOK_BEHIND_HOLD_MS = 1500L;
+
+    // Editor toolbar actions
+    private static final int ED_NONE = 0, ED_FOOT = 1, ED_CAR = 2, ED_MINUS = 3,
+            ED_PLUS = 4, ED_RESET = 5, ED_SAVE = 6;
 
     private static final class Control {
+        final String key;
         final String label;
         final int padButton;
         final int triggerAxis;
-        final float nx, ny, nr;
+        final float defNx, defNy, nr;
+        float nx, ny;
+        float sizeMult = 1.0f;
         final int glyph;
         final boolean pill;
         final Bitmap icon;
@@ -94,22 +110,28 @@ public class TouchControlsView extends View implements Runnable {
         boolean showOnFoot = false;
         boolean onlyConversation = false;
         boolean onlyCutscene = false;
+        boolean onlyMap = false;
         boolean toggleAim = false;
         boolean requiresScope = false;
         boolean requiresNearVehicle = false;
         boolean skipsCutscene = false;
+        boolean pausesGame = false;
         boolean opensCheats = false;
+        boolean editable = true;
         float pillWidthScale = 1.65f;
 
         float x, y, r;
         int pointerId = -1;
         boolean pressed;
 
-        Control(String label, int padButton, int triggerAxis,
+        Control(String key, String label, int padButton, int triggerAxis,
                 float nx, float ny, float nr, int glyph, boolean pill, Bitmap icon) {
+            this.key = key;
             this.label = label;
             this.padButton = padButton;
             this.triggerAxis = triggerAxis;
+            this.defNx = nx;
+            this.defNy = ny;
             this.nx = nx;
             this.ny = ny;
             this.nr = nr;
@@ -119,8 +141,10 @@ public class TouchControlsView extends View implements Runnable {
         }
 
         boolean visible(boolean inGame, boolean inVehicle, boolean frontend,
-                        boolean inCutscene, boolean conversation,
+                        boolean mapScreen, boolean inCutscene, boolean conversation,
                         boolean canScope, boolean nearVehicle) {
+            if (onlyMap)
+                return mapScreen;
             if (frontend || !inGame)
                 return false;
             if (inCutscene)
@@ -135,6 +159,12 @@ public class TouchControlsView extends View implements Runnable {
                 return false;
             return inVehicle ? showInVehicle : showOnFoot;
         }
+
+        boolean editableInTab(boolean vehicleTab) {
+            if (!editable)
+                return false;
+            return vehicleTab ? showInVehicle : showOnFoot;
+        }
     }
 
     private final float scale;
@@ -146,6 +176,7 @@ public class TouchControlsView extends View implements Runnable {
     private final List<Control> controls = new ArrayList<Control>();
     private final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint border = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint selectPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint labelPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint glyphPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint iconPaint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
@@ -153,7 +184,10 @@ public class TouchControlsView extends View implements Runnable {
     private final RectF pillRect = new RectF();
     private final RectF iconRect = new RectF();
 
-    // Floating left analog stick (on foot only; completely hidden & disabled in vehicles)
+    // Floating left analog stick (on foot only; completely hidden in vehicles)
+    private float stickNx = DEFAULT_STICK_NX;
+    private float stickNy = DEFAULT_STICK_NY;
+    private float stickSizeMult = 1.0f;
     private float stickX, stickY, stickRadius, knobX, knobY;
     private float stickHomeX, stickHomeY;
     private float stickOriginX, stickOriginY;
@@ -172,7 +206,7 @@ public class TouchControlsView extends View implements Runnable {
     private boolean steerLeftHeld;
     private boolean steerRightHeld;
 
-    // Camera drag + 2-second stationary hold on right side for Look Behind
+    // Camera drag + 1.5s stationary hold on right side for Look Behind
     private float lookLastX, lookLastY, lookDownX, lookDownY, lookAccX, lookAccY;
     private float mouseRemX, mouseRemY;
     private int lookPointer = -1;
@@ -181,8 +215,13 @@ public class TouchControlsView extends View implements Runnable {
     private boolean lookBehindTimerArmed;
     private boolean lookBehindHeld;
 
-    // Direct touch navigation for pause/main menus (move cursor on touch, ENTER on 2nd tap on same item,
-    // LEFT/RIGHT on horizontal swipe for sliders/toggles).
+    // Weapon/fist icon interaction: quick tap = cycle weapon, hold >= 300ms = view player stats
+    private int fistPointer = -1;
+    private float fistDownX, fistDownY;
+    private boolean fistStatsTimerArmed;
+    private boolean fistStatsHeld;
+
+    // Direct touch navigation for pause/main menus (non-map)
     private int menuPointer = -1;
     private float menuDownX, menuDownY, menuLastX, menuLastY;
     private long menuDownTime;
@@ -193,6 +232,35 @@ public class TouchControlsView extends View implements Runnable {
     private boolean menuSidePulseActive;
     private int menuSideKey;
     private float menuSwipeAccX;
+
+    // Interactive Map Screen state (1-finger pan, 2-finger pinch zoom, tap/double-tap waypoint)
+    private final ScaleGestureDetector mapScaleDetector;
+    private int mapPointer = -1;
+    private float mapDownX, mapDownY, mapLastX, mapLastY;
+    private long mapDownTime;
+    private boolean mapDragged;
+    private boolean mapPinching;
+    private long mapLastTapTime;
+    private float mapLastTapX, mapLastTapY;
+    private final Runnable mapSingleTapFire = new Runnable() {
+        @Override
+        public void run() {
+            int w = getWidth(), h = getHeight();
+            if (w > 0 && h > 0 && mapScreen)
+                nativeMapTap(mapLastTapX / w, mapLastTapY / h, false);
+            mapLastTapTime = 0L;
+        }
+    };
+
+    // Button Layout Editor state (Options -> Controller Setup -> Edit Button)
+    private boolean editingButtons;
+    private boolean editorVehicleTab;
+    private Control editorSelectedControl;
+    private boolean editorSelectedStick;
+    private boolean editorDragging;
+    private int editorPointer = -1;
+    private float editorDragOffsetX, editorDragOffsetY;
+    private final RectF[] editorBarRects = new RectF[7];
 
     private int leftTrigger = TRIGGER_RELEASED, rightTrigger = TRIGGER_RELEASED;
 
@@ -219,6 +287,18 @@ public class TouchControlsView extends View implements Runnable {
             weaponPulseActive = false;
             setAxis(AXIS_TRIGGER_RIGHT, TRIGGER_RELEASED);
             invalidate();
+        }
+    };
+
+    private final Runnable fistStatsTrigger = new Runnable() {
+        @Override
+        public void run() {
+            fistStatsTimerArmed = false;
+            if (fistPointer != -1 && inGame && !frontend && !inCutscene) {
+                fistStatsHeld = true;
+                nativePadButton(PAD_LEFT_SHOULDER, true);
+                invalidate();
+            }
         }
     };
 
@@ -285,9 +365,6 @@ public class TouchControlsView extends View implements Runnable {
         }
     };
 
-    /** Drawn subtly at bottom-left during gameplay so screenshots confirm this build. */
-    private static final String BUILD_TAG = "CUSTOM UI 1.2.2";
-
     public TouchControlsView(Context context, float scale, float opacity, float lookSensitivity,
                              boolean invertLookX, boolean invertLookY) {
         super(context);
@@ -299,6 +376,42 @@ public class TouchControlsView extends View implements Runnable {
 
         setClickable(true);
         setFocusable(false);
+
+        for (int i = 0; i < editorBarRects.length; i++)
+            editorBarRects[i] = new RectF();
+
+        selectPaint.setStyle(Paint.Style.STROKE);
+        selectPaint.setColor(0xFFFFD54F);
+        selectPaint.setPathEffect(new DashPathEffect(new float[]{12f, 8f}, 0f));
+
+        mapScaleDetector = new ScaleGestureDetector(context,
+                new ScaleGestureDetector.SimpleOnScaleGestureListener() {
+                    @Override
+                    public boolean onScaleBegin(ScaleGestureDetector detector) {
+                        mapPinching = true;
+                        removeCallbacks(mapSingleTapFire);
+                        return true;
+                    }
+
+                    @Override
+                    public boolean onScale(ScaleGestureDetector detector) {
+                        int w = getWidth(), h = getHeight();
+                        if (w > 0 && h > 0 && mapScreen) {
+                            float factor = detector.getScaleFactor();
+                            if (factor > 0.5f && factor < 2.0f) {
+                                nativeMapZoom(factor,
+                                        detector.getFocusX() / w,
+                                        detector.getFocusY() / h);
+                            }
+                        }
+                        return true;
+                    }
+
+                    @Override
+                    public void onScaleEnd(ScaleGestureDetector detector) {
+                        mapPinching = false;
+                    }
+                });
 
         Bitmap iconRun = loadIcon(R.drawable.btn_run);
         Bitmap iconScope = loadIcon(R.drawable.btn_scope);
@@ -314,80 +427,88 @@ public class TouchControlsView extends View implements Runnable {
         Bitmap iconCam = loadIcon(R.drawable.btn_cam);
 
         // ---- ON-FOOT BUTTONS (generic joypad mapping verified from ControllerConfig.cpp) ----
-        Control shoot = add("SHOOT", PAD_B, -1, 0.835f, 0.720f, 0.088f, GLYPH_NONE, false, iconShoot);
+        Control shoot = add("foot_shoot", "SHOOT", PAD_B, -1, 0.835f, 0.720f, 0.088f, GLYPH_NONE, false, iconShoot);
         shoot.showOnFoot = true;
 
-        Control run = add("RUN", PAD_A, -1, 0.925f, 0.560f, 0.068f, GLYPH_NONE, false, iconRun);
+        Control run = add("foot_run", "RUN", PAD_A, -1, 0.925f, 0.560f, 0.068f, GLYPH_NONE, false, iconRun);
         run.showOnFoot = true;
 
-        Control scope = add("SCOPE", PAD_RIGHT_SHOULDER, -1, 0.730f, 0.620f, 0.065f, GLYPH_NONE, false, iconScope);
+        Control scope = add("foot_scope", "SCOPE", PAD_RIGHT_SHOULDER, -1, 0.730f, 0.620f, 0.065f, GLYPH_NONE, false, iconScope);
         scope.showOnFoot = true;
         scope.toggleAim = true;
         scope.requiresScope = true;
 
-        Control enterCar = add("ENTER", PAD_Y, -1, 0.735f, 0.840f, 0.064f, GLYPH_NONE, false, iconEnterCar);
+        Control enterCar = add("foot_enter", "ENTER", PAD_Y, -1, 0.735f, 0.840f, 0.064f, GLYPH_NONE, false, iconEnterCar);
         enterCar.showOnFoot = true;
         enterCar.requiresNearVehicle = true;
 
-        Control jump = add("JUMP", PAD_X, -1, 0.925f, 0.805f, 0.056f, GLYPH_JUMP, false, null);
+        Control jump = add("foot_jump", "JUMP", PAD_X, -1, 0.925f, 0.805f, 0.056f, GLYPH_JUMP, false, null);
         jump.showOnFoot = true;
 
-        Control altWeapon = add("ALT", PAD_LEFT_SHOULDER, -1, 0.065f, 0.255f, 0.030f, GLYPH_NONE, true, null);
-        altWeapon.showOnFoot = true;
-        altWeapon.pillWidthScale = 1.45f;
-
         // ---- IN-VEHICLE BUTTONS ----
-        Control gas = add("GAS", PAD_A, -1, 0.885f, 0.770f, 0.086f, GLYPH_NONE, false, iconGas);
+        Control gas = add("car_gas", "GAS", PAD_A, -1, 0.885f, 0.770f, 0.086f, GLYPH_NONE, false, iconGas);
         gas.showInVehicle = true;
 
-        Control brake = add("BRAKE", PAD_X, -1, 0.735f, 0.825f, 0.072f, GLYPH_NONE, false, iconBrake);
+        Control brake = add("car_brake", "BRAKE", PAD_X, -1, 0.735f, 0.825f, 0.072f, GLYPH_NONE, false, iconBrake);
         brake.showInVehicle = true;
 
-        Control exitCar = add("EXIT", PAD_Y, -1, 0.895f, 0.505f, 0.064f, GLYPH_NONE, false, iconExitCar);
+        Control exitCar = add("car_exit", "EXIT", PAD_Y, -1, 0.895f, 0.505f, 0.064f, GLYPH_NONE, false, iconExitCar);
         exitCar.showInVehicle = true;
 
-        Control handbrake = add("HBRAKE", PAD_RIGHT_SHOULDER, -1, 0.600f, 0.825f, 0.064f, GLYPH_NONE, false, iconHandbrake);
+        Control handbrake = add("car_handbrake", "HBRAKE", PAD_RIGHT_SHOULDER, -1, 0.600f, 0.825f, 0.064f, GLYPH_NONE, false, iconHandbrake);
         handbrake.showInVehicle = true;
 
-        Control horn = add("HORN", PAD_LEFT_STICK, -1, 0.745f, 0.575f, 0.056f, GLYPH_NONE, false, iconHorn);
+        Control horn = add("car_horn", "HORN", PAD_LEFT_STICK, -1, 0.745f, 0.575f, 0.056f, GLYPH_NONE, false, iconHorn);
         horn.showInVehicle = true;
 
-        Control steerLeft = add("LEFT", -1, -1, 0.095f, 0.590f, 0.076f, GLYPH_NONE, false, iconLeft);
+        Control steerLeft = add("car_left", "LEFT", -1, -1, 0.095f, 0.590f, 0.076f, GLYPH_NONE, false, iconLeft);
         steerLeft.showInVehicle = true;
         steerLeft.steerDir = STEER_LEFT;
 
-        Control steerRight = add("RIGHT", -1, -1, 0.245f, 0.590f, 0.076f, GLYPH_NONE, false, iconRight);
+        Control steerRight = add("car_right", "RIGHT", -1, -1, 0.245f, 0.590f, 0.076f, GLYPH_NONE, false, iconRight);
         steerRight.showInVehicle = true;
         steerRight.steerDir = STEER_RIGHT;
 
         // ---- SHARED GAMEPLAY CONTROLS (camera icon + cheats) ----
-        Control cam = add("CAM", PAD_BACK, -1, 0.445f, 0.082f, 0.052f, GLYPH_NONE, false, iconCam);
+        Control cam = add("shared_cam", "CAM", PAD_BACK, -1, 0.445f, 0.082f, 0.052f, GLYPH_NONE, false, iconCam);
         cam.showOnFoot = true;
         cam.showInVehicle = true;
 
-        Control cheats = add("CHEATS", -1, -1, 0.565f, 0.082f, 0.030f, GLYPH_NONE, true, null);
+        Control cheats = add("shared_cheats", "CHEATS", -1, -1, 0.565f, 0.082f, 0.030f, GLYPH_NONE, true, null);
         cheats.showOnFoot = true;
         cheats.showInVehicle = true;
         cheats.opensCheats = true;
         cheats.pillWidthScale = 1.75f;
 
-        // ---- CONVERSATION PILLS (only while NPC prompt is active) ----
-        Control convNo = add("NO", PAD_DPAD_LEFT, -1, 0.425f, 0.720f, 0.038f, GLYPH_NONE, true, null);
+        // ---- CONVERSATION PILLS ----
+        Control convNo = add("conv_no", "NO", PAD_DPAD_LEFT, -1, 0.425f, 0.720f, 0.038f, GLYPH_NONE, true, null);
         convNo.onlyConversation = true;
+        convNo.editable = false;
         convNo.pillWidthScale = 1.65f;
 
-        Control convYes = add("YES", PAD_DPAD_RIGHT, -1, 0.565f, 0.720f, 0.038f, GLYPH_NONE, true, null);
+        Control convYes = add("conv_yes", "YES", PAD_DPAD_RIGHT, -1, 0.565f, 0.720f, 0.038f, GLYPH_NONE, true, null);
         convYes.onlyConversation = true;
+        convYes.editable = false;
         convYes.pillWidthScale = 1.65f;
 
         // ---- CUTSCENE SKIP PILL ----
-        Control skip = add("SKIP", -1, -1, 0.895f, 0.865f, 0.042f, GLYPH_NONE, true, null);
+        Control skip = add("cutscene_skip", "SKIP", -1, -1, 0.895f, 0.865f, 0.042f, GLYPH_NONE, true, null);
         skip.onlyCutscene = true;
         skip.skipsCutscene = true;
+        skip.editable = false;
         skip.pillWidthScale = 1.85f;
+
+        // ---- MAP SCREEN BACK PILL ----
+        Control mapBack = add("map_back", "BACK", -1, -1, 0.095f, 0.900f, 0.036f, GLYPH_NONE, true, null);
+        mapBack.onlyMap = true;
+        mapBack.pausesGame = true;
+        mapBack.editable = false;
+        mapBack.pillWidthScale = 1.75f;
 
         labelPaint.setTextAlign(Paint.Align.CENTER);
         labelPaint.setTypeface(Typeface.create(Typeface.DEFAULT, Typeface.BOLD));
+
+        loadCustomLayout();
     }
 
     private Bitmap loadIcon(int resId) {
@@ -398,11 +519,118 @@ public class TouchControlsView extends View implements Runnable {
         }
     }
 
-    private Control add(String label, int padButton, int triggerAxis,
+    private Control add(String key, String label, int padButton, int triggerAxis,
                         float nx, float ny, float nr, int glyph, boolean pill, Bitmap icon) {
-        Control c = new Control(label, padButton, triggerAxis, nx, ny, nr, glyph, pill, icon);
+        Control c = new Control(key, label, padButton, triggerAxis, nx, ny, nr, glyph, pill, icon);
         controls.add(c);
         return c;
+    }
+
+    // ---- layout persistence & editor -------------------------------------
+
+    private void loadCustomLayout() {
+        SharedPreferences sp = getContext().getSharedPreferences(LAYOUT_PREFS, Context.MODE_PRIVATE);
+        stickNx = sp.getFloat("stick_nx", DEFAULT_STICK_NX);
+        stickNy = sp.getFloat("stick_ny", DEFAULT_STICK_NY);
+        stickSizeMult = clamp(sp.getFloat("stick_sz", 1.0f), MIN_SIZE_MULT, MAX_SIZE_MULT);
+        for (Control c : controls) {
+            if (!c.editable)
+                continue;
+            c.nx = sp.getFloat(c.key + "_nx", c.defNx);
+            c.ny = sp.getFloat(c.key + "_ny", c.defNy);
+            c.sizeMult = clamp(sp.getFloat(c.key + "_sz", 1.0f), MIN_SIZE_MULT, MAX_SIZE_MULT);
+        }
+    }
+
+    private void saveCustomLayout() {
+        SharedPreferences.Editor ed = getContext()
+                .getSharedPreferences(LAYOUT_PREFS, Context.MODE_PRIVATE).edit();
+        ed.putFloat("stick_nx", stickNx);
+        ed.putFloat("stick_ny", stickNy);
+        ed.putFloat("stick_sz", stickSizeMult);
+        for (Control c : controls) {
+            if (!c.editable)
+                continue;
+            ed.putFloat(c.key + "_nx", c.nx);
+            ed.putFloat(c.key + "_ny", c.ny);
+            ed.putFloat(c.key + "_sz", c.sizeMult);
+        }
+        ed.apply();
+    }
+
+    private void resetCustomLayout() {
+        stickNx = DEFAULT_STICK_NX;
+        stickNy = DEFAULT_STICK_NY;
+        stickSizeMult = 1.0f;
+        for (Control c : controls) {
+            if (!c.editable)
+                continue;
+            c.nx = c.defNx;
+            c.ny = c.defNy;
+            c.sizeMult = 1.0f;
+        }
+        layoutAll(getWidth(), getHeight());
+        invalidate();
+    }
+
+    public void openButtonEditor() {
+        releaseAll();
+        editingButtons = true;
+        editorVehicleTab = inVehicle;
+        editorSelectedControl = null;
+        editorSelectedStick = !editorVehicleTab;
+        layoutEditorBar(getWidth(), getHeight());
+        layoutAll(getWidth(), getHeight());
+        invalidate();
+    }
+
+    private void closeButtonEditor(boolean save) {
+        if (save)
+            saveCustomLayout();
+        else
+            loadCustomLayout();
+        editingButtons = false;
+        editorDragging = false;
+        editorPointer = -1;
+        editorSelectedControl = null;
+        editorSelectedStick = false;
+        layoutAll(getWidth(), getHeight());
+        invalidate();
+    }
+
+    private void layoutEditorBar(int w, int h) {
+        if (w <= 0 || h <= 0)
+            return;
+        float barTop = h * 0.03f;
+        float barH = Math.max(44f, h * 0.085f);
+        float gap = w * 0.012f;
+        float[] widths = {0.145f, 0.155f, 0.075f, 0.075f, 0.115f, 0.115f};
+        float totalW = 0f;
+        for (float f : widths)
+            totalW += w * f;
+        totalW += gap * (widths.length - 1);
+        float x = (w - totalW) * 0.5f;
+        int[] actions = {ED_FOOT, ED_CAR, ED_MINUS, ED_PLUS, ED_RESET, ED_SAVE};
+        for (int i = 0; i < actions.length; i++) {
+            float bw = w * widths[i];
+            editorBarRects[actions[i]].set(x, barTop, x + bw, barTop + barH);
+            x += bw + gap;
+        }
+    }
+
+    private void adjustSelectedSize(float delta) {
+        if (editorSelectedStick) {
+            stickSizeMult = clamp(stickSizeMult + delta, MIN_SIZE_MULT, MAX_SIZE_MULT);
+        } else if (editorSelectedControl != null) {
+            editorSelectedControl.sizeMult = clamp(
+                    editorSelectedControl.sizeMult + delta, MIN_SIZE_MULT, MAX_SIZE_MULT);
+        }
+        layoutAll(getWidth(), getHeight());
+        invalidate();
+    }
+
+    private static float clamp(float v, float lo, float hi) {
+        return Math.max(lo, Math.min(hi, v));
     }
 
     // ---- cheats ----------------------------------------------------------
@@ -589,15 +817,27 @@ public class TouchControlsView extends View implements Runnable {
 
     private static native void nativeRadarTap(float x, float y);
 
+    private static native void nativeMapPan(float dx, float dy);
+
+    private static native void nativeMapZoom(float factor, float cx, float cy);
+
+    private static native void nativeMapTap(float nx, float ny, boolean isDoubleTap);
+
     @Override
     protected void onSizeChanged(int w, int h, int oldw, int oldh) {
         super.onSizeChanged(w, h, oldw, oldh);
+        layoutAll(w, h);
+        layoutEditorBar(w, h);
+    }
+
+    private void layoutAll(int w, int h) {
+        if (w <= 0 || h <= 0)
+            return;
         float unit = Math.min(w, h);
 
-        // Place analog stick cleanly above the bottom-left minimap so tapping the map pauses cleanly
-        stickRadius = unit * 0.138f * scale;
-        stickHomeX = w * 0.155f;
-        stickHomeY = h * 0.560f;
+        stickRadius = unit * 0.138f * scale * stickSizeMult;
+        stickHomeX = w * stickNx;
+        stickHomeY = h * stickNy;
         if (stickPointer == -1) {
             stickX = stickHomeX;
             stickY = stickHomeY;
@@ -608,7 +848,7 @@ public class TouchControlsView extends View implements Runnable {
         for (Control c : controls) {
             c.x = w * c.nx;
             c.y = h * c.ny;
-            c.r = unit * c.nr * scale;
+            c.r = unit * c.nr * scale * c.sizeMult;
         }
     }
 
@@ -631,7 +871,22 @@ public class TouchControlsView extends View implements Runnable {
     protected void onDraw(Canvas canvas) {
         super.onDraw(canvas);
 
-        // Hide everything on title screen, loading screens, and pause/main menus
+        if (editingButtons) {
+            drawEditor(canvas);
+            return;
+        }
+
+        // On the map screen draw only the clean BACK button
+        if (mapScreen) {
+            int baseAlpha = (int) (Math.max(0.55f, Math.min(1f, opacity)) * 255f);
+            for (Control c : controls) {
+                if (c.onlyMap)
+                    drawStyledButton(canvas, c, baseAlpha);
+            }
+            return;
+        }
+
+        // Hide everything on title screen, loading screens, and non-map menus
         if (!inGame || frontend)
             return;
 
@@ -646,7 +901,8 @@ public class TouchControlsView extends View implements Runnable {
 
         // Visible buttons
         for (Control c : controls) {
-            if (!c.visible(inGame, inVehicle, frontend, inCutscene, conversation, canScope, nearVehicle))
+            if (!c.visible(inGame, inVehicle, frontend, mapScreen, inCutscene,
+                    conversation, canScope, nearVehicle))
                 continue;
             if (c.icon != null)
                 drawIconButton(canvas, c, baseAlpha);
@@ -654,21 +910,20 @@ public class TouchControlsView extends View implements Runnable {
                 drawStyledButton(canvas, c, baseAlpha);
         }
 
-        // Subtle visual feedback ring on weapon/fist icon tap
-        if (now < weaponFlashUntil && !inVehicle && !inCutscene) {
-            float t = (weaponFlashUntil - now) / (float) FLASH_MS;
+        // Subtle visual feedback ring on weapon/fist icon tap or stats hold
+        if ((now < weaponFlashUntil || fistStatsHeld) && !inVehicle && !inCutscene) {
+            float t = fistStatsHeld ? 1.0f : (weaponFlashUntil - now) / (float) FLASH_MS;
             float ringR = Math.min(getWidth(), getHeight()) * (0.068f + (1f - t) * 0.025f);
             border.setStyle(Paint.Style.STROKE);
             border.setStrokeWidth(Math.max(2f, ringR * 0.065f));
             border.setColor(Color.argb((int) (210f * t), 240, 244, 248));
             canvas.drawCircle(weaponFlashX, weaponFlashY, ringR, border);
-            postInvalidateOnAnimation();
+            if (!fistStatsHeld)
+                postInvalidateOnAnimation();
         }
 
-        // Subtle indicator when holding right side (2s) to look behind
         if (lookBehindHeld && !inCutscene) {
-            float w = getWidth();
-            float h = getHeight();
+            float w = getWidth(), h = getHeight();
             labelPaint.setTextAlign(Paint.Align.CENTER);
             labelPaint.setTextSize(Math.max(20f, h * 0.026f));
             labelPaint.setColor(Color.argb(210, 240, 244, 248));
@@ -677,18 +932,90 @@ public class TouchControlsView extends View implements Runnable {
 
         if (now < crouchFlashUntil)
             postInvalidateOnAnimation();
+    }
 
-        // Subtle build tag
-        labelPaint.setTextAlign(Paint.Align.LEFT);
-        labelPaint.setTextSize(Math.max(14f, getWidth() * 0.014f));
-        labelPaint.setColor(Color.argb((int) (baseAlpha * 0.45f), 220, 226, 232));
-        canvas.drawText(BUILD_TAG, getWidth() * 0.018f, getHeight() * 0.985f, labelPaint);
+    private void drawEditor(Canvas canvas) {
+        int w = getWidth(), h = getHeight();
+        canvas.drawColor(Color.argb(135, 10, 12, 16));
+
+        // Draw editable buttons for active tab
+        if (!editorVehicleTab) {
+            drawStick(canvas, stickHomeX, stickHomeY, stickRadius, stickHomeX, stickHomeY,
+                    editorSelectedStick, false, 235);
+            if (editorSelectedStick) {
+                selectPaint.setStrokeWidth(Math.max(3f, stickRadius * 0.04f));
+                canvas.drawCircle(stickHomeX, stickHomeY, stickRadius * 1.08f, selectPaint);
+            }
+        }
+
+        for (Control c : controls) {
+            if (!c.editableInTab(editorVehicleTab))
+                continue;
+            if (c.icon != null)
+                drawIconButton(canvas, c, 235);
+            else
+                drawStyledButton(canvas, c, 235);
+
+            if (c == editorSelectedControl) {
+                selectPaint.setStrokeWidth(Math.max(3f, c.r * 0.055f));
+                if (c.pill) {
+                    float hw = c.r * c.pillWidthScale + 6f;
+                    pillRect.set(c.x - hw, c.y - c.r - 6f, c.x + hw, c.y + c.r + 6f);
+                    canvas.drawRoundRect(pillRect, c.r + 6f, c.r + 6f, selectPaint);
+                } else {
+                    canvas.drawCircle(c.x, c.y, c.r * 1.09f, selectPaint);
+                }
+            }
+        }
+
+        // Top toolbar
+        String[] labels = {"", "ON FOOT", "IN VEHICLE", "-", "+", "RESET", "SAVE"};
+        for (int i = 1; i < labels.length; i++) {
+            RectF r = editorBarRects[i];
+            boolean selected = (i == ED_FOOT && !editorVehicleTab) || (i == ED_CAR && editorVehicleTab);
+            fill.setStyle(Paint.Style.FILL);
+            if (i == ED_SAVE)
+                fill.setColor(Color.argb(225, 62, 138, 78));
+            else if (i == ED_RESET)
+                fill.setColor(Color.argb(215, 138, 68, 68));
+            else if (selected)
+                fill.setColor(Color.argb(235, 118, 128, 140));
+            else
+                fill.setColor(Color.argb(200, 46, 52, 60));
+            float rad = r.height() * 0.5f;
+            canvas.drawRoundRect(r, rad, rad, fill);
+
+            border.setStyle(Paint.Style.STROKE);
+            border.setStrokeWidth(2.5f);
+            border.setColor(selected ? 0xFFFFD54F : Color.argb(200, 225, 232, 238));
+            canvas.drawRoundRect(r, rad, rad, border);
+
+            labelPaint.setTextAlign(Paint.Align.CENTER);
+            labelPaint.setTextSize(Math.max(18f, r.height() * 0.36f));
+            labelPaint.setColor(0xFFF8FAFC);
+            Paint.FontMetrics fm = labelPaint.getFontMetrics();
+            canvas.drawText(labels[i], r.centerX(), r.centerY() - (fm.ascent + fm.descent) * 0.5f, labelPaint);
+        }
+
+        // Hint / live size readout below toolbar
+        String info;
+        if (editorSelectedStick) {
+            info = "ANALOG  " + Math.round(stickSizeMult * 100f) + "%  —  Drag to move, tap - / + to resize";
+        } else if (editorSelectedControl != null) {
+            info = editorSelectedControl.label + "  " + Math.round(editorSelectedControl.sizeMult * 100f)
+                    + "%  —  Drag to move, tap - / + to resize";
+        } else {
+            info = "Tap & drag any button to move, then tap - / + to resize";
+        }
         labelPaint.setTextAlign(Paint.Align.CENTER);
+        labelPaint.setTextSize(Math.max(16f, h * 0.025f));
+        labelPaint.setColor(0xFFEFF3F6);
+        canvas.drawText(info, w * 0.5f, editorBarRects[ED_FOOT].bottom + h * 0.042f, labelPaint);
     }
 
     private void drawIconButton(Canvas canvas, Control c, int baseAlpha) {
-        boolean active = c.pressed || (c.toggleAim && aimToggled);
-        float drawR = c.pressed ? c.r * 0.91f : c.r;
+        boolean active = !editingButtons && (c.pressed || (c.toggleAim && aimToggled));
+        float drawR = (!editingButtons && c.pressed) ? c.r * 0.91f : c.r;
         int alpha = active
                 ? Math.min(255, (int) (baseAlpha * 1.45f) + 60)
                 : Math.min(255, (int) (baseAlpha * 1.18f));
@@ -862,6 +1189,10 @@ public class TouchControlsView extends View implements Runnable {
             changed = true;
         }
         if (map != mapScreen) {
+            removeCallbacks(mapSingleTapFire);
+            mapPointer = -1;
+            mapPinching = false;
+            mapLastTapTime = 0L;
             mapScreen = map;
             changed = true;
         }
@@ -903,14 +1234,21 @@ public class TouchControlsView extends View implements Runnable {
 
     @Override
     public boolean onTouchEvent(MotionEvent event) {
-        // In menus (main menu, pause menu, map, options), forward touch directly as mouse
-        // move + left click so users tap/drag items directly just like GTA:SA Android.
+        if (editingButtons) {
+            handleEditorTouch(event);
+            return true;
+        }
+
+        if (mapScreen) {
+            handleMapTouch(event);
+            return true;
+        }
+
         if (frontend) {
             handleMenuTouch(event);
             return true;
         }
 
-        // Before gameplay starts (splash/title/loading), let touches pass through cleanly
         if (!inGame)
             return true;
 
@@ -939,6 +1277,210 @@ public class TouchControlsView extends View implements Runnable {
         }
         invalidate();
         return true;
+    }
+
+    private void handleEditorTouch(MotionEvent event) {
+        int w = Math.max(1, getWidth());
+        int h = Math.max(1, getHeight());
+        int action = event.getActionMasked();
+        int idx = event.getActionIndex();
+
+        switch (action) {
+            case MotionEvent.ACTION_DOWN: {
+                float x = event.getX(idx);
+                float y = event.getY(idx);
+
+                // 1) Check top toolbar buttons
+                for (int i = 1; i < editorBarRects.length; i++) {
+                    if (editorBarRects[i].contains(x, y)) {
+                        if (i == ED_FOOT) {
+                            editorVehicleTab = false;
+                            editorSelectedControl = null;
+                            editorSelectedStick = true;
+                        } else if (i == ED_CAR) {
+                            editorVehicleTab = true;
+                            editorSelectedStick = false;
+                            editorSelectedControl = null;
+                        } else if (i == ED_MINUS) {
+                            adjustSelectedSize(-SIZE_STEP);
+                        } else if (i == ED_PLUS) {
+                            adjustSelectedSize(SIZE_STEP);
+                        } else if (i == ED_RESET) {
+                            resetCustomLayout();
+                        } else if (i == ED_SAVE) {
+                            closeButtonEditor(true);
+                        }
+                        invalidate();
+                        return;
+                    }
+                }
+
+                // 2) Hit-test editable buttons (nearest first)
+                Control hit = null;
+                float best = Float.MAX_VALUE;
+                for (Control c : controls) {
+                    if (!c.editableInTab(editorVehicleTab))
+                        continue;
+                    float dist = hitDistance(c, x, y);
+                    if (dist <= 1.20f && dist < best) {
+                        hit = c;
+                        best = dist;
+                    }
+                }
+                if (hit != null) {
+                    editorSelectedControl = hit;
+                    editorSelectedStick = false;
+                    editorDragging = true;
+                    editorPointer = event.getPointerId(idx);
+                    editorDragOffsetX = hit.x - x;
+                    editorDragOffsetY = hit.y - y;
+                    invalidate();
+                    return;
+                }
+
+                // 3) Hit-test analog stick on ON FOOT tab
+                if (!editorVehicleTab && Math.hypot(x - stickHomeX, y - stickHomeY) <= stickRadius * 1.15f) {
+                    editorSelectedStick = true;
+                    editorSelectedControl = null;
+                    editorDragging = true;
+                    editorPointer = event.getPointerId(idx);
+                    editorDragOffsetX = stickHomeX - x;
+                    editorDragOffsetY = stickHomeY - y;
+                    invalidate();
+                }
+                break;
+            }
+            case MotionEvent.ACTION_MOVE: {
+                if (editorDragging && editorPointer != -1) {
+                    int pIdx = event.findPointerIndex(editorPointer);
+                    if (pIdx != -1) {
+                        float minY = editorBarRects[ED_FOOT].bottom + h * 0.04f;
+                        float nx = clamp((event.getX(pIdx) + editorDragOffsetX) / w, 0.05f, 0.95f);
+                        float ny = clamp((event.getY(pIdx) + editorDragOffsetY) / h, minY / h, 0.95f);
+                        if (editorSelectedStick) {
+                            stickNx = nx;
+                            stickNy = ny;
+                        } else if (editorSelectedControl != null) {
+                            editorSelectedControl.nx = nx;
+                            editorSelectedControl.ny = ny;
+                        }
+                        layoutAll(w, h);
+                        invalidate();
+                    }
+                }
+                break;
+            }
+            case MotionEvent.ACTION_UP:
+            case MotionEvent.ACTION_CANCEL:
+                editorDragging = false;
+                editorPointer = -1;
+                break;
+            default:
+                break;
+        }
+    }
+
+    private void handleMapTouch(MotionEvent event) {
+        int w = Math.max(1, getWidth());
+        int h = Math.max(1, getHeight());
+        int action = event.getActionMasked();
+        int idx = event.getActionIndex();
+
+        // Check BACK button first on ACTION_DOWN
+        if (action == MotionEvent.ACTION_DOWN) {
+            float x = event.getX(idx);
+            float y = event.getY(idx);
+            for (Control c : controls) {
+                if (c.onlyMap && hitDistance(c, x, y) <= 1.25f) {
+                    c.pressed = true;
+                    c.pointerId = event.getPointerId(idx);
+                    invalidate();
+                    triggerPause();
+                    return;
+                }
+            }
+        }
+        if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_POINTER_UP
+                || action == MotionEvent.ACTION_CANCEL) {
+            int id = event.getPointerId(idx);
+            for (Control c : controls) {
+                if (c.onlyMap && c.pointerId == id) {
+                    c.pressed = false;
+                    c.pointerId = -1;
+                    invalidate();
+                    return;
+                }
+            }
+        }
+
+        // Feed pinch-zoom detector
+        mapScaleDetector.onTouchEvent(event);
+
+        switch (action) {
+            case MotionEvent.ACTION_DOWN:
+                mapPointer = event.getPointerId(idx);
+                mapDownX = mapLastX = event.getX(idx);
+                mapDownY = mapLastY = event.getY(idx);
+                mapDownTime = event.getEventTime();
+                mapDragged = false;
+                break;
+            case MotionEvent.ACTION_POINTER_DOWN:
+                // Second finger touched -> zooming mode, cancel any pending tap
+                mapDragged = true;
+                removeCallbacks(mapSingleTapFire);
+                break;
+            case MotionEvent.ACTION_MOVE:
+                if (!mapPinching && event.getPointerCount() == 1 && mapPointer != -1) {
+                    int pIdx = event.findPointerIndex(mapPointer);
+                    if (pIdx != -1) {
+                        float x = event.getX(pIdx);
+                        float y = event.getY(pIdx);
+                        float dx = x - mapLastX;
+                        float dy = y - mapLastY;
+                        mapLastX = x;
+                        mapLastY = y;
+                        if (!mapDragged && Math.hypot(x - mapDownX, y - mapDownY) > tapSlop())
+                            mapDragged = true;
+                        if (mapDragged)
+                            nativeMapPan(dx / w, dy / h);
+                    }
+                }
+                break;
+            case MotionEvent.ACTION_UP:
+                if (event.getPointerId(idx) == mapPointer) {
+                    float upX = event.getX(idx);
+                    float upY = event.getY(idx);
+                    long dur = event.getEventTime() - mapDownTime;
+                    if (!mapDragged && !mapPinching && dur < 380L) {
+                        long now = event.getEventTime();
+                        if (mapLastTapTime != 0L && now - mapLastTapTime <= DOUBLE_TAP_MS
+                                && Math.hypot(upX - mapLastTapX, upY - mapLastTapY) <= Math.min(w, h) * 0.085f) {
+                            // Double-tap near marker removes it
+                            removeCallbacks(mapSingleTapFire);
+                            mapLastTapTime = 0L;
+                            nativeMapTap(upX / w, upY / h, true);
+                        } else {
+                            // Wait briefly for possible double-tap; otherwise place waypoint
+                            mapLastTapTime = now;
+                            mapLastTapX = upX;
+                            mapLastTapY = upY;
+                            removeCallbacks(mapSingleTapFire);
+                            postDelayed(mapSingleTapFire, 230L);
+                        }
+                    }
+                    mapPointer = -1;
+                    mapDragged = false;
+                }
+                break;
+            case MotionEvent.ACTION_CANCEL:
+                removeCallbacks(mapSingleTapFire);
+                mapPointer = -1;
+                mapDragged = false;
+                mapPinching = false;
+                break;
+            default:
+                break;
+        }
     }
 
     private void triggerMenuEnter() {
@@ -973,7 +1515,6 @@ public class TouchControlsView extends View implements Runnable {
                 menuDownTime = event.getEventTime();
                 menuDragged = false;
                 menuSwipeAccX = 0f;
-                // Immediately move PC menu cursor under finger (highlights the hovered option)
                 SDLActivity.onNativeMouse(0, MotionEvent.ACTION_MOVE, menuLastX, menuLastY, false);
                 break;
             case MotionEvent.ACTION_MOVE: {
@@ -990,7 +1531,6 @@ public class TouchControlsView extends View implements Runnable {
                         menuDragged = true;
 
                     if (menuDragged && Math.abs(totalDx) > Math.abs(totalDy) * 1.6f) {
-                        // Horizontal swipe adjusts sliders / toggle options
                         menuSwipeAccX += dx;
                         float step = w * 0.065f;
                         if (menuSwipeAccX >= step) {
@@ -1001,7 +1541,6 @@ public class TouchControlsView extends View implements Runnable {
                             triggerMenuSideKey(KeyEvent.KEYCODE_DPAD_LEFT);
                         }
                     } else {
-                        // Vertical move highlights menu items smoothly
                         SDLActivity.onNativeMouse(0, MotionEvent.ACTION_MOVE, x, y, false);
                     }
                 }
@@ -1016,11 +1555,9 @@ public class TouchControlsView extends View implements Runnable {
                         SDLActivity.onNativeMouse(0, MotionEvent.ACTION_MOVE, upX, upY, false);
                         float rowTolerance = h * 0.055f;
                         if (menuHasLastTap && Math.abs(upY - menuLastTapY) <= rowTolerance) {
-                            // Second tap on the same menu item -> confirm with ENTER
                             menuHasLastTap = false;
                             triggerMenuEnter();
                         } else {
-                            // First tap moves selection onto that item
                             menuHasLastTap = true;
                             menuLastTapY = upY;
                         }
@@ -1069,8 +1606,9 @@ public class TouchControlsView extends View implements Runnable {
         int w = getWidth(), h = getHeight();
         if (w <= 0 || h <= 0 || inCutscene)
             return false;
-        return x >= w * RADAR_TAP_LEFT && x <= w * RADAR_TAP_RIGHT
-                && y >= h * RADAR_TAP_TOP && y <= h * RADAR_TAP_BOTTOM;
+        float nx = (x / w - RADAR_CX) / RADAR_RX;
+        float ny = (y / h - RADAR_CY) / RADAR_RY;
+        return (nx * nx + ny * ny) <= 1.0f;
     }
 
     private void triggerWeaponCycle(float x, float y) {
@@ -1107,6 +1645,18 @@ public class TouchControlsView extends View implements Runnable {
         postDelayed(pausePulseRelease, 100L);
     }
 
+    private void releaseFist() {
+        if (fistStatsTimerArmed) {
+            fistStatsTimerArmed = false;
+            removeCallbacks(fistStatsTrigger);
+            triggerWeaponCycle(fistDownX, fistDownY);
+        } else if (fistStatsHeld) {
+            fistStatsHeld = false;
+            nativePadButton(PAD_LEFT_SHOULDER, false);
+        }
+        fistPointer = -1;
+    }
+
     private void pointerDown(MotionEvent event, int index) {
         int id = event.getPointerId(index);
         float x = event.getX(index);
@@ -1116,7 +1666,8 @@ public class TouchControlsView extends View implements Runnable {
         Control hit = null;
         float best = Float.MAX_VALUE;
         for (Control c : controls) {
-            if (!c.visible(inGame, inVehicle, frontend, inCutscene, conversation, canScope, nearVehicle))
+            if (!c.visible(inGame, inVehicle, frontend, mapScreen, inCutscene,
+                    conversation, canScope, nearVehicle))
                 continue;
             float distance = hitDistance(c, x, y);
             if (distance <= 1.15f && distance < best) {
@@ -1138,6 +1689,12 @@ public class TouchControlsView extends View implements Runnable {
                 triggerSkipCutscene();
                 return;
             }
+            if (hit.pausesGame) {
+                hit.pressed = true;
+                hit.pointerId = id;
+                triggerPause();
+                return;
+            }
             if (hit.pointerId == -1 && press(hit))
                 hit.pointerId = id;
             return;
@@ -1146,19 +1703,26 @@ public class TouchControlsView extends View implements Runnable {
         if (inCutscene)
             return;
 
-        // 2) Tapping the minimap (bottom-left) opens Pause menu
+        // 2) Exact elliptical minimap tap opens Pause menu
         if (isRadarTap(x, y)) {
             triggerPause();
             return;
         }
 
-        // 3) Tapping the HUD weapon/fist icon (top-right) cycles weapons on foot
-        if (isWeaponIconTap(x, y)) {
-            triggerWeaponCycle(x, y);
+        // 3) Weapon/fist icon: quick tap cycles weapon, hold (>= 300ms) shows stats
+        if (isWeaponIconTap(x, y) && fistPointer == -1) {
+            fistPointer = id;
+            fistDownX = x;
+            fistDownY = y;
+            weaponFlashX = x;
+            weaponFlashY = y;
+            fistStatsTimerArmed = true;
+            removeCallbacks(fistStatsTrigger);
+            postDelayed(fistStatsTrigger, STATS_HOLD_MS);
             return;
         }
 
-        // 4) Left side: analog stick ONLY when on foot (completely disabled in vehicles!)
+        // 4) Left side: analog stick ONLY when on foot
         if (!inVehicle && x < getWidth() * 0.45f) {
             if (stickPointer == -1) {
                 stickPointer = id;
@@ -1168,7 +1732,7 @@ public class TouchControlsView extends View implements Runnable {
                 stickX = Math.max(stickRadius * 0.7f,
                         Math.min(x, getWidth() * 0.45f - stickRadius * 0.3f));
                 stickY = Math.max(stickRadius * 0.7f,
-                        Math.min(y, getHeight() * RADAR_TAP_TOP - stickRadius * 0.35f));
+                        Math.min(y, getHeight() * (RADAR_CY - RADAR_RY) - stickRadius * 0.35f));
                 stickOriginX = stickX;
                 stickOriginY = stickY;
                 knobX = stickX;
@@ -1177,7 +1741,7 @@ public class TouchControlsView extends View implements Runnable {
             return;
         }
 
-        // 5) Right side: drag-to-look camera, OR hold still for 2 seconds to look behind
+        // 5) Right side: drag-to-look camera, OR hold still for 1.5s to look behind
         if (x >= getWidth() * 0.45f && lookPointer == -1) {
             lookPointer = id;
             lookDownX = x;
@@ -1225,14 +1789,15 @@ public class TouchControlsView extends View implements Runnable {
         int id = event.getPointerId(index);
         for (Control c : controls) {
             if (c.pointerId == id) {
-                if (c.toggleAim || c.skipsCutscene) {
+                if (c.toggleAim || c.skipsCutscene || c.pausesGame)
                     c.pressed = false;
-                } else {
+                else
                     release(c);
-                }
                 c.pointerId = -1;
             }
         }
+        if (id == fistPointer)
+            releaseFist();
         if (id == stickPointer) {
             float upX = event.getX(index);
             float upY = event.getY(index);
@@ -1257,12 +1822,21 @@ public class TouchControlsView extends View implements Runnable {
     private void releaseLostPointers(MotionEvent event) {
         for (Control c : controls) {
             if (c.pointerId != -1 && event.findPointerIndex(c.pointerId) == -1) {
-                if (c.toggleAim || c.skipsCutscene)
+                if (c.toggleAim || c.skipsCutscene || c.pausesGame)
                     c.pressed = false;
                 else
                     release(c);
                 c.pointerId = -1;
             }
+        }
+        if (fistPointer != -1 && event.findPointerIndex(fistPointer) == -1) {
+            fistStatsTimerArmed = false;
+            removeCallbacks(fistStatsTrigger);
+            if (fistStatsHeld) {
+                fistStatsHeld = false;
+                nativePadButton(PAD_LEFT_SHOULDER, false);
+            }
+            fistPointer = -1;
         }
         if (stickPointer != -1 && event.findPointerIndex(stickPointer) == -1)
             releaseStick();
@@ -1333,7 +1907,7 @@ public class TouchControlsView extends View implements Runnable {
     private void release(Control c) {
         if (!c.pressed)
             return;
-        if (c.opensCheats || c.toggleAim || c.skipsCutscene) {
+        if (c.opensCheats || c.toggleAim || c.skipsCutscene || c.pausesGame) {
             c.pressed = false;
             return;
         }
@@ -1461,7 +2035,6 @@ public class TouchControlsView extends View implements Runnable {
         }
     }
 
-    /** Releases active touch holds while keeping aim toggle state intact across taps. */
     private void releaseHeldInputs() {
         for (Control c : controls) {
             if (c.pointerId != -1 || (c.pressed && !c.toggleAim)) {
@@ -1469,6 +2042,15 @@ public class TouchControlsView extends View implements Runnable {
                 c.pointerId = -1;
             }
         }
+        if (fistStatsTimerArmed) {
+            fistStatsTimerArmed = false;
+            removeCallbacks(fistStatsTrigger);
+        }
+        if (fistStatsHeld) {
+            fistStatsHeld = false;
+            nativePadButton(PAD_LEFT_SHOULDER, false);
+        }
+        fistPointer = -1;
         steerLeftHeld = false;
         steerRightHeld = false;
         releaseStick();
@@ -1480,11 +2062,13 @@ public class TouchControlsView extends View implements Runnable {
             setAxis(AXIS_TRIGGER_RIGHT, TRIGGER_RELEASED);
     }
 
-    /** Releases everything including toggled aim and pending pulses (pause / background). */
     public void releaseAll() {
         resetAimToggle();
         releaseHeldInputs();
         releaseMenuTouch();
+        removeCallbacks(mapSingleTapFire);
+        mapPointer = -1;
+        mapPinching = false;
         if (weaponPulseActive) {
             removeCallbacks(weaponPulseRelease);
             weaponPulseActive = false;

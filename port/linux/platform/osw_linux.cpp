@@ -1675,6 +1675,69 @@ static unsigned long long s_mapScreenTime;
 
 extern "C" void PortNoteMapScreen(void) { __atomic_store_n(&s_mapScreenTime, PortNanoseconds(), __ATOMIC_RELAXED); }
 
+#if defined(__ANDROID__)
+static pthread_mutex_t s_mapTouchLock = PTHREAD_MUTEX_INITIALIZER;
+static float s_mapPanDx, s_mapPanDy;
+static float s_mapZoomFactor = 1.0f, s_mapZoomCx = 0.5f, s_mapZoomCy = 0.5f;
+static int s_mapTapMode;
+static float s_mapTapX, s_mapTapY;
+
+extern "C" void PortMapPan(float dx, float dy)
+{
+    pthread_mutex_lock(&s_mapTouchLock);
+    s_mapPanDx += dx;
+    s_mapPanDy += dy;
+    pthread_mutex_unlock(&s_mapTouchLock);
+}
+
+extern "C" void PortMapZoom(float factor, float cx, float cy)
+{
+    if (factor <= 0.0f)
+        return;
+    pthread_mutex_lock(&s_mapTouchLock);
+    s_mapZoomFactor *= factor;
+    s_mapZoomCx = cx;
+    s_mapZoomCy = cy;
+    pthread_mutex_unlock(&s_mapTouchLock);
+}
+
+extern "C" void PortMapTap(float nx, float ny, int isDoubleTap)
+{
+    pthread_mutex_lock(&s_mapTouchLock);
+    s_mapTapMode = isDoubleTap ? 2 : 1;
+    s_mapTapX = nx;
+    s_mapTapY = ny;
+    pthread_mutex_unlock(&s_mapTouchLock);
+}
+
+extern "C" int PortMapConsumeTouch(float *out)
+{
+    pthread_mutex_lock(&s_mapTouchLock);
+    int has = (s_mapPanDx != 0.0f || s_mapPanDy != 0.0f || s_mapZoomFactor != 1.0f || s_mapTapMode != 0);
+    if (has) {
+        out[0] = s_mapPanDx;
+        out[1] = s_mapPanDy;
+        out[2] = s_mapZoomFactor;
+        out[3] = s_mapZoomCx;
+        out[4] = s_mapZoomCy;
+        out[5] = (float)s_mapTapMode;
+        out[6] = s_mapTapX;
+        out[7] = s_mapTapY;
+        s_mapPanDx = 0.0f;
+        s_mapPanDy = 0.0f;
+        s_mapZoomFactor = 1.0f;
+        s_mapTapMode = 0;
+    }
+    pthread_mutex_unlock(&s_mapTouchLock);
+    return has;
+}
+
+extern "C" void PortOpenButtonEditor(void)
+{
+    SDL_AndroidSendMessage(0x8003, 1);
+}
+#endif
+
 static bool PortIsMapScreen(void)
 {
     unsigned long long noted = __atomic_load_n(&s_mapScreenTime, __ATOMIC_RELAXED);
@@ -2265,8 +2328,8 @@ int main(int argc, char **argv)
                     now |= 1;
                 if (gGameState == GS_FRONTEND || FrontEndMenuManager.m_field5c)
                     now |= 2;
-                // the map screen: Circle marks the waypoint there, as on the pad
-                if (gGameState == GS_FRONTEND && PortIsMapScreen())
+                // the map screen: touch pan/zoom/tap + BACK button
+                if ((gGameState == GS_FRONTEND || FrontEndMenuManager.m_field5c) && PortIsMapScreen())
                     now |= 4;
                 // a conversation is waiting for D-pad right (yes) or left (no)
                 if (gGameState == GS_PLAYING_GAME && PortConversationPrompt())

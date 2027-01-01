@@ -7,6 +7,9 @@
 // original has both in place (57d8d0, 57e240). Pad.h's CPad bodies ahead of it are enough, but nothing names the header
 // that gave the original that IL, so Pad.h is chosen for its IL (#3751 fea)
 #include "../Core/Pad.h" // FAKEMATCH (#4361)
+#if defined(GTA_PORT) && defined(__ANDROID__)
+extern "C" void PortOpenButtonEditor(void);
+#endif
 #include "Frontend.h"
 #include "Menus.h"
 // the settings file's version (6), a const with no name. Defined before Camera.h, as the original's .rdata has it right
@@ -747,6 +750,11 @@ bool8 CMenuManager::ProcessPCMenuOptions(int8 LeftRight, bool8 EnterMenuOption)
         else
             SwitchToNewScreen(SCR_CONTROLLER_MOUSESETTINGS);
         break;
+#if defined(GTA_PORT) && defined(__ANDROID__)
+    case MENUOPT_EDIT_BUTTONS:
+        PortOpenButtonEditor();
+        break;
+#endif
     case MENUOPT_JUMP_CONTROLS_FOOT:
         RedefiningControls = REDEFINE_FOOT;
         SwitchToNewScreen(SCR_CONTROLLER_REDEFINE);
@@ -1477,6 +1485,9 @@ void CMenuManager::DisplayHelperText(char *passedHelper)
                 break;
             case MENUOPT_JUMP:
             case MENUOPT_JUMP_MOUSEJOYPAD:
+#if defined(GTA_PORT) && defined(__ANDROID__)
+            case MENUOPT_EDIT_BUTTONS:
+#endif
             case MENUOPT_JUMP_CONTROLS_FOOT:
             case MENUOPT_JUMP_CONTROLS_CAR:
                 pHelperString = TheText.Get("FEH_JMP");
@@ -2636,6 +2647,9 @@ void CMenuManager::UserInput()
             case MENUOPT_BACK:
             case MENUOPT_JUMP:
             case MENUOPT_JUMP_MOUSEJOYPAD:
+#if defined(GTA_PORT) && defined(__ANDROID__)
+            case MENUOPT_EDIT_BUTTONS:
+#endif
             case MENUOPT_JUMP_CONTROLS_FOOT:
             case MENUOPT_JUMP_CONTROLS_CAR:
             case MENUOPT_SLIDER_BRIGHTNESS:

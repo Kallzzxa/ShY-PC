@@ -275,6 +275,12 @@ public class GameActivity extends SDLActivity {
                 showMissionDialog(value >> 1, (value & 1) != 0);
             return true;
         }
+        // Open the in-game button layout editor (Options -> Controller Setup -> Edit Button).
+        if (command == COMMAND_USER + 3) {
+            if (controls != null)
+                controls.openButtonEditor();
+            return true;
+        }
         return super.onUnhandledMessage(command, param);
     }
 
