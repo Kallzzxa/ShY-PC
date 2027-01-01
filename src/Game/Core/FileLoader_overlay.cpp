@@ -2416,6 +2416,8 @@ void CStreaming::LoadCdDirectory(const char *pDirName, int32 imgIndex)
                 if (index == -1)
                 {
                     index = CTxdStore::AddTxdSlot(info.name);
+                    if (index == -1)
+                        continue;
                     AddVehicleRemapTxd(info.name, index);
                 }
                 index += RESOURCE_ID_TXD;
@@ -2424,14 +2426,22 @@ void CStreaming::LoadCdDirectory(const char *pDirName, int32 imgIndex)
             {
                 index = CColStore::FindColSlot(info.name);
                 if (index == -1)
+                {
                     index = CColStore::AddColSlot(info.name);
+                    if (index == -1)
+                        continue;
+                }
                 index += RESOURCE_ID_COL;
             }
             else if (!strnicmp(pDot + 1, "IPL", 3))
             {
                 index = CIplStore::FindIplSlot(info.name);
                 if (index == -1)
+                {
                     index = CIplStore::AddIplSlot(info.name);
+                    if (index == -1)
+                        continue;
+                }
                 index += RESOURCE_ID_IPL;
             }
             else if (!strnicmp(pDot + 1, "DAT", 3))

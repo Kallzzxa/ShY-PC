@@ -1,5 +1,6 @@
 #include <new>
 #include "ColStore.h"
+#include "../Renderer/Streaming.h"
 #include "ColAccel.h"
 #include "ColModel.h"
 #include "../Control/script.h"
@@ -70,6 +71,12 @@ void CColStore::Shutdown()
 int32 CColStore::AddColSlot(const char *pName)
 {
     ColDef *pColDef = ms_pColPool->New();
+    if (!pColDef)
+        return -1;
+    if (ms_pColPool->GetJustIndex(pColDef) >= RESOURCE_ID_IPL - RESOURCE_ID_COL) {
+        ms_pColPool->Delete(pColDef);
+        return -1;
+    }
 
     pColDef->loaded = false;
     pColDef->required = false;

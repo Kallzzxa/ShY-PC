@@ -134,7 +134,7 @@ enum VehiclePartPosn
 #define BIKE_MISC_B_POSN 12
 #define BIKE_MAX_POSNS 13
 
-#define NUM_VEHICLE_STRUCTURES 50  // real name unknown: CVehicleStructure's pool size (Android has the literal)
+#define NUM_VEHICLE_STRUCTURES 212  // expanded for SA-MP (was 50, matching ReSAMP)
 
 // CVehicleModelInfo::m_compRules: two rules, one per 16 bits, each with up to three extras' numbers in its low
 // nibbles (15: none) and its kind in the top nibble (0: no rule). Android's names, not confirmed as the original's;
@@ -155,7 +155,7 @@ enum VehiclePartPosn
 
 // a vehicle's tables. Real names unknown: Android has the literals
 #define NUM_VEHICLE_EXTRAS 6  // real name unknown: CVehicleStructure::m_pXtraAtomic, extra1 to extra6
-#define NUM_VEHICLE_COLOURS 128  // real name unknown: carcols.dat's colours (ms_vehicleColourTable)
+#define NUM_VEHICLE_COLOURS 256  // expanded for SA-MP carcols.dat (was 128, matching ReSAMP)
 #define NUM_VEHICLE_COLOUR_SLOTS 4  // real name unknown: a vehicle's primary to fourth colour
 #define MAX_POSSIBLE_VEHICLE_COLOURS 8  // real name unknown: carcols.dat's colour sets per vehicle
 #define NUM_VEHICLE_REMAPS 4  // real name unknown: m_remaps

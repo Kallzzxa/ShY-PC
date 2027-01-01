@@ -27,13 +27,14 @@ enum
 
 #define RESOURCE_ID_TXD 20000
 #define RESOURCE_ID_COL 25000
-#define RESOURCE_ID_IPL 25255
-#define RESOURCE_ID_DAT 25511
-#define RESOURCE_ID_IFP 25575
-#define RESOURCE_ID_RRR 25755
-#define RESOURCE_ID_SCM 26230
-#define RESOURCE_ID_LISTS 26312
-#define NUM_RESOURCE_IDS 26316
+// 4096 col slots for SA-MP 0.3.DL-R1 (keeps NUM_RESOURCE_IDS = 30157 < INT16_MAX)
+#define RESOURCE_ID_IPL (RESOURCE_ID_COL + 4096)
+#define RESOURCE_ID_DAT (RESOURCE_ID_IPL + 256)
+#define RESOURCE_ID_IFP (RESOURCE_ID_DAT + 64)
+#define RESOURCE_ID_RRR (RESOURCE_ID_IFP + 180)
+#define RESOURCE_ID_SCM (RESOURCE_ID_RRR + 475)
+#define RESOURCE_ID_LISTS (RESOURCE_ID_SCM + 82)
+#define NUM_RESOURCE_IDS (RESOURCE_ID_LISTS + 4)
 #define NUM_STREAMED_SCRIPTS (RESOURCE_ID_LISTS - RESOURCE_ID_SCM)  // Android's
 
 // the streaming channels (CdStream's first two) and the models one channel's read can hold. Real names unknown:
@@ -42,10 +43,10 @@ enum
 #define NUM_STREAMING_CHANNEL_MODELS 16  // real name unknown
 // the image files CStreaming can read (ms_files: gta3.img, gta_int.img and the ones the data files add), and the peds
 // it keeps streamed in for the zone (ms_pedsLoaded). Real names unknown: Android has the literals
-#define NUM_STREAMING_FILES 8  // real name unknown
+#define NUM_STREAMING_FILES 16  // expanded for SA-MP's SAMP.img/SAMPCOL.img/custom.img (ReSAMP)
 #define MAX_PEDS_LOADED 8  // real name unknown
 // the image start offsets and sizes CStreaming keeps (ms_imageOffsets, ms_imageSizes)
-#define NUM_STREAMING_IMAGES 6  // real name unknown
+#define NUM_STREAMING_IMAGES 16  // expanded for SA-MP's extra images (was 6)
 // what CStreaming::Init sets up (Android has the literals): ms_pExtraObjectsDir's entries, the memory streaming may use
 // and the vehicles it keeps loaded (stream.ini's memory and vehicles lines set them after), and ms_rwObjectInstances'
 // links
