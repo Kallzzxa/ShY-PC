@@ -518,6 +518,8 @@ CVehicleModelInfo *CModelInfo::AddVehicleModel(int32 index)
 CPedModelInfo *CModelInfo::AddPedModel(int32 index)
 {
     CPedModelInfo *pModel = ms_pedModelStore.GetNextItem();
+    if (!pModel)
+        return NULL;
 
     pModel->Init();
     SetModelInfo(index, pModel);

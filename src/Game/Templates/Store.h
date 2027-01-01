@@ -8,7 +8,7 @@ class CStore
 public:
     CStore() { m_nextItem = 0; }
     void Init() { m_nextItem = 0; }
-    T *GetNextItem() { return &m_storeArray[m_nextItem++]; }
+    T *GetNextItem() { return m_nextItem < SIZE ? &m_storeArray[m_nextItem++] : NULL; }
     T &operator[](int32 i) { return m_storeArray[i]; }
     int32 GetItemsUsed() { return m_nextItem; }
     void SetItemsUsed(int32 num) { m_nextItem = num; }
