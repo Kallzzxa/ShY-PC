@@ -1494,8 +1494,8 @@ static void OnRpcModelInfo(RPCParameters *p)
     }
 }
 
-static void *LzmaAllocFn(ISzAllocPtr, size_t size) { return std::malloc(size); }
-static void LzmaFreeFn(ISzAllocPtr, void *ptr) { std::free(ptr); }
+static void *LzmaAllocFn(void *, size_t size) { return std::malloc(size); }
+static void LzmaFreeFn(void *, void *ptr) { std::free(ptr); }
 
 static void OnRpcModelFile(RPCParameters *p)
 {
@@ -1542,7 +1542,7 @@ static void OnRpcModelFile(RPCParameters *p)
         if (stage == 2) {
             if (unpackedSize > 0) {
                 static const uint8_t kLzmaProps[LZMA_PROPS_SIZE] = {0x5D, 0, 0, 1, 0};
-                static const ISzAlloc kAlloc = {LzmaAllocFn, LzmaFreeFn};
+                static ISzAlloc kAlloc = {LzmaAllocFn, LzmaFreeFn};
                 uint8_t outBuf[4096];
                 SizeT outLen = unpackedSize;
                 SizeT inLen = g_directDl.compressed.size();
