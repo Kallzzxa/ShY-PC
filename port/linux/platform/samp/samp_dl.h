@@ -16,7 +16,10 @@ extern "C" {
 #define SAMP_DL_MAX_OBJECTS 128
 #define SAMP_DL_MAX_LABELS 64
 #define SAMP_DL_MAX_TEXTDRAWS 64
+#define SAMP_DL_MAX_PICKUPS 128
 #define SAMP_DL_MAX_KILLFEED 5
+#define SAMP_DL_MAX_CUSTOM_MODELS 256
+#define SAMP_DL_MAX_REMOVE_BUILDINGS 64
 #define SAMP_DL_NAME_LEN 28
 
 enum SampDlConnState {
@@ -43,6 +46,8 @@ typedef struct SampDlRemotePlayer {
     int armour;
     int weapon;
     int specialAction;
+    int inVehicleId;   // -1 = on foot
+    int seatId;        // 0 = driver, 1+ = passenger
     int dirtyPos;
     char name[SAMP_DL_NAME_LEN];
     char bubble[148];
@@ -54,6 +59,7 @@ typedef struct SampDlRemoteVehicle {
     int active;
     int vehicleId;
     int model;
+    int driverId;      // -1 = empty
     float pos[3];
     float vel[3];
     float headingRad;
@@ -69,8 +75,49 @@ typedef struct SampDlObject {
     int model;
     float pos[3];
     float rotDeg[3];
+    int moving;
+    float moveTarget[3];
+    float moveRotDeg[3];
+    float moveSpeed;
     int dirty;
 } SampDlObject;
+
+typedef struct SampDlPickup {
+    int active;
+    int pickupId;
+    int model;
+    int type;
+    float pos[3];
+} SampDlPickup;
+
+typedef struct SampDlCheckpoint {
+    int active;
+    float pos[3];
+    float radius;
+    int isRace;
+    int raceType;
+    float nextPos[3];
+} SampDlCheckpoint;
+
+typedef struct SampDlRemoveBuilding {
+    int modelId;
+    float pos[3];
+    float radius;
+} SampDlRemoveBuilding;
+
+typedef struct SampDlCustomModel {
+    int type;          // 1 = skin (ped), 2 = object (atomic)
+    int virtualWorld;
+    int baseModel;
+    int serverId;
+    uint32_t dffCrc;
+    uint32_t txdCrc;
+    uint32_t dffSize;
+    uint32_t txdSize;
+    int ready;         // 1 when both .dff & .txd exist in cache
+    char dffPath[256];
+    char txdPath[256];
+} SampDlCustomModel;
 
 typedef struct SampDlLabel {
     int active;
@@ -191,6 +238,7 @@ typedef struct SampDlState {
     int modelsTotal;
     int modelsDone;
     int isDownloading;
+    int customModelsVersion;
     char dlStatus[160];
 
     int chatCount;
@@ -213,6 +261,10 @@ void SampDlPoll(SampDlState *out);
 void SampDlPollRemotePlayers(SampDlRemotePlayer *out, int maxCount, int *outCount);
 void SampDlPollRemoteVehicles(SampDlRemoteVehicle *out, int maxCount, int *outCount);
 void SampDlPollObjects(SampDlObject *out, int maxCount, int *outCount);
+void SampDlPollPickups(SampDlPickup *out, int maxCount, int *outCount);
+void SampDlPollCheckpoints(SampDlCheckpoint *outNormal, SampDlCheckpoint *outRace);
+int SampDlPollRemoveBuildings(SampDlRemoveBuilding *out, int maxCount);
+void SampDlPollCustomModels(SampDlCustomModel *out, int maxCount, int *outCount);
 void SampDlPollLabels(SampDlLabel *out, int maxCount, int *outCount);
 void SampDlPollTextDraws(SampDlTextDraw *out, int maxCount, int *outCount);
 void SampDlPollScoreboard(SampDlScoreEntry *out, int maxCount, int *outCount);

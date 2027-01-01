@@ -29,10 +29,12 @@ class CWeaponModelInfo;
 #define MODELID_BODYPART_1 380
 #define MODELID_BODYPART_2 381
 
-#define NUM_MODEL_INFOS 20000
+#define NUM_STOCK_MODEL_INFOS 20000
+#define NUM_CUSTOM_MODEL_INFOS 512  // SA-MP 0.3.DL-R1 dynamic custom model slots
+#define NUM_MODEL_INFOS (NUM_STOCK_MODEL_INFOS + NUM_CUSTOM_MODEL_INFOS)
 
 // the model info stores' sizes (expanded for SA-MP 0.3.DL-R1 samp.saa/SAMP.ide, matching ReSAMP)
-#define NUM_ATOMIC_MODEL_INFOS 20000  // was 14000
+#define NUM_ATOMIC_MODEL_INFOS 20512  // was 14000 (+512 for 0.3.DL custom objects)
 #define NUM_DAMAGE_ATOMIC_MODEL_INFOS 128  // was 70
 #define NUM_LOD_ATOMIC_MODEL_INFOS 1  // real name unknown
 #define NUM_TIME_MODEL_INFOS 512  // was 169 (SAMP.ide tobj headroom)

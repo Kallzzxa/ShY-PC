@@ -2,6 +2,7 @@
 // Compiled in its own C++14 static library (gtasa_samp) linked to 1therealcloud/raknet.
 #include "samp_dl.h"
 #include "SHA1.h"
+#include "lzma/LzmaDec.h"
 
 #include <BitStream.h>
 #include <NetworkTypes.h>
@@ -40,6 +41,7 @@ enum {
     ID_NET_AUTH_KEY = 12,
     ID_NET_VEHICLE_SYNC = 200,
     ID_NET_PLAYER_SYNC = 207,
+    ID_NET_PASSENGER_SYNC = 211,
 };
 
 enum {
@@ -54,9 +56,14 @@ enum {
     RPC_ScrResetPlayerWeapons = 21,
     RPC_ScrGivePlayerWeapon = 22,
     RPC_ClientJoin = 25,
+    RPC_EnterVehicle = 26,
     RPC_ScrSetPlayerTime = 29,
     RPC_ScrWorldPlayerAdd = 32,
     RPC_ScrCreate3DTextLabel = 36,
+    RPC_ScrDisableCheckpoint = 37,
+    RPC_ScrSetRaceCheckpoint = 38,
+    RPC_ScrDisableRaceCheckpoint = 39,
+    RPC_ScrRemoveBuildingForPlayer = 43,
     RPC_ScrCreateObject = 44,
     RPC_ScrSetObjectPosition = 45,
     RPC_ScrSetObjectRotation = 46,
@@ -68,6 +75,7 @@ enum {
     RPC_ScrChatBubble = 59,
     RPC_ScrShowDialog = 61,
     RPC_DialogResponse = 62,
+    RPC_ScrDestroyPickup = 63,
     RPC_ScrSetPlayerArmor = 66,
     RPC_ScrSetPlayerArmedWeapon = 67,
     RPC_ScrSetSpawnInfo = 68,
@@ -77,9 +85,13 @@ enum {
     RPC_ScrDisplayGametext = 73,
     RPC_ScrClientMessage = 93,
     RPC_ScrSetWorldTime = 94,
+    RPC_ScrCreatePickup = 95,
+    RPC_ScrMoveObject = 99,
     RPC_Chat = 101,
     RPC_ClientCheck = 103,
     RPC_ScrTextDrawSetString = 105,
+    RPC_ScrSetCheckpoint = 107,
+    RPC_ScrStopObject = 122,
     RPC_RequestClass = 128,
     RPC_RequestSpawn = 129,
     RPC_ConnectionRejected = 130,
@@ -91,6 +103,7 @@ enum {
     RPC_ScrSetGravity = 146,
     RPC_ScrSetWeather = 152,
     RPC_ScrSetPlayerSkin = 153,
+    RPC_ExitVehicle = 154,
     RPC_UpdateScoresPingsIPs = 155,
     RPC_ScrSetPlayerInterior = 156,
     RPC_ScrSetPlayerCameraPosition = 157,
@@ -100,6 +113,7 @@ enum {
     RPC_ScrWorldVehicleAdd = 164,
     RPC_ScrWorldVehicleRemove = 165,
     RPC_ScrModelInfo = 179,
+    RPC_ScrCustomModelsReset = 180,
     RPC_RequestDFF = 181,
     RPC_RequestTXD = 182,
     RPC_ScrModelFile = 183,
@@ -481,8 +495,25 @@ static std::deque<OutMsg> g_outQueue;
 static std::map<int, PlayerMeta> g_players;
 static std::map<int, SampDlRemoteVehicle> g_vehicles;
 static std::map<int, SampDlObject> g_objects;
+static std::map<int, SampDlPickup> g_pickups;
 static std::map<int, SampDlLabel> g_labels;
 static std::map<int, SampDlTextDraw> g_textDraws;
+static std::map<int, SampDlCustomModel> g_customModels;
+static std::deque<SampDlRemoveBuilding> g_removeBuildings;
+static SampDlCheckpoint g_checkpoint;
+static SampDlCheckpoint g_raceCheckpoint;
+
+struct DirectDlState {
+    bool active = false;
+    int fileType = 0;
+    uint32_t crc = 0;
+    uint32_t downloaded = 0;
+    FILE *fp = nullptr;
+    std::string tempPath;
+    std::string finalPath;
+    std::vector<uint8_t> compressed;
+};
+static DirectDlState g_directDl;
 
 static std::set<uint64_t> g_seenModelKeys;
 static std::deque<DlModelReq> g_dlQueue;
@@ -637,6 +668,7 @@ static void OnRpcInitGame(RPCParameters *p)
     self.net.active = 1;
     self.net.streamed = 0;
     self.net.playerId = myId;
+    self.net.inVehicleId = -1;
     self.net.color = 0xFFFFFFFFu;
     std::snprintf(self.net.name, sizeof(self.net.name), "%s", g_nick.c_str());
 }
@@ -1045,6 +1077,8 @@ static void OnRpcWorldPlayerAdd(RPCParameters *p)
     pm.net.skin = skin; pm.net.customSkin = customSkin; pm.net.color = col;
     pm.net.pos[0] = pos[0]; pm.net.pos[1] = pos[1]; pm.net.pos[2] = pos[2];
     pm.net.headingRad = rot * (3.14159265f / 180.0f);
+    pm.net.inVehicleId = -1;
+    pm.net.seatId = 0;
     pm.net.health = 100; pm.net.dirtyPos = 1;
 }
 
@@ -1070,6 +1104,7 @@ static void OnRpcWorldVehicleAdd(RPCParameters *p)
     rv.pos[0] = v.vecPos.x; rv.pos[1] = v.vecPos.y; rv.pos[2] = v.vecPos.z;
     rv.headingRad = v.fRotation * (3.14159265f / 180.0f);
     rv.health = std::isfinite(v.fHealth) ? v.fHealth : 1000.0f;
+    rv.driverId = -1;
     rv.color1 = v.aColor1; rv.color2 = v.aColor2; rv.dirtyPos = 1;
 }
 
@@ -1132,6 +1167,139 @@ static void OnRpcDestroyObject(RPCParameters *p)
     uint16_t oid = 0; if (!bs.Read(oid)) return;
     std::lock_guard<std::mutex> lock(g_lock);
     g_objects.erase(oid);
+}
+
+static void OnRpcMoveObject(RPCParameters *p)
+{
+    RakNet::BitStream bs(p->input, (p->numberOfBitsOfData + 7) / 8, false);
+    uint16_t oid = 0; Vec3Packed origin = {0}, target = {0}, rot = {0}; float speed = 0;
+    if (!bs.Read(oid) ||
+        !bs.Read(origin.x) || !bs.Read(origin.y) || !bs.Read(origin.z) ||
+        !bs.Read(target.x) || !bs.Read(target.y) || !bs.Read(target.z) ||
+        !bs.Read(speed)) return;
+    bool hasRot = bs.Read(rot.x) && bs.Read(rot.y) && bs.Read(rot.z);
+    if (!std::isfinite(target.x) || !std::isfinite(target.y) || !std::isfinite(target.z) || !std::isfinite(speed)) return;
+    std::lock_guard<std::mutex> lock(g_lock);
+    auto it = g_objects.find(oid);
+    if (it != g_objects.end()) {
+        it->second.pos[0] = origin.x; it->second.pos[1] = origin.y; it->second.pos[2] = origin.z;
+        it->second.moveTarget[0] = target.x; it->second.moveTarget[1] = target.y; it->second.moveTarget[2] = target.z;
+        if (hasRot) {
+            it->second.moveRotDeg[0] = rot.x; it->second.moveRotDeg[1] = rot.y; it->second.moveRotDeg[2] = rot.z;
+        }
+        it->second.moveSpeed = speed > 0.01f ? speed : 0.01f;
+        it->second.moving = 1;
+        it->second.dirty = 1;
+    }
+}
+
+static void OnRpcStopObject(RPCParameters *p)
+{
+    RakNet::BitStream bs(p->input, (p->numberOfBitsOfData + 7) / 8, false);
+    uint16_t oid = 0; if (!bs.Read(oid)) return;
+    std::lock_guard<std::mutex> lock(g_lock);
+    auto it = g_objects.find(oid);
+    if (it != g_objects.end()) it->second.moving = 0;
+}
+
+static void OnRpcCreatePickup(RPCParameters *p)
+{
+    RakNet::BitStream bs(p->input, (p->numberOfBitsOfData + 7) / 8, false);
+    int32_t pid = 0, model = 0, type = 0; Vec3Packed pos = {0};
+    if (!bs.Read(pid) || !bs.Read(model) || !bs.Read(type) ||
+        !bs.Read(pos.x) || !bs.Read(pos.y) || !bs.Read(pos.z)) return;
+    if (pid < 0 || !std::isfinite(pos.x) || !std::isfinite(pos.y) || !std::isfinite(pos.z)) return;
+    std::lock_guard<std::mutex> lock(g_lock);
+    if (g_pickups.size() >= SAMP_DL_MAX_PICKUPS && g_pickups.find(pid) == g_pickups.end()) return;
+    SampDlPickup &pk = g_pickups[pid];
+    pk.active = 1; pk.pickupId = pid; pk.model = model; pk.type = type;
+    pk.pos[0] = pos.x; pk.pos[1] = pos.y; pk.pos[2] = pos.z;
+}
+
+static void OnRpcDestroyPickup(RPCParameters *p)
+{
+    RakNet::BitStream bs(p->input, (p->numberOfBitsOfData + 7) / 8, false);
+    int32_t pid = 0; if (!bs.Read(pid)) return;
+    std::lock_guard<std::mutex> lock(g_lock);
+    g_pickups.erase(pid);
+}
+
+static void OnRpcSetCheckpoint(RPCParameters *p)
+{
+    RakNet::BitStream bs(p->input, (p->numberOfBitsOfData + 7) / 8, false);
+    float x = 0, y = 0, z = 0, radius = 3.0f;
+    if (!bs.Read(x) || !bs.Read(y) || !bs.Read(z) || !bs.Read(radius)) return;
+    if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z) || !std::isfinite(radius)) return;
+    std::lock_guard<std::mutex> lock(g_lock);
+    g_checkpoint.active = 1; g_checkpoint.isRace = 0;
+    g_checkpoint.pos[0] = x; g_checkpoint.pos[1] = y; g_checkpoint.pos[2] = z;
+    g_checkpoint.radius = radius > 0.2f ? radius : 3.0f;
+}
+
+static void OnRpcDisableCheckpoint(RPCParameters *)
+{
+    std::lock_guard<std::mutex> lock(g_lock);
+    g_checkpoint.active = 0;
+}
+
+static void OnRpcSetRaceCheckpoint(RPCParameters *p)
+{
+    RakNet::BitStream bs(p->input, (p->numberOfBitsOfData + 7) / 8, false);
+    uint8_t type = 0; float x = 0, y = 0, z = 0, nx = 0, ny = 0, nz = 0, r = 4.0f;
+    if (!bs.Read(type) || !bs.Read(x) || !bs.Read(y) || !bs.Read(z) ||
+        !bs.Read(nx) || !bs.Read(ny) || !bs.Read(nz) || !bs.Read(r)) return;
+    if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z) || !std::isfinite(r)) return;
+    std::lock_guard<std::mutex> lock(g_lock);
+    g_raceCheckpoint.active = 1; g_raceCheckpoint.isRace = 1; g_raceCheckpoint.raceType = type;
+    g_raceCheckpoint.pos[0] = x; g_raceCheckpoint.pos[1] = y; g_raceCheckpoint.pos[2] = z;
+    g_raceCheckpoint.nextPos[0] = nx; g_raceCheckpoint.nextPos[1] = ny; g_raceCheckpoint.nextPos[2] = nz;
+    g_raceCheckpoint.radius = r > 0.2f ? r : 4.0f;
+}
+
+static void OnRpcDisableRaceCheckpoint(RPCParameters *)
+{
+    std::lock_guard<std::mutex> lock(g_lock);
+    g_raceCheckpoint.active = 0;
+}
+
+static void OnRpcRemoveBuilding(RPCParameters *p)
+{
+    RakNet::BitStream bs(p->input, (p->numberOfBitsOfData + 7) / 8, false);
+    int32_t modelId = 0; Vec3Packed pos = {0}; float radius = 0;
+    if (!bs.Read(modelId) || !bs.Read(pos.x) || !bs.Read(pos.y) || !bs.Read(pos.z) || !bs.Read(radius)) return;
+    if (!std::isfinite(pos.x) || !std::isfinite(pos.y) || !std::isfinite(pos.z) || !std::isfinite(radius)) return;
+    std::lock_guard<std::mutex> lock(g_lock);
+    if (g_removeBuildings.size() < SAMP_DL_MAX_REMOVE_BUILDINGS) {
+        SampDlRemoveBuilding rb;
+        rb.modelId = modelId; rb.pos[0] = pos.x; rb.pos[1] = pos.y; rb.pos[2] = pos.z; rb.radius = radius;
+        g_removeBuildings.push_back(rb);
+    }
+}
+
+static void OnRpcEnterVehicle(RPCParameters *p)
+{
+    RakNet::BitStream bs(p->input, (p->numberOfBitsOfData + 7) / 8, false);
+    uint16_t pid = 0, vid = 0; uint8_t pass = 0;
+    if (!bs.Read(pid) || !bs.Read(vid) || !bs.Read(pass)) return;
+    std::lock_guard<std::mutex> lock(g_lock);
+    auto it = g_players.find(pid);
+    if (it != g_players.end()) {
+        it->second.net.inVehicleId = vid;
+        it->second.net.seatId = pass ? 1 : 0;
+    }
+}
+
+static void OnRpcExitVehicle(RPCParameters *p)
+{
+    RakNet::BitStream bs(p->input, (p->numberOfBitsOfData + 7) / 8, false);
+    uint16_t pid = 0, vid = 0;
+    if (!bs.Read(pid) || !bs.Read(vid)) return;
+    std::lock_guard<std::mutex> lock(g_lock);
+    auto it = g_players.find(pid);
+    if (it != g_players.end()) {
+        it->second.net.inVehicleId = -1;
+        it->second.net.seatId = 0;
+    }
 }
 
 static void OnRpcCreate3DTextLabel(RPCParameters *p)
@@ -1226,6 +1394,52 @@ static void OnRpcClientCheck(RPCParameters *p)
     g_outQueue.push_back(std::move(m));
 }
 
+static void MarkCustomModelsReadyLocked()
+{
+    bool changed = false;
+    for (auto &kv : g_customModels) {
+        SampDlCustomModel &cm = kv.second;
+        if (!cm.ready && cm.dffPath[0] && cm.txdPath[0] &&
+            FileExistsNonEmpty(cm.dffPath) && FileExistsNonEmpty(cm.txdPath)) {
+            cm.ready = 1;
+            changed = true;
+        }
+    }
+    if (changed)
+        g_state.customModelsVersion++;
+}
+
+static void CloseDirectDlLocked(bool commit)
+{
+    if (g_directDl.fp) {
+        fclose(g_directDl.fp);
+        g_directDl.fp = nullptr;
+    }
+    if (commit && g_directDl.downloaded > 0) {
+        std::remove(g_directDl.finalPath.c_str());
+        std::rename(g_directDl.tempPath.c_str(), g_directDl.finalPath.c_str());
+        MarkCustomModelsReadyLocked();
+    } else if (!g_directDl.tempPath.empty()) {
+        std::remove(g_directDl.tempPath.c_str());
+    }
+    g_directDl.active = false;
+    g_directDl.compressed.clear();
+    g_directDl.downloaded = 0;
+}
+
+static void OnRpcCustomModelsReset(RPCParameters *)
+{
+    std::lock_guard<std::mutex> lock(g_lock);
+    g_customModels.clear();
+    g_seenModelKeys.clear();
+    g_dlQueue.clear();
+    CloseDirectDlLocked(false);
+    g_state.modelsTotal = 0;
+    g_state.modelsDone = 0;
+    g_state.customModelsVersion++;
+    fprintf(stderr, "samp-dl: RPC_ScrCustomModelsReset received\n");
+}
+
 static void OnRpcModelInfo(RPCParameters *p)
 {
     RakNet::BitStream bs(p->input, (p->numberOfBitsOfData + 7) / 8, false);
@@ -1239,6 +1453,29 @@ static void OnRpcModelInfo(RPCParameters *p)
 
     std::lock_guard<std::mutex> lock(g_lock);
     g_sawModelsInfo = true;
+    if (nDffCrc && nTxdCrc && nBaseModel >= 0 && nBaseModel < 20000) {
+        if (g_customModels.size() < SAMP_DL_MAX_CUSTOM_MODELS || g_customModels.count(nModel)) {
+            SampDlCustomModel &cm = g_customModels[nModel];
+            std::memset(&cm, 0, sizeof(cm));
+            cm.type = nType;
+            cm.virtualWorld = nWorld;
+            cm.baseModel = nBaseModel;
+            cm.serverId = nModel;
+            cm.dffCrc = nDffCrc;
+            cm.txdCrc = nTxdCrc;
+            cm.dffSize = nDffSize;
+            cm.txdSize = nTxdSize;
+            std::string dp = ModelFilePath(g_cacheDir, 1, nDffCrc);
+            std::string tp = ModelFilePath(g_cacheDir, 2, nTxdCrc);
+            std::snprintf(cm.dffPath, sizeof(cm.dffPath), "%s", dp.c_str());
+            std::snprintf(cm.txdPath, sizeof(cm.txdPath), "%s", tp.c_str());
+            if (FileExistsNonEmpty(dp) && FileExistsNonEmpty(tp)) {
+                cm.ready = 1;
+                g_state.customModelsVersion++;
+            }
+        }
+    }
+
     auto queueIfNew = [&](int ftype, uint32_t crc, uint32_t sz) {
         if (!crc || !sz) return;
         uint64_t key = (uint64_t(ftype) << 32) | crc;
@@ -1251,11 +1488,14 @@ static void OnRpcModelInfo(RPCParameters *p)
     queueIfNew(2, nTxdCrc, nTxdSize);
 
     if (nCount > 0 && nIndex + 1 >= nCount) {
-        fprintf(stderr, "samp-dl: ModelInfo list complete (%u/%u, %d unique files)\n",
-                nIndex + 1, nCount, g_state.modelsTotal);
+        fprintf(stderr, "samp-dl: ModelInfo list complete (%u/%u, %d unique files, %zu models)\n",
+                nIndex + 1, nCount, g_state.modelsTotal, g_customModels.size());
         PumpDownloadQueueLocked();
     }
 }
+
+static void *LzmaAllocFn(ISzAllocPtr, size_t size) { return std::malloc(size); }
+static void LzmaFreeFn(ISzAllocPtr, void *ptr) { std::free(ptr); }
 
 static void OnRpcModelFile(RPCParameters *p)
 {
@@ -1276,7 +1516,53 @@ static void OnRpcModelFile(RPCParameters *p)
         std::snprintf(g_dlTask.destPath, sizeof(g_dlTask.destPath), "%s", dest.c_str());
         fprintf(stderr, "samp-dl: ModelFile URL [%d/%d] 0x%08X -> %s\n",
                 g_state.modelsDone + 1, g_state.modelsTotal, crc, url.c_str());
+    } else if (status == TRANSFER_BEGIN) {
+        uint8_t ftype = 0; uint32_t crc = 0;
+        if (!bs.Read(ftype) || !bs.Read(crc)) return;
+        CloseDirectDlLocked(false);
+        g_directDl.active = true;
+        g_directDl.fileType = ftype;
+        g_directDl.crc = crc;
+        g_directDl.finalPath = ModelFilePath(g_cacheDir, ftype, crc);
+        g_directDl.tempPath = g_directDl.finalPath + ".temp";
+        g_directDl.fp = std::fopen(g_directDl.tempPath.c_str(), "wb");
+        fprintf(stderr, "samp-dl: ModelFile DIRECT [%d/%d] 0x%08X.%s\n",
+                g_state.modelsDone + 1, g_state.modelsTotal, crc, ftype == 2 ? "txd" : "dff");
+    } else if (status == TRANSFER_CHUNK) {
+        uint8_t stage = 0; uint32_t unpackedSize = 0; int32_t len = 0;
+        if (!bs.Read(stage) || !bs.Read(unpackedSize) || !bs.Read(len)) return;
+        if ((stage != 1 && stage != 2) || len < 0 || len > 4096 || unpackedSize > 4096) return;
+        if (!g_directDl.active || !g_directDl.fp) return;
+        if (len > 0) {
+            size_t oldSz = g_directDl.compressed.size();
+            if (oldSz + (size_t)len > 8192) { CloseDirectDlLocked(false); return; }
+            g_directDl.compressed.resize(oldSz + (size_t)len);
+            if (!bs.Read(reinterpret_cast<char *>(g_directDl.compressed.data() + oldSz), len)) return;
+        }
+        if (stage == 2) {
+            if (unpackedSize > 0) {
+                static const uint8_t kLzmaProps[LZMA_PROPS_SIZE] = {0x5D, 0, 0, 1, 0};
+                static const ISzAlloc kAlloc = {LzmaAllocFn, LzmaFreeFn};
+                uint8_t outBuf[4096];
+                SizeT outLen = unpackedSize;
+                SizeT inLen = g_directDl.compressed.size();
+                ELzmaStatus lzStatus = LZMA_STATUS_NOT_SPECIFIED;
+                SRes res = LzmaDecode(outBuf, &outLen, g_directDl.compressed.data(), &inLen,
+                                      kLzmaProps, LZMA_PROPS_SIZE, LZMA_FINISH_ANY, &lzStatus, &kAlloc);
+                if (res == SZ_OK && outLen == unpackedSize) {
+                    if (std::fwrite(outBuf, 1, outLen, g_directDl.fp) == outLen)
+                        g_directDl.downloaded += static_cast<uint32_t>(outLen);
+                } else {
+                    fprintf(stderr, "samp-dl: LZMA decode failed res=%d out=%zu exp=%u\n",
+                            (int)res, (size_t)outLen, unpackedSize);
+                    CloseDirectDlLocked(false);
+                }
+            }
+            g_directDl.compressed.clear();
+        }
     } else if (status == TRANSFER_END || status == TRANSFER_ERROR) {
+        if (g_directDl.active)
+            CloseDirectDlLocked(status == TRANSFER_END);
         g_dlInFlight = false;
         g_state.modelsDone++;
         if (g_state.modelsTotal > 0)
@@ -1333,6 +1619,8 @@ static void OnPacketPlayerSync(RakNet::BitStream &bs)
     pl.health = hp; pl.armour = ar;
     pl.weapon = wep & 0x3F;
     pl.specialAction = action;
+    pl.inVehicleId = -1;
+    pl.seatId = 0;
     pl.dirtyPos = 1;
 }
 
@@ -1360,7 +1648,44 @@ static void OnPacketVehicleSync(RakNet::BitStream &bs)
         rv.vel[0] = vel.x; rv.vel[1] = vel.y; rv.vel[2] = vel.z;
         rv.headingRad = QuatToHeadingRad(q);
         rv.health = static_cast<float>(carHpU16);
+        rv.driverId = pid;
         rv.dirtyPos = 1;
+    }
+    auto pit = g_players.find(pid);
+    if (pit != g_players.end()) {
+        SampDlRemotePlayer &pl = pit->second.net;
+        pl.streamed = 1;
+        pl.inVehicleId = vid;
+        pl.seatId = 0;
+        pl.pos[0] = pos.x; pl.pos[1] = pos.y; pl.pos[2] = pos.z;
+        pl.vel[0] = vel.x; pl.vel[1] = vel.y; pl.vel[2] = vel.z;
+        pl.headingRad = QuatToHeadingRad(q);
+        pl.health = hp; pl.armour = ar;
+        pl.weapon = wep & 0x3F;
+        pl.dirtyPos = 1;
+    }
+}
+
+static void OnPacketPassengerSync(RakNet::BitStream &bs)
+{
+    uint16_t pid = 0, vid = 0, lr = 0, ud = 0, keys = 0;
+    uint8_t seatByte = 0, wep = 0, hp = 100, ar = 0;
+    Vec3Packed pos = {0};
+    if (!bs.Read(pid) || !bs.Read(vid) || !bs.Read(seatByte) || !bs.Read(wep) ||
+        !bs.Read(hp) || !bs.Read(ar) || !bs.Read(lr) || !bs.Read(ud) || !bs.Read(keys) ||
+        !bs.Read(reinterpret_cast<char *>(&pos), sizeof(pos))) return;
+    if (!std::isfinite(pos.x) || !std::isfinite(pos.y) || !std::isfinite(pos.z)) return;
+    std::lock_guard<std::mutex> lock(g_lock);
+    auto pit = g_players.find(pid);
+    if (pit != g_players.end()) {
+        SampDlRemotePlayer &pl = pit->second.net;
+        pl.streamed = 1;
+        pl.inVehicleId = vid;
+        pl.seatId = seatByte & 0x3F;
+        pl.pos[0] = pos.x; pl.pos[1] = pos.y; pl.pos[2] = pos.z;
+        pl.health = hp; pl.armour = ar;
+        pl.weapon = wep & 0x3F;
+        pl.dirtyPos = 1;
     }
 }
 
@@ -1518,6 +1843,17 @@ static void NetThreadMain()
     RegisterRpc(RPC_ScrSetObjectPosition, OnRpcSetObjectPos);
     RegisterRpc(RPC_ScrSetObjectRotation, OnRpcSetObjectRot);
     RegisterRpc(RPC_ScrDestroyObject, OnRpcDestroyObject);
+    RegisterRpc(RPC_ScrMoveObject, OnRpcMoveObject);
+    RegisterRpc(RPC_ScrStopObject, OnRpcStopObject);
+    RegisterRpc(RPC_ScrCreatePickup, OnRpcCreatePickup);
+    RegisterRpc(RPC_ScrDestroyPickup, OnRpcDestroyPickup);
+    RegisterRpc(RPC_ScrSetCheckpoint, OnRpcSetCheckpoint);
+    RegisterRpc(RPC_ScrDisableCheckpoint, OnRpcDisableCheckpoint);
+    RegisterRpc(RPC_ScrSetRaceCheckpoint, OnRpcSetRaceCheckpoint);
+    RegisterRpc(RPC_ScrDisableRaceCheckpoint, OnRpcDisableRaceCheckpoint);
+    RegisterRpc(RPC_ScrRemoveBuildingForPlayer, OnRpcRemoveBuilding);
+    RegisterRpc(RPC_EnterVehicle, OnRpcEnterVehicle);
+    RegisterRpc(RPC_ExitVehicle, OnRpcExitVehicle);
     RegisterRpc(RPC_ScrCreate3DTextLabel, OnRpcCreate3DTextLabel);
     RegisterRpc(RPC_ScrDestroy3DTextLabel, OnRpcDestroy3DTextLabel);
     RegisterRpc(RPC_ScrShowTextDraw, OnRpcShowTextDraw);
@@ -1526,6 +1862,7 @@ static void NetThreadMain()
     RegisterRpc(RPC_ConnectionRejected, OnRpcConnectionRejected);
     RegisterRpc(RPC_ClientCheck, OnRpcClientCheck);
     RegisterRpc(RPC_ScrModelInfo, OnRpcModelInfo);
+    RegisterRpc(RPC_ScrCustomModelsReset, OnRpcCustomModelsReset);
     RegisterRpc(RPC_ScrModelFile, OnRpcModelFile);
     RegisterRpc(RPC_ScrModelsFinished, OnRpcModelsFinished);
 
@@ -1561,6 +1898,8 @@ static void NetThreadMain()
                     OnPacketPlayerSync(bs);
                 } else if (id == ID_NET_VEHICLE_SYNC) {
                     OnPacketVehicleSync(bs);
+                } else if (id == ID_NET_PASSENGER_SYNC) {
+                    OnPacketPassengerSync(bs);
                 } else if (id == ID_CONNECTION_ATTEMPT_FAILED) {
                     std::lock_guard<std::mutex> lock(g_lock);
                     SetStatusLocked(SAMP_STATE_FAILED, "Connection attempt failed");
@@ -1620,7 +1959,11 @@ extern "C" void SampDlStart(const char *host, int port, const char *nick, const 
         g_state.nameTagDrawDist = 70.0f;
         g_chat.clear(); g_kills.clear(); g_outQueue.clear();
         g_players.clear(); g_vehicles.clear(); g_objects.clear();
-        g_labels.clear(); g_textDraws.clear();
+        g_pickups.clear(); g_labels.clear(); g_textDraws.clear();
+        g_customModels.clear(); g_removeBuildings.clear();
+        std::memset(&g_checkpoint, 0, sizeof(g_checkpoint));
+        std::memset(&g_raceCheckpoint, 0, sizeof(g_raceCheckpoint));
+        CloseDirectDlLocked(false);
         g_seenModelKeys.clear(); g_dlQueue.clear();
         g_dlInFlight = false; g_sentModelsComplete = false;
         g_sentInitialClassReq = false; g_sawModelsInfo = false;
@@ -1712,6 +2055,51 @@ extern "C" void SampDlPollObjects(SampDlObject *out, int maxCount, int *outCount
     if (outCount) *outCount = n;
 }
 
+extern "C" void SampDlPollPickups(SampDlPickup *out, int maxCount, int *outCount)
+{
+    if (outCount) *outCount = 0;
+    if (!out || maxCount <= 0) return;
+    std::lock_guard<std::mutex> lock(g_lock);
+    int n = 0;
+    for (const auto &kv : g_pickups) {
+        if (n >= maxCount) break;
+        out[n++] = kv.second;
+    }
+    if (outCount) *outCount = n;
+}
+
+extern "C" void SampDlPollCheckpoints(SampDlCheckpoint *outNormal, SampDlCheckpoint *outRace)
+{
+    std::lock_guard<std::mutex> lock(g_lock);
+    if (outNormal) *outNormal = g_checkpoint;
+    if (outRace) *outRace = g_raceCheckpoint;
+}
+
+extern "C" int SampDlPollRemoveBuildings(SampDlRemoveBuilding *out, int maxCount)
+{
+    if (!out || maxCount <= 0) return 0;
+    std::lock_guard<std::mutex> lock(g_lock);
+    int n = 0;
+    while (!g_removeBuildings.empty() && n < maxCount) {
+        out[n++] = g_removeBuildings.front();
+        g_removeBuildings.pop_front();
+    }
+    return n;
+}
+
+extern "C" void SampDlPollCustomModels(SampDlCustomModel *out, int maxCount, int *outCount)
+{
+    if (outCount) *outCount = 0;
+    if (!out || maxCount <= 0) return;
+    std::lock_guard<std::mutex> lock(g_lock);
+    int n = 0;
+    for (const auto &kv : g_customModels) {
+        if (n >= maxCount) break;
+        if (kv.second.ready) out[n++] = kv.second;
+    }
+    if (outCount) *outCount = n;
+}
+
 extern "C" void SampDlPollLabels(SampDlLabel *out, int maxCount, int *outCount)
 {
     if (outCount) *outCount = 0;
@@ -1779,6 +2167,8 @@ extern "C" void SampDlCompleteDownloadTask(int seq, int success)
         g_dlTask.active = 0;
         g_dlInFlight = false;
         g_state.modelsDone++;
+        if (success)
+            MarkCustomModelsReadyLocked();
         fprintf(stderr, "samp-dl: Download %s [%d/%d] 0x%08X\n",
                 success ? "OK" : "FAILED", g_state.modelsDone, g_state.modelsTotal, g_dlTask.crc);
         PumpDownloadQueueLocked();

@@ -218,12 +218,16 @@ target_compile_options(gtasa_raknet PRIVATE -std=gnu++14 -fPIC -O2 -w)
 add_library(gtasa_samp STATIC
     ${PORT_LINUX}/platform/samp/samp_dl.cpp
     ${PORT_LINUX}/platform/samp/samp_archive.cpp
-    ${PORT_LINUX}/platform/samp/SHA1.cpp)
+    ${PORT_LINUX}/platform/samp/SHA1.cpp
+    ${PORT_LINUX}/platform/samp/lzma/LzmaDec.c)
 target_include_directories(gtasa_samp PUBLIC
-    ${PORT_LINUX}/platform/samp)
+    ${PORT_LINUX}/platform/samp
+    ${PORT_LINUX}/platform/samp/lzma)
 target_link_libraries(gtasa_samp PUBLIC gtasa_raknet)
-target_compile_definitions(gtasa_samp PRIVATE SHA1_LITTLE_ENDIAN)
+target_compile_definitions(gtasa_samp PRIVATE SHA1_LITTLE_ENDIAN _7ZIP_ST)
 target_compile_options(gtasa_samp PRIVATE -std=gnu++14 -fPIC -O2 -Wno-unused-parameter)
+set_source_files_properties(${PORT_LINUX}/platform/samp/lzma/LzmaDec.c PROPERTIES
+    COMPILE_OPTIONS "-std=gnu99;-fPIC;-O2;-w")
 
 set(GTASA_CORE_OBJECTS
     $<TARGET_OBJECTS:gtasa_game>
