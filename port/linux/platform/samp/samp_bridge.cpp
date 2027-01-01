@@ -29,6 +29,8 @@
 #include "ModelInfo/AtomicModelInfo.h"
 #include "ModelInfo/ModelInfo.h"
 #include "ModelInfo/PedModelInfo.h"
+#include "ModelInfo/VehicleModelInfo.h"
+#include "Objects/CutsceneObject.h"
 #include "Objects/Object.h"
 #include "Peds/Ped.h"
 #include "Peds/PedIntelligence.h"
@@ -266,14 +268,11 @@ static void SyncCustomModels(int version)
                 pmi->SetMotionAnimGroup(bp->GetMotionAnimGroup());
                 pmi->SetDefaultPedType(bp->GetDefaultPedType());
                 pmi->SetDefaultPedStats(bp->GetDefaultPedStats());
-                pmi->m_drivesWhichCars = bp->m_drivesWhichCars;
-                pmi->m_flags = bp->m_flags;
-                pmi->m_radio1 = bp->m_radio1;
-                pmi->m_radio2 = bp->m_radio2;
-                pmi->m_Race = bp->m_Race;
-                pmi->m_AudioPedType = bp->m_AudioPedType;
-                pmi->m_FirstVoice = bp->m_FirstVoice;
-                pmi->m_LastVoice = bp->m_LastVoice;
+                pmi->SetRace(bp->GetRace());
+                pmi->SetRadioStations(bp->GetFirstRadioStation(), bp->GetSecondRadioStation());
+                pmi->SetAudioPedType(bp->GetAudioPedType());
+                pmi->SetFirstVoice(bp->GetFirstVoice());
+                pmi->SetLastVoice(bp->GetLastVoice());
             }
             newMi = pmi;
         } else {
