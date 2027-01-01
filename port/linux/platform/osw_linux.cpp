@@ -45,6 +45,8 @@
 #include "Core/Camera.h"
 #include "Animation/CutsceneMgr.h"
 #include "Core/Pools.h"
+#include "Peds/PlayerPed.h"
+#include "Weapons/Weapon.h"
 #include "Weapons/WeaponInfo.h"
 #include "Vehicles/Vehicle.h"
 #include "win/GameState.h"
