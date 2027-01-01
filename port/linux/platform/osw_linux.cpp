@@ -2232,7 +2232,7 @@ int main(int argc, char **argv)
                 if (gGameState == GS_PLAYING_GAME && !CLoadingScreen::IsActive())
                     now |= 16;
                 // cutscene active (show SKIP button and hide gameplay controls)
-                if (gGameState == GS_PLAYING_GAME && (CCutsceneMgr::ms_running || TheCamera.m_WideScreenOn))
+                if (gGameState == GS_PLAYING_GAME && (CCutsceneMgr::IsCutsceneRunning() || TheCamera.m_WideScreenOn))
                     now |= 32;
                 if (now != padState) {
                     padState = now;
