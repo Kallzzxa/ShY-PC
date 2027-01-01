@@ -18,6 +18,7 @@
 extern "C" void PortMissionTick(void);  // port/linux/platform/mission_tools.cpp
 extern "C" void PortCoopTick(void);     // port/linux/platform/coop.cpp (private LAN co-op, off by default)
 extern "C" void PortSampTick(void);     // port/linux/platform/samp/samp_bridge.cpp (SA-MP 0.3.DL-R1, off by default)
+extern "C" int PortSampIsActive(void);
 extern "C" void PortCleoTick(void);     // port/linux/platform/cleo.cpp (experimental .cs scripts)
 #if defined(__ANDROID__)
 extern "C" void PortRadarTick(void);  // port/linux/platform/osw_linux.cpp (the minimap tap)
@@ -367,7 +368,12 @@ void CGame::ReInitGameObjectVariables()
         CCranes::InitCranes();
 
         CTheScripts::StartTestScript();
+#if defined(GTA_PORT)
+        if (!PortSampIsActive())
+            CTheScripts::Process();
+#else
         CTheScripts::Process();
+#endif
 
         TheCamera.Process();
         CTrain::InitTrains();
@@ -605,7 +611,12 @@ void CGame::Process()
 
         CWeather::Update();
 
+#if defined(GTA_PORT)
+        if (!PortSampIsActive())
+            CTheScripts::Process();
+#else
         CTheScripts::Process();
+#endif
 
         CCollision::Update();
 

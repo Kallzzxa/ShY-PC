@@ -2359,6 +2359,11 @@ int main(int argc, char **argv)
             SampleFrameRate();
             switch (gGameState) {
             case GS_START_UP:
+                if (PortSampIsActive()) {
+                    // SA-MP skips splashes and intro movies, matching ReSAMP.
+                    gGameState = GS_INIT_ONCE;
+                    break;
+                }
                 CLoadingScreen::LoadSplashes(true, false);
                 CLoadingScreen::Init(true, true);
                 CLoadingScreen::DoPCTitleFadeIn();
@@ -2435,6 +2440,24 @@ int main(int argc, char **argv)
                 }
 
                 ReleaseVideoPlayer();
+
+                if (PortSampIsActive()) {
+                    if (!CGame::InitialiseEssentialsAfterRW())
+                        RsGlobal.quit = TRUE;
+                    CGame::InitialiseCoreDataAfterRW();
+                    if (videoModeNotSelected) {
+                        FrontEndMenuManager.m_PrefsResolution = GcurSelVM;
+                        FrontEndMenuManager.m_PrefsResolutionDisp = GcurSelVM;
+                        videoModeNotSelected = FALSE;
+                    }
+                    FrontEndMenuManager.m_field33 = false;
+                    FrontEndMenuManager.m_MainMenu = false;
+                    FrontEndMenuManager.m_field5c = false;
+                    CTimer::Stop();
+                    PortSampStartConnect();
+                    gGameState = GS_INIT_PLAYING_GAME;
+                    break;
+                }
 
                 CLoadingScreen::Init(true, false);
                 CLoadingScreen::DoPCTitleFadeIn();

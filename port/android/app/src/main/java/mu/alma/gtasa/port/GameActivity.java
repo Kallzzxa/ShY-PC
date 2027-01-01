@@ -36,6 +36,7 @@ public class GameActivity extends SDLActivity {
     private TextView fpsView;
     private TextView coopHud;
     private boolean sampModeActive;
+    private SampUiHelper sampUi;
     private AlertDialog coopChatDialog;
     private AlertDialog missionDialog;
     private boolean missionDialogAnswered;
@@ -60,8 +61,13 @@ public class GameActivity extends SDLActivity {
     private final Runnable coopPoll = new Runnable() {
         @Override
         public void run() {
+            if (sampModeActive && sampUi != null) {
+                sampUi.update(nativeSampHud(), nativeSampChatLines(), nativeSampDialog(), nativeSampGameText());
+                coopHandler.postDelayed(this, 200);
+                return;
+            }
             if (coopHud != null) {
-                String text = sampModeActive ? nativeSampHud() : nativeCoopHud();
+                String text = nativeCoopHud();
                 if (text == null)
                     text = "";
                 if (!text.contentEquals(coopHud.getText()))
@@ -122,9 +128,33 @@ public class GameActivity extends SDLActivity {
 
         // SA-MP 0.3.DL-R1 or private co-op status and chat overlay.
         sampModeActive = prefs.getBoolean(LauncherSettings.KEY_SAMP_MODE, false);
-        if (mLayout != null && (sampModeActive || !"off".equals(prefs.getString(LauncherSettings.KEY_COOP_MODE,
-                LauncherSettings.DEFAULT_COOP_MODE))))
+        if (mLayout != null && sampModeActive) {
+            sampUi = new SampUiHelper(this, new SampUiHelper.Host() {
+                @Override
+                public void onTypingChanged(boolean typing) {
+                    nativeCoopTyping(typing);
+                }
+
+                @Override
+                public void onSendChat(String text) {
+                    nativeSampChat(text);
+                }
+
+                @Override
+                public void onSendDialogResponse(int dialogId, int button, int listItem, String input) {
+                    nativeSampDialogRespond(dialogId, button, listItem, input);
+                }
+
+                @Override
+                public void onSpawn() {
+                    nativeSampSpawn();
+                }
+            });
+            sampUi.attach(mLayout);
+        } else if (mLayout != null && !"off".equals(prefs.getString(LauncherSettings.KEY_COOP_MODE,
+                LauncherSettings.DEFAULT_COOP_MODE))) {
             buildCoopOverlay();
+        }
     }
 
     private void buildCoopOverlay() {
@@ -229,6 +259,8 @@ public class GameActivity extends SDLActivity {
             coopChatDialog.dismiss();
             coopChatDialog = null;
         }
+        if (sampUi != null)
+            sampUi.dismissAll();
         super.onPause();
     }
 
@@ -241,9 +273,9 @@ public class GameActivity extends SDLActivity {
             fpsHandler.removeCallbacks(fpsTick);
             fpsHandler.postDelayed(fpsTick, 1000);
         }
-        if (coopHud != null) {
+        if (coopHud != null || sampUi != null) {
             coopHandler.removeCallbacks(coopPoll);
-            coopHandler.postDelayed(coopPoll, 400);
+            coopHandler.postDelayed(coopPoll, sampUi != null ? 200 : 400);
         }
     }
 
@@ -349,7 +381,24 @@ public class GameActivity extends SDLActivity {
 
     private static native void nativeCoopTyping(boolean typing);
 
+    void openSampScoreboard() {
+        if (sampUi != null)
+            sampUi.showScoreboardWithData(nativeSampScoreboard());
+    }
+
     private static native String nativeSampHud();
+
+    private static native String nativeSampChatLines();
+
+    private static native String nativeSampDialog();
+
+    private static native void nativeSampDialogRespond(int dialogId, int button, int listItem, String input);
+
+    private static native String nativeSampScoreboard();
+
+    private static native String nativeSampGameText();
+
+    private static native void nativeSampSpawn();
 
     private static native void nativeSampChat(String text);
 

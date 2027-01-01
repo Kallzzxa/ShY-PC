@@ -4,12 +4,19 @@
 extern "C" {
 #endif
 
-// SA-MP 0.3.DL-R1 bridge into the ShY-PC game loop (follows the same pattern as coop.h).
+// SA-MP 0.3.DL-R1 bridge into the ShY-PC game loop.
 void PortSampInitialise(void);
+void PortSampStartConnect(void);
 void PortSampTick(void);
 int PortSampIsActive(void);
 void PortSampChat(const char *text);
+void PortSampSpawnNow(void);
 void PortSampHud(char *out, int size);
+void PortSampChatLines(char *out, int size);
+void PortSampDialog(char *out, int size);
+void PortSampDialogRespond(int dialogId, int button, int listItem, const char *input);
+void PortSampScoreboard(char *out, int size);
+void PortSampGameText(char *out, int size);
 
 #ifdef __cplusplus
 }

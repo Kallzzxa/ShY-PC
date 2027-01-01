@@ -30,7 +30,7 @@
 /* Bumped with build.gradle's versionName: the launcher shows the same string, so a
  * report can tell a new build from an old one at a glance. */
 #ifndef PORT_VERSION
-#define PORT_VERSION "1.4.0-samp1"
+#define PORT_VERSION "1.5.0-samp2"
 #endif
 
 /* The folder the player copies the PC game into (GateActivity checks it too). */
@@ -72,7 +72,13 @@ extern void PortCoopHud(char *out, int size);
 
 /* SA-MP 0.3.DL-R1 client (platform/samp/samp_bridge.cpp). */
 extern void PortSampChat(const char *text);
+extern void PortSampSpawnNow(void);
 extern void PortSampHud(char *out, int size);
+extern void PortSampChatLines(char *out, int size);
+extern void PortSampDialog(char *out, int size);
+extern void PortSampDialogRespond(int dialogId, int button, int listItem, const char *input);
+extern void PortSampScoreboard(char *out, int size);
+extern void PortSampGameText(char *out, int size);
 
 /* The co-op chat dialog has the window focus while the player types; the game
  * keeps running (platform/osw_linux.cpp's focus handler). */
@@ -208,11 +214,68 @@ JNIEXPORT void JNICALL Java_mu_alma_gtasa_port_GameActivity_nativeCoopTyping(JNI
 
 JNIEXPORT jstring JNICALL Java_mu_alma_gtasa_port_GameActivity_nativeSampHud(JNIEnv *env, jclass clazz)
 {
-    char text[1400];
+    char text[512];
 
     (void)clazz;
     PortSampHud(text, sizeof(text));
     return (*env)->NewStringUTF(env, text);
+}
+
+JNIEXPORT jstring JNICALL Java_mu_alma_gtasa_port_GameActivity_nativeSampChatLines(JNIEnv *env, jclass clazz)
+{
+    char text[4096];
+
+    (void)clazz;
+    PortSampChatLines(text, sizeof(text));
+    return (*env)->NewStringUTF(env, text);
+}
+
+JNIEXPORT jstring JNICALL Java_mu_alma_gtasa_port_GameActivity_nativeSampDialog(JNIEnv *env, jclass clazz)
+{
+    char text[5120];
+
+    (void)clazz;
+    PortSampDialog(text, sizeof(text));
+    return (*env)->NewStringUTF(env, text);
+}
+
+JNIEXPORT void JNICALL Java_mu_alma_gtasa_port_GameActivity_nativeSampDialogRespond(JNIEnv *env, jclass clazz,
+                                                                                    jint dialogId, jint button,
+                                                                                    jint listItem, jstring input)
+{
+    const char *chars = NULL;
+
+    (void)clazz;
+    if (input)
+        chars = (*env)->GetStringUTFChars(env, input, NULL);
+    PortSampDialogRespond((int)dialogId, (int)button, (int)listItem, chars ? chars : "");
+    if (chars)
+        (*env)->ReleaseStringUTFChars(env, input, chars);
+}
+
+JNIEXPORT jstring JNICALL Java_mu_alma_gtasa_port_GameActivity_nativeSampScoreboard(JNIEnv *env, jclass clazz)
+{
+    char text[4096];
+
+    (void)clazz;
+    PortSampScoreboard(text, sizeof(text));
+    return (*env)->NewStringUTF(env, text);
+}
+
+JNIEXPORT jstring JNICALL Java_mu_alma_gtasa_port_GameActivity_nativeSampGameText(JNIEnv *env, jclass clazz)
+{
+    char text[320];
+
+    (void)clazz;
+    PortSampGameText(text, sizeof(text));
+    return (*env)->NewStringUTF(env, text);
+}
+
+JNIEXPORT void JNICALL Java_mu_alma_gtasa_port_GameActivity_nativeSampSpawn(JNIEnv *env, jclass clazz)
+{
+    (void)env;
+    (void)clazz;
+    PortSampSpawnNow();
 }
 
 JNIEXPORT void JNICALL Java_mu_alma_gtasa_port_GameActivity_nativeSampChat(JNIEnv *env, jclass clazz, jstring text)
