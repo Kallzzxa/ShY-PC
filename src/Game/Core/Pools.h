@@ -28,19 +28,18 @@ class CVehicle;
 
 // Types used here whose definition isn't in the DWARF: char [128], char [236], char [68]
 
-// CPools::Initialise's pool sizes. Real names unknown: neither Android's text nor libGTASA's DWARF names them (Android
-// has the same literals, with larger PtrNode, building and dummy pools); named in Android's NUM_ convention
-#define NUM_PTRNODE_SINGLES 70000  // real name unknown
-#define NUM_PTRNODE_DOUBLES 3200  // real name unknown
-#define NUM_ENTRYINFONODES 500  // real name unknown
-#define NUM_PEDS 140  // real name unknown
-#define NUM_VEHICLES 110  // real name unknown
-#define NUM_BUILDINGS 13000  // real name unknown
-#define NUM_OBJECTS 350  // real name unknown
-#define NUM_DUMMIES 2500  // real name unknown
-#define NUM_COLMODELS 10150  // real name unknown
-#define NUM_TASKS 500  // real name unknown
-#define NUM_EVENTS 200  // real name unknown
+// Pool sizes expanded to match ReSAMP (SA-MP 0.3.DL-R1) so ColModel/Buildings/Vehicles/Objects never overflow.
+#define NUM_PTRNODE_SINGLES 300000  // was 70000
+#define NUM_PTRNODE_DOUBLES 210000  // was 3200
+#define NUM_ENTRYINFONODES 50000  // was 500
+#define NUM_PEDS 240  // was 140
+#define NUM_VEHICLES 710  // was 110
+#define NUM_BUILDINGS 20000  // was 13000
+#define NUM_OBJECTS 3100  // was 350
+#define NUM_DUMMIES 16000  // was 2500
+#define NUM_COLMODELS 0x7EFF  // was 10150 (32511 — fixes CBoundingBox::CBoundingBox()+58 fault 0x8)
+#define NUM_TASKS 1524  // was 500
+#define NUM_EVENTS 456  // was 200
 #define NUM_POINTROUTES 64  // real name unknown
 #define NUM_PATROLROUTES 32  // real name unknown
 #define NUM_NODEROUTES 64  // real name unknown
@@ -53,8 +52,8 @@ class CVehicle;
 // config raises them, but the arrays indexed by a pool slot are sized for the
 // highest the adjuster will go.
 #define NUM_PEDS_MAX 240
-#define NUM_VEHICLES_MAX 200
-#define NUM_OBJECTS_MAX 700
+#define NUM_VEHICLES_MAX 710
+#define NUM_OBJECTS_MAX 3100
 
 // The slots sized by hand, in bytes: each is its pool's largest class's size (Pools.cpp checks them under GTA_PORT).
 // Real names unknown: libGTASA's DWARF has only the char arrays
