@@ -116,6 +116,9 @@ void CLoadingScreen::NewChunkLoaded()
 
 void CLoadingScreen::RenderSplash()
 {
+    if (m_currDisplayedSplash < 0 || m_currDisplayedSplash >= NUM_LOADING_SPLASHES)
+        return;
+
     CSprite2d::InitPerFrame();
 
     CRect ScreenRect(-5.0f, -5.0f, RsGlobal.screenWidth + 5, RsGlobal.screenHeight + 5);

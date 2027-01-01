@@ -1,3 +1,4 @@
+#include <stdio.h>
 #include <string.h>
 #include <vector>
 #include "Game.h"
@@ -218,26 +219,50 @@ void CGame::InitAfterLostFocus()
 
 bool CGame::Initialise(const char *pDatFile)
 {
+#if defined(GTA_PORT)
+    if (PortSampIsActive()) fprintf(stderr, "samp-boot: Init1\n");
+#endif
     Init1(pDatFile);
 
     CColAccel::startCache();
 
+#if defined(GTA_PORT)
+    if (PortSampIsActive()) fprintf(stderr, "samp-boot: LoadLevel DEFAULT.DAT\n");
+#endif
     CFileLoader::LoadLevel("DATA\\DEFAULT.DAT");
+#if defined(GTA_PORT)
+    if (PortSampIsActive()) fprintf(stderr, "samp-boot: LoadLevel %s\n", pDatFile);
+#endif
     CFileLoader::LoadLevel(pDatFile);
 
     CColAccel::endCache();
 
+#if defined(GTA_PORT)
+    if (PortSampIsActive()) fprintf(stderr, "samp-boot: Init2\n");
+#endif
     Init2(pDatFile);
 
     InitUnknownRenderingSubsystem();
 
     LoadingScreen("Loading the Game", "Start script", NULL);
 
+#if defined(GTA_PORT)
+    if (PortSampIsActive()) fprintf(stderr, "samp-boot: StartTestScript\n");
+#endif
     CTheScripts::StartTestScript();
+#if defined(GTA_PORT)
+    if (PortSampIsActive()) fprintf(stderr, "samp-boot: CTheScripts::Process (init)\n");
+#endif
     CTheScripts::Process();
 
+#if defined(GTA_PORT)
+    if (PortSampIsActive()) fprintf(stderr, "samp-boot: TheCamera.Process\n");
+#endif
     TheCamera.Process();
 
+#if defined(GTA_PORT)
+    if (PortSampIsActive()) fprintf(stderr, "samp-boot: Init3\n");
+#endif
     Init3(pDatFile);
 
     return true;

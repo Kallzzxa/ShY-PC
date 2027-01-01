@@ -2077,6 +2077,22 @@ static void CrashHandler(int signal, siginfo_t *info, void *context)
                       signal, info ? info->si_code : 0, info ? info->si_addr : NULL, (void *)pc,
                       (unsigned)gGameState, (unsigned)CTimer::m_FrameCounter);
     CrashWrite(text);
+#if defined(__ANDROID__)
+    if (pc) {
+        Dl_info pcInfo;
+        memset(&pcInfo, 0, sizeof(pcInfo));
+        if (dladdr((void *)pc, &pcInfo)) {
+            if (!base && pcInfo.dli_fbase)
+                base = (uintptr_t)pcInfo.dli_fbase;
+            snprintf(text, sizeof(text), "  pc %s+%lx (%s+0x%lx)\n",
+                     pcInfo.dli_sname ? pcInfo.dli_sname : "?",
+                     pcInfo.dli_saddr ? (unsigned long)(pc - (uintptr_t)pcInfo.dli_saddr) : 0UL,
+                     pcInfo.dli_fname ? pcInfo.dli_fname : "?",
+                     pcInfo.dli_fbase ? (unsigned long)(pc - (uintptr_t)pcInfo.dli_fbase) : 0UL);
+            CrashWrite(text);
+        }
+    }
+#endif
 
     count = backtrace(frames, 64);
     for (i = 0; i < count; i++) {
@@ -2442,8 +2458,10 @@ int main(int argc, char **argv)
                 ReleaseVideoPlayer();
 
                 if (PortSampIsActive()) {
+                    fprintf(stderr, "samp-boot: GS_INIT_ONCE essentials\n");
                     if (!CGame::InitialiseEssentialsAfterRW())
                         RsGlobal.quit = TRUE;
+                    fprintf(stderr, "samp-boot: GS_INIT_ONCE core data\n");
                     CGame::InitialiseCoreDataAfterRW();
                     if (videoModeNotSelected) {
                         FrontEndMenuManager.m_PrefsResolution = GcurSelVM;
@@ -2453,8 +2471,11 @@ int main(int argc, char **argv)
                     FrontEndMenuManager.m_field33 = false;
                     FrontEndMenuManager.m_MainMenu = false;
                     FrontEndMenuManager.m_field5c = false;
+                    FrontEndMenuManager.DoSettingsBeforeStartingAGame();
+                    FrontEndMenuManager.m_WantsToRestartGame = false;
                     CTimer::Stop();
                     PortSampStartConnect();
+                    fprintf(stderr, "samp-boot: entering GS_INIT_PLAYING_GAME\n");
                     gGameState = GS_INIT_PLAYING_GAME;
                     break;
                 }
@@ -2496,8 +2517,15 @@ int main(int argc, char **argv)
                     break;
                 // fall through, as osw.cpp's does
             case GS_INIT_PLAYING_GAME:
-                AudioEngine.StartLoadingTune();
+                if (PortSampIsActive())
+                    fprintf(stderr, "samp-boot: StartLoadingTune\n");
+                else
+                    AudioEngine.StartLoadingTune();
+                if (PortSampIsActive())
+                    fprintf(stderr, "samp-boot: InitialiseGame begin\n");
                 InitialiseGame();
+                if (PortSampIsActive())
+                    fprintf(stderr, "samp-boot: InitialiseGame done\n");
                 gGameState = GS_PLAYING_GAME;
                 FrontEndMenuManager.m_MainMenu = false;
                 AudioEngine.InitialisePostLoading();
