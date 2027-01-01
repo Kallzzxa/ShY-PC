@@ -924,9 +924,7 @@ void CMenuManager::DrawStandardMenus(bool8 DrawingCurrentScreen)
 #if defined(GTA_PORT) && defined(__ANDROID__)
             else if (aScreens[CurrentScreen].m_aEntries[OptionLoop].m_nAction == MENUOPT_EDIT_BUTTONS)
             {
-                static GxtChar s_editButtonsLabel[16];
-                AsciiToGxtChar("EDIT BUTTON", s_editButtonsLabel);
-                pMainString = s_editButtonsLabel;
+                pMainString = (char *)"EDIT BUTTON";
             }
 #endif
             else
