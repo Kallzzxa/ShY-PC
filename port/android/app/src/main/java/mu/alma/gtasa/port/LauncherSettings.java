@@ -23,7 +23,7 @@ final class LauncherSettings {
     static final String KEY_COOP_PORT = "coop_port";
     static final String KEY_COOP_ROOM = "coop_room";
 
-    static final String DEFAULT_DIR = "/storage/emulated/0/GTA-SA";
+    static final String DEFAULT_DIR = "/storage/emulated/0/Android/data/com.sampmobile.shy";
     static final String DEFAULT_SHADOWS = "low";
     static final String DEFAULT_COOP_MODE = "off";
     static final String DEFAULT_COOP_NAME = "Player";

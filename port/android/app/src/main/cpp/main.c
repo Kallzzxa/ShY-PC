@@ -30,11 +30,11 @@
 /* Bumped with build.gradle's versionName: the launcher shows the same string, so a
  * report can tell a new build from an old one at a glance. */
 #ifndef PORT_VERSION
-#define PORT_VERSION "1.0.9"
+#define PORT_VERSION "1.1.0"
 #endif
 
 /* The folder the player copies the PC game into (GateActivity checks it too). */
-#define GAME_DIR "/storage/emulated/0/GTA-SA"
+#define GAME_DIR "/storage/emulated/0/Android/data/com.sampmobile.shy"
 
 extern int gtasa_main(int argc, char **argv);
 

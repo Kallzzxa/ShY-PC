@@ -107,6 +107,8 @@ public class GateActivity extends Activity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        // Ensure Android creates Android/data/<package>/ (and .../files) on first launch.
+        getExternalFilesDir(null);
         prefs = getSharedPreferences(LauncherSettings.PREFS, MODE_PRIVATE);
         setContentView(buildUi());
         autoDetectGameFolder();
@@ -712,7 +714,26 @@ public class GateActivity extends Activity {
                 && new File(dir, "data/gta.dat").isFile();
     }
 
+    private boolean isAppOwnDir(File dir) {
+        if (dir == null)
+            return false;
+        String path = dir.getAbsolutePath();
+        File extFiles = getExternalFilesDir(null);
+        if (extFiles != null) {
+            File appData = extFiles.getParentFile();
+            if (appData != null) {
+                String base = appData.getAbsolutePath();
+                if (path.equals(base) || path.startsWith(base + File.separator))
+                    return true;
+            }
+        }
+        String fallback = LauncherSettings.DEFAULT_DIR;
+        return path.equals(fallback) || path.startsWith(fallback + File.separator);
+    }
+
     private boolean hasStorageAccess() {
+        if (isAppOwnDir(currentDir()))
+            return true;
         if (Build.VERSION.SDK_INT >= 30)
             return Environment.isExternalStorageManager();
         return checkSelfPermission(Manifest.permission.READ_EXTERNAL_STORAGE)
@@ -1192,6 +1213,12 @@ public class GateActivity extends Activity {
      * to type the path. Looks at the usual names first, then one level deep.
      */
     private File findGameFolder() {
+        File defaultDir = new File(LauncherSettings.DEFAULT_DIR);
+        if (defaultDir.isDirectory() && gameFilesPresent(defaultDir))
+            return defaultDir;
+        File defaultFilesDir = new File(defaultDir, "files");
+        if (defaultFilesDir.isDirectory() && gameFilesPresent(defaultFilesDir))
+            return defaultFilesDir;
         File ext = Environment.getExternalStorageDirectory();
         String[] names = {"GTA-SA", "GTA SA", "GTA San Andreas", "GTASA", "gta-sa",
                 "gta sa", "GTA_SA", "San Andreas", "GTA", "gtasa"};
