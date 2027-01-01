@@ -77,7 +77,7 @@
 #include "Audio/AudioEngine.h"
 #include "Audio/PC/GameAudioEvents.h"
 #include "Renderer/PostEffects.h"
-#include "Renderer/draw.h"
+#include "Renderer/Draw.h"
 
 // ---- osw.cpp's globals that other units read (osw.h, win.h) ----
 

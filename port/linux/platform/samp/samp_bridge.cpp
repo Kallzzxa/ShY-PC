@@ -21,7 +21,7 @@
 #include "Peds/copped.h"
 #include "Peds/population.h"
 #include "Renderer/Streaming.h"
-#include "Renderer/draw.h"
+#include "Renderer/Draw.h"
 #include "Renderer/weather.h"
 #include "Vehicles/Vehicle.h"
 #include "Weapons/Weapon.h"
