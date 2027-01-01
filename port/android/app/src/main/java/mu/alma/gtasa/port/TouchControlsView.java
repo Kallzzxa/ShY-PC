@@ -417,6 +417,7 @@ public class TouchControlsView extends View implements Runnable {
         Bitmap iconScope = loadIcon(R.drawable.btn_scope);
         Bitmap iconShoot = loadIcon(R.drawable.btn_shoot);
         Bitmap iconEnterCar = loadIcon(R.drawable.btn_enter_car);
+        Bitmap iconJump = loadIcon(R.drawable.btn_jump);
         Bitmap iconGas = loadIcon(R.drawable.btn_gas);
         Bitmap iconBrake = loadIcon(R.drawable.btn_brake);
         Bitmap iconExitCar = loadIcon(R.drawable.btn_exit_car);
@@ -442,7 +443,7 @@ public class TouchControlsView extends View implements Runnable {
         enterCar.showOnFoot = true;
         enterCar.requiresNearVehicle = true;
 
-        Control jump = add("foot_jump", "JUMP", PAD_X, -1, 0.925f, 0.805f, 0.056f, GLYPH_JUMP, false, null);
+        Control jump = add("foot_jump", "JUMP", PAD_X, -1, 0.925f, 0.805f, 0.058f, GLYPH_NONE, false, iconJump);
         jump.showOnFoot = true;
 
         // ---- IN-VEHICLE BUTTONS ----
@@ -1036,50 +1037,114 @@ public class TouchControlsView extends View implements Runnable {
                            float kx, float ky, boolean active, boolean crouchFlash, int baseAlpha) {
         int a = active
                 ? Math.min(255, (int) (baseAlpha * 1.25f) + 25)
-                : Math.min(255, Math.max(85, (int) (baseAlpha * 0.95f)));
+                : Math.min(255, Math.max(105, (int) (baseAlpha * 1.05f)));
 
+        // Outer slate-grey tactical disc
         fill.setStyle(Paint.Style.FILL);
-        fill.setColor(Color.argb((int) (a * 0.56f), 68, 74, 82));
+        fill.setColor(Color.argb((int) (a * 0.72f), 82, 88, 96));
         canvas.drawCircle(cx, cy, radius, fill);
 
+        // Outer crisp white bevel rim
         border.setStyle(Paint.Style.STROKE);
-        border.setStrokeWidth(Math.max(crouchFlash ? 4f : 2f, radius * (crouchFlash ? 0.065f : 0.038f)));
-        border.setColor(Color.argb(crouchFlash ? 255 : (int) (a * 0.88f), 235, 240, 246));
+        border.setStrokeWidth(Math.max(crouchFlash ? 4f : 2.2f, radius * (crouchFlash ? 0.060f : 0.028f)));
+        border.setColor(Color.argb(crouchFlash ? 255 : (int) (a * 0.95f), 240, 244, 248));
         canvas.drawCircle(cx, cy, radius, border);
 
-        float innerR = radius * 0.86f;
-        border.setStrokeWidth(Math.max(1.2f, radius * 0.014f));
-        border.setColor(Color.argb((int) (a * 0.48f), 215, 221, 228));
+        // Inner concentric technical ring
+        float innerR = radius * 0.90f;
+        border.setStrokeWidth(Math.max(1.2f, radius * 0.012f));
+        border.setColor(Color.argb((int) (a * 0.65f), 215, 222, 228));
         canvas.drawCircle(cx, cy, innerR, border);
 
-        float tickIn = radius * 0.79f;
-        float tickOut = radius * 0.93f;
-        border.setStrokeWidth(Math.max(1.5f, radius * 0.018f));
-        border.setColor(Color.argb((int) (a * 0.62f), 235, 240, 245));
-        for (int i = 0; i < 8; i++) {
-            double ang = i * (Math.PI / 4.0);
+        // Segmented outer arc brackets (N/E/S/W technical styling like pict 2)
+        border.setStrokeWidth(Math.max(2f, radius * 0.026f));
+        border.setColor(Color.argb((int) (a * 0.45f), 195, 202, 210));
+        pillRect.set(cx - innerR * 0.98f, cy - innerR * 0.98f, cx + innerR * 0.98f, cy + innerR * 0.98f);
+        canvas.drawArc(pillRect, -18f, 36f, false, border);
+        canvas.drawArc(pillRect, 72f, 36f, false, border);
+        canvas.drawArc(pillRect, 162f, 36f, false, border);
+        canvas.drawArc(pillRect, 252f, 36f, false, border);
+
+        // Fine radial dial sub-ticks + 8 major compass ticks
+        for (int i = 0; i < 48; i++) {
+            double ang = i * (Math.PI * 2.0 / 48.0);
             float cos = (float) Math.cos(ang);
             float sin = (float) Math.sin(ang);
-            float lenIn = (i % 2 == 0) ? tickIn : radius * 0.825f;
-            canvas.drawLine(cx + cos * lenIn, cy + sin * lenIn,
-                    cx + cos * tickOut, cy + sin * tickOut, border);
+            boolean major = (i % 12 == 0);
+            boolean mid = (i % 6 == 0);
+            float tIn = major ? radius * 0.80f : (mid ? radius * 0.84f : radius * 0.865f);
+            float tOut = radius * 0.91f;
+            border.setStrokeWidth(major ? Math.max(1.8f, radius * 0.018f)
+                    : (mid ? Math.max(1.2f, radius * 0.012f) : Math.max(0.8f, radius * 0.008f)));
+            border.setColor(Color.argb((int) (a * (major ? 0.78f : (mid ? 0.55f : 0.30f))), 230, 236, 242));
+            canvas.drawLine(cx + cos * tIn, cy + sin * tIn, cx + cos * tOut, cy + sin * tOut, border);
         }
 
-        border.setStrokeWidth(Math.max(1f, radius * 0.012f));
-        border.setColor(Color.argb((int) (a * 0.30f), 230, 235, 240));
-        canvas.drawCircle(cx, cy, radius * 0.16f, border);
+        // 4 crisp white directional triangle arrows (N, E, S, W)
+        float arrowDist = radius * 0.70f;
+        float arrowH = radius * 0.085f;
+        float arrowW = radius * 0.095f;
+        fill.setStyle(Paint.Style.FILL);
+        fill.setColor(Color.argb((int) (a * 0.96f), 255, 255, 255));
+        glyphPaint.setStyle(Paint.Style.STROKE);
+        glyphPaint.setStrokeJoin(Paint.Join.ROUND);
+        glyphPaint.setStrokeCap(Paint.Cap.ROUND);
+        glyphPaint.setStrokeWidth(Math.max(1.5f, radius * 0.022f));
+        glyphPaint.setColor(Color.argb((int) (a * 0.96f), 255, 255, 255));
 
-        float knobR = radius * (active ? 0.41f : 0.38f);
-        fill.setColor(Color.argb((int) (a * (active ? 0.90f : 0.74f)), 118, 126, 136));
+        // Up
+        glyphPath.reset();
+        glyphPath.moveTo(cx, cy - arrowDist - arrowH * 0.5f);
+        glyphPath.lineTo(cx - arrowW, cy - arrowDist + arrowH * 0.55f);
+        glyphPath.lineTo(cx + arrowW, cy - arrowDist + arrowH * 0.55f);
+        glyphPath.close();
+        canvas.drawPath(glyphPath, fill);
+        canvas.drawPath(glyphPath, glyphPaint);
+        // Down
+        glyphPath.reset();
+        glyphPath.moveTo(cx, cy + arrowDist + arrowH * 0.5f);
+        glyphPath.lineTo(cx - arrowW, cy + arrowDist - arrowH * 0.55f);
+        glyphPath.lineTo(cx + arrowW, cy + arrowDist - arrowH * 0.55f);
+        glyphPath.close();
+        canvas.drawPath(glyphPath, fill);
+        canvas.drawPath(glyphPath, glyphPaint);
+        // Left
+        glyphPath.reset();
+        glyphPath.moveTo(cx - arrowDist - arrowH * 0.5f, cy);
+        glyphPath.lineTo(cx - arrowDist + arrowH * 0.55f, cy - arrowW);
+        glyphPath.lineTo(cx - arrowDist + arrowH * 0.55f, cy + arrowW);
+        glyphPath.close();
+        canvas.drawPath(glyphPath, fill);
+        canvas.drawPath(glyphPath, glyphPaint);
+        // Right
+        glyphPath.reset();
+        glyphPath.moveTo(cx + arrowDist + arrowH * 0.5f, cy);
+        glyphPath.lineTo(cx + arrowDist - arrowH * 0.55f, cy - arrowW);
+        glyphPath.lineTo(cx + arrowDist - arrowH * 0.55f, cy + arrowW);
+        glyphPath.close();
+        canvas.drawPath(glyphPath, fill);
+        canvas.drawPath(glyphPath, glyphPaint);
+
+        // Moving thumb knob: bold white outer ring + concentric grey rings + dark center dot
+        float knobR = radius * (active ? 0.44f : 0.42f);
+        fill.setColor(Color.argb(Math.min(255, (int) (a * (active ? 1.0f : 0.96f))), 255, 255, 255));
         canvas.drawCircle(kx, ky, knobR, fill);
 
-        border.setStrokeWidth(Math.max(2f, knobR * 0.09f));
-        border.setColor(Color.argb((int) (a * (active ? 1.0f : 0.85f)), 245, 248, 250));
-        canvas.drawCircle(kx, ky, knobR, border);
+        // Inner dark divider ring
+        border.setStrokeWidth(Math.max(1.5f, knobR * 0.045f));
+        border.setColor(Color.argb((int) (a * 0.85f), 96, 104, 112));
+        canvas.drawCircle(kx, ky, knobR * 0.72f, border);
 
-        border.setStrokeWidth(Math.max(1f, knobR * 0.045f));
-        border.setColor(Color.argb((int) (a * 0.50f), 255, 255, 255));
-        canvas.drawCircle(kx, ky, knobR * 0.66f, border);
+        // Two subtle grey concentric rings inside the white thumb cap
+        border.setStrokeWidth(Math.max(1.1f, knobR * 0.025f));
+        border.setColor(Color.argb((int) (a * 0.52f), 130, 138, 146));
+        canvas.drawCircle(kx, ky, knobR * 0.58f, border);
+        border.setColor(Color.argb((int) (a * 0.36f), 150, 158, 166));
+        canvas.drawCircle(kx, ky, knobR * 0.43f, border);
+
+        // Crisp dark slate center dot
+        fill.setColor(Color.argb(Math.min(255, (int) (a * 0.95f)), 88, 94, 102));
+        canvas.drawCircle(kx, ky, knobR * 0.16f, fill);
     }
 
     private void drawStyledButton(Canvas canvas, Control c, int baseAlpha) {
