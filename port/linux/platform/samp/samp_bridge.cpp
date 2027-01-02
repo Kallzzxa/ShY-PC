@@ -79,6 +79,7 @@ static int s_scriptCamActive = 0;
 static int s_scriptCamStyle = 2;
 static int s_scriptCamDirty = 0;
 static int s_wasPreSpawnFrozen = 0;
+static int s_pendingCamBehind = 0;
 static CVector s_scriptCamPos(1093.0f, -2036.0f, 90.0f);
 static CVector s_scriptCamLook(384.0f, -1557.0f, 20.0f);
 static CVector s_scriptCamLoadedPos(0.0f, 0.0f, -9999.0f);
@@ -633,6 +634,8 @@ static void SyncRemoteVehicles(float dt)
             CVehicle *veh = CCarCtrl::GetNewVehicleDependingOnCarModel((int32)rv.model, MISSION_VEHICLE);
             if (!veh) continue;
             veh->SetStatus(STATUS_ABANDONED);
+            if (rv.color1 >= 0) veh->m_colour1 = (uint8)rv.color1;
+            if (rv.color2 >= 0) veh->m_colour2 = (uint8)rv.color2;
             veh->AllocateMatrix();
             veh->SetPosition(slot->targetPos);
             if (veh->m_pMat) SampQuatToMatrix(slot->targetQuat, *veh->m_pMat);
@@ -809,7 +812,11 @@ static void SyncRemotePlayers(float dt)
             CPed *ped = CPopulation::AddPed(PEDTYPE_CIVMALE, (uint32)spawnModel, slot->targetPos, false);
             if (!ped) continue;
             ped->SetCharCreatedBy(MISSION_CHAR);
+            // Strip civilian wander/flee AI so GTA SA never hijacks remote player movement or anims
+            ped->SetStayInSamePlaceFlag(true);
             ped->GetPedIntelligence()->SetPedDecisionMakerType(CDecisionMakerTypes::PLAYER_DECISION_MAKER);
+            ped->GetPedIntelligence()->GetTaskManager().FlushImmediately();
+            ped->GetPedIntelligence()->GetTaskManager().ClearTaskEventResponse();
             // 1:1 SA-MP PC: KEEP gravity & collision ON so remote peds stand firmly on ground & obey real physics!
             ped->m_nPhysicalFlags.bDoGravity = true;
             ped->m_nPhysicalFlags.bNotDamagedByCollisions = true;
@@ -823,6 +830,7 @@ static void SyncRemotePlayers(float dt)
             slot->lastSyncSeq = rp.syncSeq;
             slot->lastBlendGrp = -1;
             slot->lastBlendAnim = -1;
+            slot->appliedPackedAnim = 0;
         } else if (desiredModel != slot->skin) {
             if (CStreaming::HasModelLoaded(desiredModel) && CModelInfo::GetModelInfo(desiredModel) &&
                 CModelInfo::GetModelInfo(desiredModel)->GetRwObject()) {
@@ -887,27 +895,21 @@ static void SyncRemotePlayers(float dt)
             ped->m_nPhysicalFlags.bDoGravity = true;
         }
 
-        // 1:1 ReSAMP GetWalkedPlace
+        // Clamp short packet prediction to 120ms (prevents 278ms ping rubber-band teleport!)
         int32_t elapsedSigned = (int32_t)(nowMs - rp.lastRecvTickMs);
-        float fElapsed = float(elapsedSigned) + rp.lateMs;
-        if (fElapsed < 0.0f) fElapsed = 0.0f;
-        uint32_t nElapsed = (uint32_t)fElapsed;
+        if (elapsedSigned < 0) elapsedSigned = 0;
+        uint32_t nElapsed = (uint32_t)elapsedSigned;
         CVector vecTarget = slot->targetPos;
-        CVector vecSynced(0.0f, 0.0f, 0.0f);
         if (nElapsed <= SYNC_OVER_MS) {
-            uint32_t goMs = (nElapsed < SYNC_GOES_ON_MS) ? nElapsed : SYNC_GOES_ON_MS;
+            uint32_t goMs = (nElapsed < 120u) ? nElapsed : 120u;
             float steps = float(goMs) * (50.0f / 1000.0f);
             vecTarget.x += slot->vel.x * steps;
             vecTarget.y += slot->vel.y * steps;
             vecTarget.z = slot->targetPos.z;
-            if (nElapsed <= SYNC_GOES_ON_MS) vecSynced = slot->vel;
         }
 
-        // 1:1 ReSAMP UpdateOnFootPositionAndSpeed + UpdateOnFootTargetPosition
+        // On new packet: arm weapons + handle real action/emote packed animations
         if (bUpdate) {
-            slot->speedFromError = CVector(0.0f, 0.0f, 0.0f);
-            ped->SetMoveSpeed(slot->vel);
-
             // Weapon arming (wait for model to load in CStreaming, exact ReSAMP)
             if (rp.weapon != slot->weapon && rp.weapon >= 0 && rp.weapon < 47) {
                 if (rp.weapon == 0) {
@@ -930,23 +932,12 @@ static void SyncRemotePlayers(float dt)
                 }
             }
 
-            if (!bSurfing) {
-                CVector vecDelta = vecTarget - ped->GetPosition();
-                float ahead2d = CVector(vecTarget.x - slot->targetPos.x, vecTarget.y - slot->targetPos.y, 0.0f).Magnitude2D();
-                float fMost = 2.0f + ahead2d;
-                if (fabsf(vecDelta.x) > fMost || fabsf(vecDelta.y) > fMost || fabsf(vecDelta.z) > 1.0f) {
-                    ped->SetPosition(vecTarget);
-                } else {
-                    CVector sp = ped->GetMoveSpeed();
-                    sp.z += vecDelta.z * 0.1f;
-                    ped->SetMoveSpeed(sp);
-                }
-            }
-
-            // 1:1 ReSAMP HandleAnimations (exact packed iCurrentAnimationID via samp_anims.h!)
+            // Packed iCurrentAnimationID: ignore generic locomotion anims (handled smoothly by BlendAnimation!)
+            // and never use bDontInterrupt=true so ped never gets locked in a stuck pose.
             if (rp.currentAnimId != slot->appliedPackedAnim) {
                 uint32_t dwAnim = rp.currentAnimId;
                 slot->appliedPackedAnim = dwAnim;
+                bool playNamed = false;
                 if (dwAnim != 0) {
                     const char *combined = SampGetAnimationName((short)(dwAnim & 0xFFFF));
                     if (combined) {
@@ -957,28 +948,42 @@ static void SyncRemotePlayers(float dt)
                             if (lLen > 0 && lLen < sizeof(lib) && strlen(sep + 1) < sizeof(name)) {
                                 memcpy(lib, combined, lLen);
                                 snprintf(name, sizeof(name), "%s", sep + 1);
-                                float fDelta = (float)((dwAnim >> 16) & 0xFF);
-                                if (fDelta < 1.0f) fDelta = 4.0f;
-                                uint32_t dwFlags = dwAnim >> 24;
-                                int32_t aFlags = ABA_FLAG_ISPLAYING;
-                                if (dwFlags & 1) aFlags |= ABA_FLAG_ISLOOPED;
-                                if (dwFlags & 2) aFlags |= ABA_FLAG_CANEXTRACTVELOCITY;
-                                if (dwFlags & 4) aFlags |= ABA_FLAG_CANEXTRACTXVELOCITY;
-                                if (!(dwFlags & 8)) aFlags |= ABA_FLAG_ISFINISHAUTOREMOVE;
-                                int32 blkIdx = CAnimManager::GetAnimationBlockIndex(lib);
-                                if (blkIdx >= 0) {
-                                    CAnimBlock *blk = CAnimManager::GetAnimationBlock(blkIdx);
-                                    if (blk && !blk->m_loaded) {
-                                        CStreaming::RequestAnimations(blkIdx, STRFLAG_FORCE_LOAD);
-                                    } else if (blk && blk->m_loaded) {
-                                        CTaskSimpleRunNamedAnim *t = new CTaskSimpleRunNamedAnim(
-                                            name, lib, aFlags, fDelta, -1, true, false, false, (dwFlags & 8) != 0);
-                                        ped->GetPedIntelligence()->GetTaskManager().SetTask(t, TASK_PRIORITY_PRIMARY, false);
+                                bool isStdLoco = (strcmp(lib, "PED") == 0) &&
+                                    (strncmp(name, "IDLE_", 5) == 0 || strncmp(name, "WALK_", 5) == 0 ||
+                                     strncmp(name, "RUN_", 4) == 0 || strncmp(name, "SPRINT_", 7) == 0 ||
+                                     strncmp(name, "WOMAN_", 6) == 0 || strncmp(name, "FAT", 3) == 0 ||
+                                     strncmp(name, "TURN_", 5) == 0 || strcmp(name, "GUN_STAND") == 0 ||
+                                     strcmp(name, "JOG_FEMALEA") == 0 || strcmp(name, "JOG_MALEA") == 0);
+                                if (!isStdLoco) {
+                                    float fDelta = (float)((dwAnim >> 16) & 0xFF);
+                                    if (fDelta < 1.0f || fDelta > 16.0f) fDelta = 4.0f;
+                                    uint32_t dwFlags = dwAnim >> 24;
+                                    int32_t aFlags = ABA_FLAG_ISPLAYING;
+                                    if (dwFlags & 1) aFlags |= ABA_FLAG_ISLOOPED;
+                                    if (dwFlags & 2) aFlags |= ABA_FLAG_CANEXTRACTVELOCITY;
+                                    if (dwFlags & 4) aFlags |= ABA_FLAG_CANEXTRACTXVELOCITY;
+                                    if (!(dwFlags & 8)) aFlags |= ABA_FLAG_ISFINISHAUTOREMOVE;
+                                    int32 blkIdx = CAnimManager::GetAnimationBlockIndex(lib);
+                                    if (blkIdx >= 0) {
+                                        CAnimBlock *blk = CAnimManager::GetAnimationBlock(blkIdx);
+                                        if (blk && !blk->m_loaded) {
+                                            CStreaming::RequestAnimations(blkIdx, STRFLAG_FORCE_LOAD);
+                                        } else if (blk && blk->m_loaded) {
+                                            CTaskSimpleRunNamedAnim *t = new CTaskSimpleRunNamedAnim(
+                                                name, lib, aFlags, fDelta, -1, false, false, false, (dwFlags & 8) != 0);
+                                            ped->GetPedIntelligence()->GetTaskManager().SetTask(t, TASK_PRIORITY_PRIMARY, true);
+                                            playNamed = true;
+                                        }
                                     }
                                 }
                             }
                         }
                     }
+                }
+                if (!playNamed && !slot->customAnimActive) {
+                    ped->GetPedIntelligence()->GetTaskManager().FlushImmediately();
+                    slot->lastBlendGrp = -1;
+                    slot->lastBlendAnim = -1;
                 }
             }
         }
@@ -1006,23 +1011,31 @@ static void SyncRemotePlayers(float dt)
             ped->m_nPedFlags.bIsDucking = false;
         }
 
-        // Velocity correction every frame (exact ReSAMP: NO CWorld::Remove/Add spam!)
+        // Smooth damped velocity steering (zero overshoot, zero rubber-band teleport!)
         if (!bSurfing) {
-            if (slot->vel.x == 0.0f && slot->vel.y == 0.0f && slot->vel.z == 0.0f) {
-                ped->SetMoveSpeed(SampGetStandingSpeed(ped, slot->targetPos.z) + slot->speedFromError);
-            }
-            CVector vecDelta = vecTarget - ped->GetPosition();
-            CVector vecSpeed = ped->GetMoveSpeed();
-            CVector vecFromError(0.0f, 0.0f, 0.0f);
-            bool bTouchesOurs = !bUpdate && localPed && ped->GetHasCollidedWith(localPed);
-            if (!bTouchesOurs && (vecDelta.Magnitude2D() > SYNC_LEAST_ERROR || vecSynced.x != 0.0f || vecSynced.y != 0.0f))
-                vecFromError = CVector(vecDelta.x, vecDelta.y, 0.0f) * SPEED_FROM_ERROR;
-            ped->SetMoveSpeed(vecSpeed + vecFromError - slot->speedFromError);
-            slot->speedFromError = vecFromError;
-            if (nElapsed > SYNC_OVER_MS) {
+            CVector curPos = ped->GetPosition();
+            CVector err = vecTarget - curPos;
+            float err2d = err.Magnitude2D();
+            if (err2d > 6.0f || nElapsed > SYNC_OVER_MS) {
+                ped->SetPosition(vecTarget);
                 ped->SetMoveSpeed(CVector(0.0f, 0.0f, 0.0f));
-                ped->SetPosition(slot->targetPos);
-                slot->speedFromError = CVector(0.0f, 0.0f, 0.0f);
+            } else {
+                CVector desiredVel(slot->vel.x, slot->vel.y, 0.0f);
+                bool bTouchesOurs = localPed && ped->GetHasCollidedWith(localPed);
+                if (!bTouchesOurs && err2d > SYNC_LEAST_ERROR) {
+                    desiredVel.x += err.x * 0.12f;
+                    desiredVel.y += err.y * 0.12f;
+                }
+                if (fabsf(err.z) > 1.5f) {
+                    CVector p = curPos; p.z = vecTarget.z;
+                    ped->SetPosition(p);
+                    desiredVel.z = 0.0f;
+                } else if (fabsf(err.z) > SYNC_LEAST_ERROR) {
+                    desiredVel.z = err.z * 0.10f;
+                } else {
+                    desiredVel.z = SampGetStandingSpeed(ped, vecTarget.z).z;
+                }
+                ped->SetMoveSpeed(desiredVel);
             }
         }
 
@@ -1036,6 +1049,7 @@ static void SyncRemotePlayers(float dt)
             slot->customAnimActive = 0;
             slot->customAnimLib[0] = '\0';
             slot->customAnimName[0] = '\0';
+            ped->GetPedIntelligence()->GetTaskManager().FlushImmediately();
             slot->lastBlendGrp = -1;
             slot->lastBlendAnim = -1;
         }
@@ -1055,22 +1069,31 @@ static void SyncRemotePlayers(float dt)
                     } else if (blk && blk->m_loaded) {
                         int32_t aFlags = ABA_FLAG_ISPLAYING | (slot->customAnimLoop ? ABA_FLAG_ISLOOPED : ABA_FLAG_ISFINISHAUTOREMOVE);
                         CTaskSimpleRunNamedAnim *t = new CTaskSimpleRunNamedAnim(
-                            slot->customAnimName, slot->customAnimLib, aFlags, slot->customAnimDelta, -1, true, false, false, false);
-                        ped->GetPedIntelligence()->GetTaskManager().SetTask(t, TASK_PRIORITY_PRIMARY, false);
+                            slot->customAnimName, slot->customAnimLib, aFlags, slot->customAnimDelta, -1, false, false, false, false);
+                        ped->GetPedIntelligence()->GetTaskManager().SetTask(t, TASK_PRIORITY_PRIMARY, true);
                     }
                 }
             }
         }
 
-        // Smooth GTA SA locomotion blending (ONLY calls BlendAnimation on state CHANGE — never resets frame 0!)
-        if (!slot->customAnimActive && slot->appliedPackedAnim == 0 && ped->m_pRwObject) {
+        // Smooth GTA SA locomotion & aiming blend (only calls BlendAnimation on state CHANGE!)
+        if (!slot->customAnimActive && ped->m_pRwObject) {
             float netSpd = sqrtf(slot->vel.x * slot->vel.x + slot->vel.y * slot->vel.y) * 50.0f;
             slot->animSpeed = slot->animSpeed * 0.7f + netSpd * 0.3f;
+            bool isAiming = (rp.weapon > 0 && ((rp.keys & 0x80) || (rp.keys & 0x4)));
             AssocGroupId walkGrp = s_useCJWalk ? ANIM_STD_PED : ped->m_motionAnimGroup;
             eMoveState animState;
             AnimationId animId;
             if (rp.keys & 0x20) {
                 animState = PEDMOVE_RUN; animId = ANIM_STD_JUMP_LAUNCH;
+            } else if (isAiming && slot->animSpeed <= 0.35f) {
+                animState = PEDMOVE_STILL;
+                animId = ANIM_STD_WEAPON_2IDLE;
+                if (rp.weapon == 22 || rp.weapon == 23) { walkGrp = ANIM_ATTACK_COLT45; animId = ANIM_WEAPON_ATTACK; }
+                else if (rp.weapon == 24) { walkGrp = ANIM_ATTACK_PYTHON; animId = ANIM_WEAPON_ATTACK; }
+                else if (rp.weapon == 25 || rp.weapon == 26 || rp.weapon == 27) { walkGrp = ANIM_ATTACK_SHOTGUN; animId = ANIM_WEAPON_ATTACK; }
+                else if (rp.weapon >= 30 && rp.weapon <= 34) { walkGrp = ANIM_ATTACK_RIFLE; animId = ANIM_WEAPON_ATTACK; }
+                else if (rp.weapon == 28 || rp.weapon == 29 || rp.weapon == 32) { walkGrp = ANIM_ATTACK_UZI; animId = ANIM_WEAPON_ATTACK; }
             } else if (ped->m_nPedFlags.bIsDucking) {
                 animState = (slot->animSpeed > 0.35f) ? PEDMOVE_WALK : PEDMOVE_STILL;
                 animId = (slot->animSpeed > 0.35f) ? ANIM_STD_WEAPON_CROUCH_FWD : ANIM_STD_WEAPON_CROUCH;
@@ -1338,7 +1361,17 @@ static void UpdateProjectedOverlays(CPlayerPed *localPed)
             float dz = slot.curPos.z - localPos.z;
             float dist = sqrtf(dx * dx + dy * dy + dz * dz);
             if (dist > s_nameTagDist) continue;
-            RwV3d worldPos = {slot.curPos.x, slot.curPos.y, slot.curPos.z + 1.05f};
+            // Exact ReSAMP PlayerTags.cpp anchor: BONETAG_JAW + distance * 0.0475f + 0.2f
+            RwV3d worldPos = {slot.curPos.x, slot.curPos.y, slot.curPos.z + 0.85f};
+            if (slot.ped->m_pRwObject) {
+                RwV3d bone = {0, 0, 0};
+                slot.ped->GetBonePosition(bone, BONETAG_JAW, false);
+                if (fabsf(bone.x - slot.curPos.x) < 3.0f && fabsf(bone.y - slot.curPos.y) < 3.0f &&
+                    fabsf(bone.z - slot.curPos.z) < 3.0f) {
+                    worldPos = bone;
+                }
+            }
+            worldPos.z += dist * 0.0475f + 0.20f;
             RwV3d scr = {0, 0, 0};
             float sx = 0, sy = 0;
             if (CSprite::CalcScreenCoors(worldPos, &scr, &sx, &sy, true, true) && scr.z > 0.1f) {
@@ -1641,10 +1674,9 @@ extern "C" void PortSampTick(void)
         s_scriptCamActive = 1;
     }
     if (st.applyCamBehind) {
+        s_pendingCamBehind = 1;
         s_scriptCamActive = 0;
         s_scriptCamDirty = 0;
-        TheCamera.RestoreWithJumpCut();
-        TheCamera.SetCameraDirectlyBehindForFollowPed_CamOnAString();
     }
 
     // Freeze & hide local ped while pre-spawn / spectating so CJ never falls through unloaded collision into gray void
@@ -1662,7 +1694,7 @@ extern "C" void PortSampTick(void)
             CWorld::Add(ped);
         }
         s_wasPreSpawnFrozen = 1;
-        if (!s_scriptCamActive) {
+        if (!s_scriptCamActive && !s_pendingCamBehind) {
             s_scriptCamActive = 1;
             s_scriptCamDirty = 1;
         }
@@ -1671,6 +1703,9 @@ extern "C" void PortSampTick(void)
         ped->m_nPhysicalFlags.bDoGravity = true;
         ped->SetUsesCollision(true);
         ped->SetIsVisible(true);
+        // Always restore camera behind local player right when spawning unless a script cam was explicitly set
+        if (!st.applyCamPos && !st.applyCamLook && !st.applyInterpMove && !st.applyInterpTrack)
+            s_pendingCamBehind = 1;
     }
 
     if (s_scriptCamActive) {
@@ -1744,9 +1779,20 @@ extern "C" void PortSampTick(void)
     }
     if (st.applyRot) {
         float rad = st.setRot * (SAMP_PI / 180.0f);
+        ped->AllocateMatrix();
         ped->SetHeading(rad);
         ped->m_fCurrentHeading = rad;
         ped->m_fDesiredHeading = rad;
+        ped->UpdateRwMatrix();
+    }
+    if (s_pendingCamBehind && !preSpawnOrSpec) {
+        s_pendingCamBehind = 0;
+        s_scriptCamActive = 0;
+        s_scriptCamDirty = 0;
+        TheCamera.WhoIsInControlOfTheCamera = NO_ONE;
+        TheCamera.RestoreWithJumpCut();
+        ped->UpdateRwMatrix();
+        TheCamera.SetCameraDirectlyBehindForFollowPed_CamOnAString();
     }
     if (st.applyPutVehicle) {
         CVehicle *veh = FindVehicleByServerId(st.putVehicleId);

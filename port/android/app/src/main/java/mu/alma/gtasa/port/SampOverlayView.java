@@ -23,6 +23,8 @@ final class SampOverlayView extends View {
 
     private final Paint textPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint outlinePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint tagTextPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint tagOutlinePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint weapPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint weapBgPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint barBorderPaint = new Paint();
@@ -50,6 +52,10 @@ final class SampOverlayView extends View {
         outlinePaint.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD));
         outlinePaint.setTextSize(11f * d);
         outlinePaint.setColor(Color.BLACK);
+        // 1:1 PC nametag font: crisp normal-weight Arial-like sans-serif
+        tagTextPaint.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.NORMAL));
+        tagOutlinePaint.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.NORMAL));
+        tagOutlinePaint.setColor(Color.BLACK);
         weapBgPaint.setColor(Color.BLACK);
         weapPaint.setColor(Color.WHITE);
         barBorderPaint.setColor(Color.BLACK);
@@ -303,41 +309,49 @@ final class SampOverlayView extends View {
             String label = c[6] + " (" + c[7] + ")";
             String bubble = c.length >= 9 ? c[8] : "";
 
-            float sz = 10.5f * d;
-            textPaint.setTextSize(sz);
-            outlinePaint.setTextSize(sz);
-            textPaint.setTextAlign(Paint.Align.CENTER);
-            outlinePaint.setTextAlign(Paint.Align.CENTER);
+            float sz = 9.0f * d;
+            tagTextPaint.setTextSize(sz);
+            tagOutlinePaint.setTextSize(sz);
+            tagTextPaint.setTextAlign(Paint.Align.CENTER);
+            tagOutlinePaint.setTextAlign(Paint.Align.CENTER);
 
-            // 1:1 SA-MP PC Health Bar (sharp 1px black border, #B92228 fill over #4B0B14 background)
-            float barW = 46f * d;
-            float barH = 5f * d;
-            float border = Math.max(1f, d);
-            float barLeft = sx - barW * 0.5f;
-            canvas.drawRect(barLeft - border, sy - border, barLeft + barW + border, sy + barH + border, barBorderPaint);
+            // 1:1 ReSAMP PlayerTags.cpp proportions (41x6 border, 38x4 inner bar, #B92228/#4B0B14 HP, #C8C8C8/#282828 Armour)
+            float sc = Math.max(1f, d * 0.44f);
+            float border = Math.max(1f, Math.round(sc));
+            float innerW = 38f * sc;
+            float innerH = Math.max(3f, 4f * sc);
+            float barLeft = Math.round(sx - innerW * 0.5f);
+            float barTop = Math.round(sy);
+
+            canvas.drawRect(barLeft - border, barTop - border, barLeft + innerW + border, barTop + innerH + border, barBorderPaint);
             barBgPaint.setColor(0xFF4B0B14);
-            canvas.drawRect(barLeft, sy, barLeft + barW, sy + barH, barBgPaint);
+            canvas.drawRect(barLeft, barTop, barLeft + innerW, barTop + innerH, barBgPaint);
             barFillPaint.setColor(0xFFB92228);
-            canvas.drawRect(barLeft, sy, barLeft + barW * (hp / 100f), sy + barH, barFillPaint);
+            canvas.drawRect(barLeft, barTop, barLeft + innerW * (hp / 100f), barTop + innerH, barFillPaint);
 
-            // 1:1 SA-MP PC Armour Bar (only when armour > 0, #C8C8C8 over #222222)
-            float textY = sy - 5f * d;
+            float textBottom = barTop - 3f * d;
             if (ar > 0) {
-                float aTop = sy - barH - border * 2f - 1.5f * d;
-                canvas.drawRect(barLeft - border, aTop - border, barLeft + barW + border, aTop + barH + border, barBorderPaint);
-                barBgPaint.setColor(0xFF222222);
-                canvas.drawRect(barLeft, aTop, barLeft + barW, aTop + barH, barBgPaint);
+                float aTop = Math.round(barTop - innerH - border * 2f - 1.5f * sc);
+                canvas.drawRect(barLeft - border, aTop - border, barLeft + innerW + border, aTop + innerH + border, barBorderPaint);
+                barBgPaint.setColor(0xFF282828);
+                canvas.drawRect(barLeft, aTop, barLeft + innerW, aTop + innerH, barBgPaint);
                 barFillPaint.setColor(0xFFC8C8C8);
-                canvas.drawRect(barLeft, aTop, barLeft + barW * (ar / 100f), aTop + barH, barFillPaint);
-                textY = aTop - 4f * d;
+                canvas.drawRect(barLeft, aTop, barLeft + innerW * (ar / 100f), aTop + innerH, barFillPaint);
+                textBottom = aTop - 3f * d;
             }
 
-            // Player name (ID) with crisp 4-way black outline
-            drawOutlinedText(canvas, label, sx, textY, col, out);
+            // Player name (ID) with razor-sharp 1px 4-way black outline matching PC DrawLittleText
+            float tOff = Math.max(1f, 0.35f * d);
+            tagTextPaint.setColor(col);
+            canvas.drawText(label, sx - tOff, textBottom, tagOutlinePaint);
+            canvas.drawText(label, sx + tOff, textBottom, tagOutlinePaint);
+            canvas.drawText(label, sx, textBottom - tOff, tagOutlinePaint);
+            canvas.drawText(label, sx, textBottom + tOff, tagOutlinePaint);
+            canvas.drawText(label, sx, textBottom, tagTextPaint);
 
             // Optional floating chat bubble
             if (!bubble.isEmpty()) {
-                drawOutlinedText(canvas, stripSampCodes(bubble), sx, textY - 13f * d, 0xFFE8F4FF, out);
+                drawOutlinedText(canvas, stripSampCodes(bubble), sx, textBottom - 12f * d, 0xFFE8F4FF, out);
             }
         } catch (NumberFormatException ignored) {
         }
