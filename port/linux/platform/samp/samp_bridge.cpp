@@ -48,7 +48,9 @@
 #include "Renderer/Streaming.h"
 #include "Renderer/specialfx.h"
 #include "Renderer/weather.h"
+#include "RwStuff/NodeNamePlugin.h"
 #include "RwStuff/TxdStore.h"
+#include "RwStuff/handy.h"
 #include "Vehicles/Vehicle.h"
 #include "Weapons/Weapon.h"
 #include "Weapons/explosion.h"
@@ -1674,6 +1676,479 @@ static CRGBA TdColour(uint32_t rgba)
     return CRGBA((UInt8)(rgba >> 24), (UInt8)(rgba >> 16), (UInt8)(rgba >> 8), (UInt8)a);
 }
 
+// Font 5 model previews: one entry per textdraw id, rendered into a camera
+// texture in the tick (outside the main camera update, like the real-time
+// shadow camera) and drawn as a sprite in PortSampDraw2D. Re-rendered only
+// when model, rotation, zoom, vehicle colours, background or size change.
+#define SAMP_TD_PREVIEW_CACHE 64
+enum { TD_PREVIEW_EMPTY = 0, TD_PREVIEW_READY = 1, TD_PREVIEW_FAILED = 2, TD_PREVIEW_WAITING = 3 };
+struct TdPreviewEntry {
+    int state;
+    int tdId;
+    int serverModel;
+    int gtaModel;
+    float rot[3];
+    float zoom;
+    int color1, color2;
+    uint32_t bgColor;
+    int texW, texH;
+    RwCamera *camera;
+    RwRaster *raster;
+    RwRaster *zRaster;
+    RwTexture *texture;
+    RwObject *instance;
+    int isClump;
+    int instanceModel;
+    unsigned lastUse;
+    unsigned lastRequest;
+    CSprite2d sprite; // wraps texture; ownership stays with the entry
+};
+static TdPreviewEntry s_tdPreviews[SAMP_TD_PREVIEW_CACHE];
+static RpWorld *s_tdPreviewWorld = NULL;
+
+static void TdPreviewTexSize(const SampDlTextDraw &td, int *outW, int *outH)
+{
+    float sw = (float)(RsGlobal.screenWidth > 0 ? RsGlobal.screenWidth : 1280);
+    float sh = (float)(RsGlobal.screenHeight > 0 ? RsGlobal.screenHeight : 720);
+    float x, y, w, h;
+    if (!TdRectPx(td, sw, sh, &x, &y, &w, &h)) {
+        w = 128.0f;
+        h = 128.0f;
+    }
+    int tw = (int)(w + 0.5f);
+    int th = (int)(h + 0.5f);
+    if (tw < 32) tw = 32;
+    if (tw > 384) tw = 384;
+    if (th < 32) th = 32;
+    if (th > 384) th = 384;
+    *outW = tw;
+    *outH = th;
+}
+
+static int TdPreviewParamsMatch(const TdPreviewEntry *e, const SampDlTextDraw &td)
+{
+    int tw, th;
+    TdPreviewTexSize(td, &tw, &th);
+    float zoom = td.modelZoom > 0.0f ? td.modelZoom : 1.0f;
+    return e->serverModel == td.modelId &&
+           fabsf(e->rot[0] - td.modelRot[0]) < 0.01f &&
+           fabsf(e->rot[1] - td.modelRot[1]) < 0.01f &&
+           fabsf(e->rot[2] - td.modelRot[2]) < 0.01f &&
+           fabsf(e->zoom - zoom) < 0.001f &&
+           e->color1 == td.modelColor1 && e->color2 == td.modelColor2 &&
+           e->bgColor == td.bgColor && e->texW == tw && e->texH == th;
+}
+
+static void TdPreviewFreeTexture(TdPreviewEntry *e)
+{
+    e->sprite.mpTexture = NULL;
+    if (e->camera) {
+        RwFrame *frame = RwCameraGetFrame(e->camera);
+        if (frame) {
+            RwCameraSetFrame(e->camera, NULL);
+            RwFrameDestroy(frame);
+        }
+        RwCameraSetRaster(e->camera, NULL);
+        RwCameraSetZRaster(e->camera, NULL);
+        RwCameraDestroy(e->camera);
+        e->camera = NULL;
+    }
+    if (e->texture) {
+        RwTextureSetRaster(e->texture, NULL);
+        RwTextureDestroy(e->texture);
+        e->texture = NULL;
+    }
+    if (e->raster) {
+        RwRasterDestroy(e->raster);
+        e->raster = NULL;
+    }
+    if (e->zRaster) {
+        RwRasterDestroy(e->zRaster);
+        e->zRaster = NULL;
+    }
+}
+
+static void TdPreviewFreeInstance(TdPreviewEntry *e)
+{
+    if (e->instance) {
+        if (e->isClump)
+            RpClumpDestroy((RpClump *)e->instance);
+        else
+            DESTROYATOMIC((RpAtomic *)e->instance);
+        e->instance = NULL;
+    }
+    e->instanceModel = -1;
+}
+
+static int EnsureTdPreviewWorld(void)
+{
+    if (s_tdPreviewWorld)
+        return 1;
+    RwBBox bbox;
+    bbox.inf.x = -200.0f; bbox.inf.y = -200.0f; bbox.inf.z = -200.0f;
+    bbox.sup.x = 200.0f; bbox.sup.y = 200.0f; bbox.sup.z = 200.0f;
+    RpWorld *world = RpWorldCreate(&bbox);
+    if (!world)
+        return 0;
+    // Fixed neutral lighting, like the PC preview, not the time of day.
+    RpLight *ambient = RpLightCreate(rpLIGHTAMBIENT);
+    if (ambient) {
+        RwRGBAReal c;
+        c.red = 0.72f; c.green = 0.72f; c.blue = 0.72f; c.alpha = 1.0f;
+        RpLightSetFlags(ambient, rpLIGHTLIGHTATOMICS);
+        RpLightSetColor(ambient, &c);
+        RpWorldAddLight(world, ambient);
+    }
+    RpLight *direct = RpLightCreate(rpLIGHTDIRECTIONAL);
+    if (direct) {
+        RwRGBAReal c;
+        c.red = 0.85f; c.green = 0.85f; c.blue = 0.85f; c.alpha = 1.0f;
+        RpLightSetFlags(direct, rpLIGHTLIGHTATOMICS);
+        RpLightSetColor(direct, &c);
+        RwFrame *frame = RwFrameCreate();
+        if (frame) {
+            // Light travels from the camera's upper left towards the model:
+            // the preview camera sits at +Y looking along -Y, screen left is
+            // +X, so the light direction is (-x, -y, -z)-ish.
+            RwMatrix *m = RwFrameGetMatrix(frame);
+            RwV3d at = { -0.30f, -0.85f, -0.43f };
+            float len = sqrtf(at.x * at.x + at.y * at.y + at.z * at.z);
+            at.x /= len; at.y /= len; at.z /= len;
+            RwV3d up0 = { 0.0f, 0.0f, 1.0f };
+            RwV3d right;
+            right.x = up0.y * at.z - up0.z * at.y;
+            right.y = up0.z * at.x - up0.x * at.z;
+            right.z = up0.x * at.y - up0.y * at.x;
+            len = sqrtf(right.x * right.x + right.y * right.y + right.z * right.z);
+            right.x /= len; right.y /= len; right.z /= len;
+            RwV3d up;
+            up.x = at.y * right.z - at.z * right.y;
+            up.y = at.z * right.x - at.x * right.z;
+            up.z = at.x * right.y - at.y * right.x;
+            m->right = right;
+            m->up = up;
+            m->at = at;
+            m->pos.x = 0.0f; m->pos.y = 0.0f; m->pos.z = 0.0f;
+            RwMatrixUpdate(m);
+            RwFrameUpdateObjects(frame);
+            RpLightSetFrame(direct, frame);
+        }
+        RpWorldAddLight(world, direct);
+    }
+    s_tdPreviewWorld = world;
+    return 1;
+}
+
+struct TdAtomicList {
+    RpAtomic *atomics[256];
+    RpAtomicCallBackRender callbacks[256];
+    int count;
+    int hideVehicleParts;
+};
+
+static RpAtomic *TdCollectAtomicCB(RpAtomic *atomic, void *data)
+{
+    TdAtomicList *list = (TdAtomicList *)data;
+    if (list->hideVehicleParts) {
+        const char *name = GetFrameNodeName(RpAtomicGetFrame(atomic));
+        if (name && (strstr(name, "_dam") || strstr(name, "_vlo") ||
+                     strncmp(name, "extra", 5) == 0))
+            RpAtomicSetFlags(atomic, RpAtomicGetFlags(atomic) & ~rpATOMICRENDER);
+    }
+    if (list->count < 256) {
+        list->atomics[list->count] = atomic;
+        list->callbacks[list->count] = RpAtomicGetRenderCallBack(atomic);
+        list->count++;
+    }
+    return atomic;
+}
+
+// Render the entry's model into its camera texture. The model must already
+// be loaded; returns 0 when the render target could not be created.
+static int RenderTdPreview(TdPreviewEntry *e, CBaseModelInfo *mi)
+{
+    if (!EnsureTdPreviewWorld())
+        return 0;
+    if (!e->camera || !e->raster ||
+        RwRasterGetWidth(e->raster) != e->texW || RwRasterGetHeight(e->raster) != e->texH) {
+        TdPreviewFreeTexture(e);
+        e->camera = RwCameraCreate();
+        if (!e->camera)
+            return 0;
+        RwCameraSetFrame(e->camera, RwFrameCreate());
+        e->raster = RwRasterCreate(e->texW, e->texH, 32, rwRASTERTYPECAMERATEXTURE);
+        e->zRaster = RwRasterCreate(e->texW, e->texH, 0, rwRASTERTYPEZBUFFER);
+        if (!RwCameraGetFrame(e->camera) || !e->raster || !e->zRaster) {
+            TdPreviewFreeTexture(e);
+            return 0;
+        }
+        RwCameraSetRaster(e->camera, e->raster);
+        RwCameraSetZRaster(e->camera, e->zRaster);
+        e->texture = RwTextureCreate(e->raster);
+        if (!e->texture) {
+            TdPreviewFreeTexture(e);
+            return 0;
+        }
+        RwTextureSetAddressing(e->texture, rwTEXTUREADDRESSCLAMP);
+        RwTextureSetFilterMode(e->texture, rwFILTERLINEAR);
+        e->sprite.mpTexture = e->texture;
+    }
+
+    if (!e->instance || e->instanceModel != e->gtaModel) {
+        TdPreviewFreeInstance(e);
+        e->instance = mi->CreateInstance();
+        if (!e->instance)
+            return 0;
+        e->isClump = RwObjectGetType(e->instance) == rpCLUMP;
+        e->instanceModel = e->gtaModel;
+        if (e->isClump && mi->GetModelType() == MI_TYPE_PED) {
+            // Standing idle instead of the bind pose, as in the PC preview.
+            RpClump *clump = (RpClump *)e->instance;
+            if (CAnimManager::BlendAnimation(clump, ANIM_STD_PED, ANIM_STD_IDLE, 1000.0f))
+                RpAnimBlendClumpUpdateAnimations(clump, 0.0f, true);
+        }
+        if (e->isClump && mi->GetModelType() == MI_TYPE_VEHICLE) {
+            TdAtomicList list;
+            list.count = 0;
+            list.hideVehicleParts = 1;
+            RpClumpForAllAtomics((RpClump *)e->instance, TdCollectAtomicCB, &list);
+        }
+    }
+
+    // Fit the collision box (bounding sphere as a floor) in the rect.
+    CVector centre(0.0f, 0.0f, 0.0f);
+    float radius = 1.0f;
+    if (mi->HasColModel()) {
+        CBoundingBox &bb = mi->GetColModel();
+        CVector mn = bb.GetBoundBoxMin();
+        CVector mx = bb.GetBoundBoxMax();
+        centre = CVector((mn.x + mx.x) * 0.5f, (mn.y + mx.y) * 0.5f, (mn.z + mx.z) * 0.5f);
+        float hx = (mx.x - mn.x) * 0.5f;
+        float hy = (mx.y - mn.y) * 0.5f;
+        float hz = (mx.z - mn.z) * 0.5f;
+        radius = hx;
+        if (hy * 0.75f > radius) radius = hy * 0.75f;
+        if (hz > radius) radius = hz;
+        if (bb.GetBoundRadius() * 0.72f > radius) radius = bb.GetBoundRadius() * 0.72f;
+        radius *= 1.05f;
+        if (radius < 0.05f)
+            radius = 0.05f;
+    }
+    float zoom = e->zoom;
+    if (zoom < 0.1f) zoom = 0.1f;
+    if (zoom > 10.0f) zoom = 10.0f;
+    const float tanHalfFov = 0.32f; // ~35 degree vertical FOV
+    float aspect = (float)e->texW / (float)e->texH;
+    float dist = radius / (tanHalfFov * zoom);
+    float distX = radius / (tanHalfFov * aspect * zoom);
+    if (distX > dist)
+        dist = distX;
+
+    RwFrame *modelFrame = e->isClump ? RpClumpGetFrame((RpClump *)e->instance)
+                                     : RpAtomicGetFrame((RpAtomic *)e->instance);
+    RwMatrix *mm = RwFrameGetMatrix(modelFrame);
+    mm->right.x = 1.0f; mm->right.y = 0.0f; mm->right.z = 0.0f;
+    mm->up.x = 0.0f; mm->up.y = 1.0f; mm->up.z = 0.0f;
+    mm->at.x = 0.0f; mm->at.y = 0.0f; mm->at.z = 1.0f;
+    mm->pos.x = 0.0f; mm->pos.y = 0.0f; mm->pos.z = 0.0f;
+    RwMatrixUpdate(mm);
+    // SA-MP rotation order is undocumented; Z then Y then X around the model
+    // centre, camera in front (+Y, the model's facing) looking along -Y, so
+    // rotation 0 shows the front like the PC client.
+    RwV3d axisZ = { 0.0f, 0.0f, 1.0f };
+    RwV3d axisY = { 0.0f, 1.0f, 0.0f };
+    RwV3d axisX = { 1.0f, 0.0f, 0.0f };
+    if (e->rot[2] != 0.0f) RwFrameRotate(modelFrame, &axisZ, e->rot[2], rwCOMBINEPRECONCAT);
+    if (e->rot[1] != 0.0f) RwFrameRotate(modelFrame, &axisY, e->rot[1], rwCOMBINEPRECONCAT);
+    if (e->rot[0] != 0.0f) RwFrameRotate(modelFrame, &axisX, e->rot[0], rwCOMBINEPRECONCAT);
+    RwV3d negCentre = { -centre.x, -centre.y, -centre.z };
+    RwFrameTranslate(modelFrame, &negCentre, rwCOMBINEPRECONCAT);
+    RwFrameUpdateObjects(modelFrame);
+
+    RwFrame *camFrame = RwCameraGetFrame(e->camera);
+    RwMatrix *cm = RwFrameGetMatrix(camFrame);
+    cm->right.x = -1.0f; cm->right.y = 0.0f; cm->right.z = 0.0f;
+    cm->up.x = 0.0f; cm->up.y = 0.0f; cm->up.z = 1.0f;
+    cm->at.x = 0.0f; cm->at.y = -1.0f; cm->at.z = 0.0f;
+    cm->pos.x = 0.0f; cm->pos.y = dist; cm->pos.z = 0.0f;
+    RwMatrixUpdate(cm);
+    RwFrameUpdateObjects(camFrame);
+    RwV2d viewWindow;
+    viewWindow.x = tanHalfFov * aspect;
+    viewWindow.y = tanHalfFov;
+    RwCameraSetViewWindow(e->camera, &viewWindow);
+    RwCameraSetNearClipPlane(e->camera, dist * 0.01f + 0.01f);
+    RwCameraSetFarClipPlane(e->camera, dist + radius * 4.0f + 10.0f);
+    RwCameraSetProjection(e->camera, rwPERSPECTIVE);
+
+    // The clone's atomics carry the game's visibility callbacks, which expect
+    // a live entity; render with the default callback like the shadow pass.
+    TdAtomicList list;
+    list.count = 0;
+    list.hideVehicleParts = 0;
+    if (e->isClump)
+        RpClumpForAllAtomics((RpClump *)e->instance, TdCollectAtomicCB, &list);
+    else
+        TdCollectAtomicCB((RpAtomic *)e->instance, &list);
+    for (int i = 0; i < list.count; i++)
+        RpAtomicSetRenderCallBack(list.atomics[i], AtomicDefaultRenderCallBack);
+
+    int vehicleColours = e->isClump && mi->GetModelType() == MI_TYPE_VEHICLE;
+    if (vehicleColours) {
+        CVehicleModelInfo *vmi = (CVehicleModelInfo *)mi;
+        uint8 col1, col2, col3, col4;
+        if (e->color1 < 0 || e->color2 < 0) {
+            // -1: the model's own colour choice, as the PC preview does.
+            vmi->ChooseVehicleColour(col1, col2, col3, col4, 0);
+            if (e->color1 >= 0) col1 = (uint8)e->color1;
+            if (e->color2 >= 0) col2 = (uint8)e->color2;
+        } else {
+            col1 = col3 = (uint8)e->color1;
+            col2 = col4 = (uint8)e->color2;
+        }
+        vmi->SetVehicleColour(col1, col2, col3, col4);
+        CVehicleModelInfo::SetEditableMaterials((RpClump *)e->instance);
+    }
+
+    if (e->isClump)
+        RpWorldAddClump(s_tdPreviewWorld, (RpClump *)e->instance);
+    else
+        RpWorldAddAtomic(s_tdPreviewWorld, (RpAtomic *)e->instance);
+
+    RwRGBA bg;
+    bg.red = (RwUInt8)(e->bgColor >> 24);
+    bg.green = (RwUInt8)(e->bgColor >> 16);
+    bg.blue = (RwUInt8)(e->bgColor >> 8);
+    bg.alpha = (RwUInt8)(e->bgColor & 0xFFu);
+    RwCameraClear(e->camera, &bg, rwCAMERACLEARIMAGE | rwCAMERACLEARZ);
+    if (RwCameraBeginUpdate(e->camera)) {
+        DefinedState();
+        RwRenderStateSet(rwRENDERSTATEFOGENABLE, (void *)FALSE);
+        RwRenderStateSet(rwRENDERSTATEZTESTENABLE, (void *)TRUE);
+        RwRenderStateSet(rwRENDERSTATEZWRITEENABLE, (void *)TRUE);
+        RwRenderStateSet(rwRENDERSTATEVERTEXALPHAENABLE, (void *)TRUE);
+        RwRenderStateSet(rwRENDERSTATESRCBLEND, (void *)rwBLENDSRCALPHA);
+        RwRenderStateSet(rwRENDERSTATEDESTBLEND, (void *)rwBLENDINVSRCALPHA);
+        RwRenderStateSet(rwRENDERSTATECULLMODE, (void *)rwCULLMODECULLBACK);
+        if (e->isClump)
+            RpClumpRender((RpClump *)e->instance);
+        else
+            RpAtomicRender((RpAtomic *)e->instance);
+        RwCameraEndUpdate(e->camera);
+    }
+
+    if (e->isClump)
+        RpWorldRemoveClump(s_tdPreviewWorld, (RpClump *)e->instance);
+    else
+        RpWorldRemoveAtomic(s_tdPreviewWorld, (RpAtomic *)e->instance);
+    if (vehicleColours)
+        CVehicleModelInfo::ResetEditableMaterials((RpClump *)e->instance);
+    for (int i = 0; i < list.count; i++)
+        RpAtomicSetRenderCallBack(list.atomics[i], list.callbacks[i]);
+    DefinedState();
+    return 1;
+}
+
+// Resolve one font 5 textdraw: request/stream the model, render when ready.
+// didWork is set when a preview was actually rendered.
+static void SyncTdPreview(const SampDlTextDraw &td, int *didWork)
+{
+    TdPreviewEntry *entry = NULL;
+    TdPreviewEntry *lru = NULL;
+    for (int i = 0; i < SAMP_TD_PREVIEW_CACHE; i++) {
+        TdPreviewEntry *e = &s_tdPreviews[i];
+        if (e->state != TD_PREVIEW_EMPTY && e->tdId == td.id) {
+            entry = e;
+            break;
+        }
+        if (!lru || e->lastUse < lru->lastUse)
+            lru = e;
+    }
+    if (!entry) {
+        entry = lru;
+        TdPreviewFreeTexture(entry);
+        TdPreviewFreeInstance(entry);
+        entry->state = TD_PREVIEW_WAITING;
+        entry->tdId = td.id;
+        entry->serverModel = td.modelId - 1; // force the params update below
+        entry->lastRequest = 0;
+    }
+    entry->lastUse = s_tdFrame;
+
+    if (entry->state == TD_PREVIEW_READY && TdPreviewParamsMatch(entry, td))
+        return;
+    if (entry->state == TD_PREVIEW_FAILED && TdPreviewParamsMatch(entry, td))
+        return;
+
+    int tw, th;
+    TdPreviewTexSize(td, &tw, &th);
+    entry->serverModel = td.modelId;
+    entry->rot[0] = td.modelRot[0];
+    entry->rot[1] = td.modelRot[1];
+    entry->rot[2] = td.modelRot[2];
+    entry->zoom = td.modelZoom > 0.0f ? td.modelZoom : 1.0f;
+    entry->color1 = td.modelColor1;
+    entry->color2 = td.modelColor2;
+    entry->bgColor = td.bgColor;
+    entry->texW = tw;
+    entry->texH = th;
+
+    // Custom 0.3.DL models resolve through their dynamic slot; stock models
+    // stream in on request. A custom model that has not downloaded yet keeps
+    // the entry waiting instead of failing it.
+    int gtaModel;
+    if (td.modelId <= -1000 || td.modelId > 20000) {
+        gtaModel = FindCustomGtaModel(td.modelId);
+        if (gtaModel < 0) {
+            entry->state = TD_PREVIEW_WAITING;
+            return;
+        }
+    } else if (td.modelId >= 0 && td.modelId < NUM_STOCK_MODEL_INFOS) {
+        gtaModel = td.modelId;
+    } else {
+        entry->state = TD_PREVIEW_FAILED;
+        fprintf(stderr, "samp-td: preview td %d: bad model %d\n", td.id, td.modelId);
+        return;
+    }
+    entry->gtaModel = gtaModel;
+    CBaseModelInfo *mi = CModelInfo::GetModelInfo(gtaModel);
+    if (!mi) {
+        entry->state = TD_PREVIEW_FAILED;
+        fprintf(stderr, "samp-td: preview td %d: no model info for %d\n", td.id, td.modelId);
+        return;
+    }
+    if (!mi->GetRwObject()) {
+        entry->state = TD_PREVIEW_WAITING;
+        if (gtaModel < NUM_STOCK_MODEL_INFOS &&
+            (entry->lastRequest == 0 || s_tdFrame - entry->lastRequest > 60)) {
+            entry->lastRequest = s_tdFrame;
+            CStreaming::RequestModel(gtaModel, STRFLAG_FORCE_LOAD);
+        }
+        return;
+    }
+    if (RenderTdPreview(entry, mi)) {
+        entry->state = TD_PREVIEW_READY;
+        if (didWork)
+            *didWork = 1;
+        fprintf(stderr, "samp-td: preview td %d model %d ready (%dx%d)\n",
+                td.id, td.modelId, entry->texW, entry->texH);
+    } else {
+        entry->state = TD_PREVIEW_FAILED;
+        fprintf(stderr, "samp-td: preview td %d model %d: render failed\n", td.id, td.modelId);
+    }
+}
+
+static TdPreviewEntry *FindTdPreview(const SampDlTextDraw &td)
+{
+    for (int i = 0; i < SAMP_TD_PREVIEW_CACHE; i++) {
+        TdPreviewEntry *e = &s_tdPreviews[i];
+        if (e->state == TD_PREVIEW_READY && e->tdId == td.id &&
+            TdPreviewParamsMatch(e, td))
+            return e;
+    }
+    return NULL;
+}
+
 // Load/render whatever font 4/5 textdraws need, a few per tick so a screen
 // full of new sprites or previews does not hitch one frame.
 static void SyncTextDrawNative(SampDlTextDraw *tds, int count)
@@ -1681,14 +2156,21 @@ static void SyncTextDrawNative(SampDlTextDraw *tds, int count)
     s_tdFrame++;
     int budget = 8;
     for (int i = 0; i < count; i++) {
-        if (tds[i].style != 4)
-            continue;
-        if (!FindTdSpriteAny(tds[i].text) && budget <= 0)
-            continue; // first loads are budgeted; cached sprites are free
-        int didWork = 0;
-        ResolveTdSprite(tds[i].text, &didWork);
-        if (didWork)
-            budget--;
+        if (tds[i].style == 4) {
+            if (!FindTdSpriteAny(tds[i].text) && budget <= 0)
+                continue; // first loads are budgeted; cached sprites are free
+            int didWork = 0;
+            ResolveTdSprite(tds[i].text, &didWork);
+            if (didWork)
+                budget--;
+        } else if (tds[i].style == 5) {
+            if (!FindTdPreview(tds[i]) && budget <= 0)
+                continue; // renders are budgeted; ready previews are free
+            int didWork = 0;
+            SyncTdPreview(tds[i], &didWork);
+            if (didWork)
+                budget--;
+        }
     }
 }
 
@@ -1696,6 +2178,8 @@ static int TdNativeReady(const SampDlTextDraw &td)
 {
     if (td.style == 4)
         return FindTdSprite(td.text) != NULL;
+    if (td.style == 5)
+        return FindTdPreview(td) != NULL;
     return 0;
 }
 
@@ -1717,15 +2201,19 @@ extern "C" void PortSampDraw2D(void)
     RwRenderStateSet(rwRENDERSTATECULLMODE, (void *)rwCULLMODECULLNONE);
     for (int i = 0; i < s_tdSnapshotCount; i++) {
         const SampDlTextDraw &td = s_tdSnapshot[i];
-        if (td.style != 4)
-            continue;
-        TdSpriteEntry *e = FindTdSprite(td.text);
-        if (!e)
-            continue;
         float x, y, w, h;
-        if (!TdRectPx(td, sw, sh, &x, &y, &w, &h))
-            continue;
-        e->sprite.Draw(CRect(x, y, x + w, y + h), TdColour(td.letterColor));
+        if (td.style == 4) {
+            TdSpriteEntry *e = FindTdSprite(td.text);
+            if (!e || !TdRectPx(td, sw, sh, &x, &y, &w, &h))
+                continue;
+            e->sprite.Draw(CRect(x, y, x + w, y + h), TdColour(td.letterColor));
+        } else if (td.style == 5) {
+            TdPreviewEntry *e = FindTdPreview(td);
+            if (!e || !TdRectPx(td, sw, sh, &x, &y, &w, &h))
+                continue;
+            // The render target already carries the background colour.
+            e->sprite.Draw(CRect(x, y, x + w, y + h), CRGBA(255, 255, 255, 255));
+        }
     }
     RwRenderStateSet(rwRENDERSTATETEXTURERASTER, (void *)NULL);
 }
