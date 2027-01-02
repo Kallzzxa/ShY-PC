@@ -88,6 +88,7 @@ extern void PortSampTextDraws(char *out, int size);
 extern void PortSampExtra(char *out, int size);
 extern void PortSampClickTextDraw(int textDrawId);
 extern void PortSampClickPlayer(int playerId);
+extern void PortSampClass(int dir);
 
 /* The co-op chat dialog has the window focus while the player types; the game
  * keeps running (platform/osw_linux.cpp's focus handler). */
@@ -353,6 +354,12 @@ JNIEXPORT void JNICALL Java_mu_alma_gtasa_port_GameActivity_nativeSampClickPlaye
 {
     (void)env; (void)clazz;
     PortSampClickPlayer((int)id);
+}
+
+JNIEXPORT void JNICALL Java_mu_alma_gtasa_port_GameActivity_nativeSampClass(JNIEnv *env, jclass clazz, jint dir)
+{
+    (void)env; (void)clazz;
+    PortSampClass((int)dir);
 }
 
 JNIEXPORT void JNICALL Java_mu_alma_gtasa_port_GameActivity_nativeSampChat(JNIEnv *env, jclass clazz, jstring text)

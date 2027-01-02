@@ -73,6 +73,7 @@ static int s_lastLocalSeat = -1;
 static float s_lastLocalHealth = 100.0f;
 static int s_lastLocalAmmo = -1;
 static int s_lastLocalWeapon = 0;
+static int s_classId = 0;
 static int s_clearedInitFade = 0;
 static int s_pendingLocalSkin = -1;
 static int s_isDownloading = 0;
@@ -1567,9 +1568,37 @@ extern "C" void PortSampTick(void)
     if (preSpawnOrSpec) {
         ped->m_nPhysicalFlags.bDoGravity = false;
         ped->SetUsesCollision(false);
-        ped->SetIsVisible(false);
         ped->m_vecMoveSpeed = CVector(0.0f, 0.0f, 0.0f);
+        // Class selection preview: ped stands visible at spawn point, camera in front
+        int classPreview = (!st.spectating && st.hasSpawnInfo &&
+                            st.connState >= SAMP_STATE_CONNECTED) ? 1 : 0;
         CVector holdPos(s_scriptCamPos.x, s_scriptCamPos.y, s_scriptCamPos.z + 5.0f);
+        if (classPreview) {
+            holdPos = CVector(st.spawnPos[0], st.spawnPos[1], st.spawnPos[2]);
+            ped->SetIsVisible(true);
+            float rad = st.spawnRot * (SAMP_PI / 180.0f);
+            ped->SetHeading(rad);
+            ped->m_fCurrentHeading = rad;
+            ped->m_fDesiredHeading = rad;
+            int resolved = ResolvePedModel(st.spawnSkin, st.spawnCustomSkin);
+            if (resolved != s_pendingLocalSkin && (int)ped->GetModelIndex() != resolved) {
+                s_pendingLocalSkin = resolved;
+                if (resolved < NUM_STOCK_MODEL_INFOS)
+                    CStreaming::RequestModel(resolved, STRFLAG_FORCE_LOAD);
+            }
+            if (!s_scriptCamActive || s_appliedSpawnSeq != st.spawnSeq) {
+                s_appliedSpawnSeq = st.spawnSeq;
+                float fx = -sinf(rad), fy = cosf(rad);
+                s_scriptCamPos = CVector(holdPos.x + fx * 4.0f, holdPos.y + fy * 4.0f, holdPos.z + 1.0f);
+                s_scriptCamLook = CVector(holdPos.x, holdPos.y, holdPos.z + 0.5f);
+                s_scriptCamActive = 1;
+                s_scriptCamDirty = 1;
+                CStreaming::LoadScene(holdPos);
+                CStreaming::LoadSceneCollision(holdPos);
+            }
+        } else {
+            ped->SetIsVisible(false);
+        }
         CVector drift = ped->GetPosition() - holdPos;
         if (drift.x * drift.x + drift.y * drift.y + drift.z * drift.z > 9.0f) {
             CWorld::Remove(ped);
@@ -1888,4 +1917,12 @@ extern "C" void PortSampClickPlayer(int playerId)
 {
     if (!s_sampEnabled) return;
     SampDlSendClickPlayer(playerId, 0);
+}
+
+extern "C" void PortSampClass(int dir)
+{
+    if (!s_sampEnabled) return;
+    s_classId += dir;
+    if (s_classId < 0) s_classId = 0;
+    SampDlRequestClass(s_classId);
 }

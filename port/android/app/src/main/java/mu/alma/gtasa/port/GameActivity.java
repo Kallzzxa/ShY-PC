@@ -167,6 +167,11 @@ public class GameActivity extends SDLActivity {
                 public void onClickPlayer(int playerId) {
                     nativeSampClickPlayer(playerId);
                 }
+
+                @Override
+                public void onClass(int dir) {
+                    nativeSampClass(dir);
+                }
             });
             sampUi.attach(mLayout);
         } else if (mLayout != null && !"off".equals(prefs.getString(LauncherSettings.KEY_COOP_MODE,
@@ -437,6 +442,8 @@ public class GameActivity extends SDLActivity {
     private static native void nativeSampClickTextDraw(int id);
 
     private static native void nativeSampClickPlayer(int id);
+
+    private static native void nativeSampClass(int dir);
 
     @Override
     public void onWindowFocusChanged(boolean hasFocus) {

@@ -56,6 +56,7 @@ final class SampUiHelper {
         void onDownloadDone(int seq, boolean success);
         void onClickTextDraw(int textDrawId);
         void onClickPlayer(int playerId);
+        void onClass(int dir);
     }
 
     private final Activity activity;
@@ -152,7 +153,13 @@ final class SampUiHelper {
         bar.addView(makeBarButton("TAB", d, v -> showScoreboard()));
         View sp2 = new View(activity);
         bar.addView(sp2, new LinearLayout.LayoutParams((int) (6 * d), 1));
+        bar.addView(makeBarButton("<<", d, v -> host.onClass(-1)));
+        View sp3 = new View(activity);
+        bar.addView(sp3, new LinearLayout.LayoutParams((int) (6 * d), 1));
         bar.addView(makeBarButton("SPAWN", d, v -> host.onSpawn()));
+        View sp4 = new View(activity);
+        bar.addView(sp4, new LinearLayout.LayoutParams((int) (6 * d), 1));
+        bar.addView(makeBarButton(">>", d, v -> host.onClass(1)));
 
         RelativeLayout.LayoutParams barParams = new RelativeLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);

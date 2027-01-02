@@ -26,6 +26,7 @@ void PortSampTextDraws(char *out, int size);
 void PortSampExtra(char *out, int size);
 void PortSampClickTextDraw(int textDrawId);
 void PortSampClickPlayer(int playerId);
+void PortSampClass(int dir);
 
 #ifdef __cplusplus
 }
