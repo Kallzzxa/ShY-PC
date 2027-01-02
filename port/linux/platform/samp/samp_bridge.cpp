@@ -78,6 +78,7 @@ static int s_clearedInitFade = 0;
 static int s_pendingLocalSkin = -1;
 static int s_isDownloading = 0;
 static int s_showNameTags = 1;
+static int s_nameTagLOS = 0;
 static int s_lastCustomModelsVer = -1;
 static int s_scriptCamActive = 0;
 static int s_scriptCamStyle = 2;
@@ -133,6 +134,7 @@ struct RemotePedSlot {
     char bubble[148];
     uint32_t bubbleColor;
     int bubbleActive;
+    uint32_t lastSyncMs;
     CVector curPos;
     CVector targetPos;
     CVector vel;
@@ -650,6 +652,7 @@ static void SyncRemotePlayers(float dt)
         slot->vel = CVector(rp.vel[0], rp.vel[1], rp.vel[2]);
         slot->targetHeading = rp.headingRad;
         slot->bubbleActive = rp.bubbleActive;
+        slot->lastSyncMs = rp.lastSyncMs;
         slot->bubbleColor = rp.bubbleColor;
         snprintf(slot->name, sizeof(slot->name), "%s", rp.name);
         snprintf(slot->bubble, sizeof(slot->bubble), "%s", rp.bubble);
@@ -1274,6 +1277,15 @@ static void UpdateProjectedOverlays(CPlayerPed *localPed)
             float dz = slot.curPos.z - localPos.z;
             float dist = sqrtf(dx * dx + dy * dy + dz * dz);
             if (dist > s_nameTagDist) continue;
+            if (s_nameTagLOS && dist > 3.0f) {
+                CColPoint colPoint;
+                CEntity *hitEnt = NULL;
+                CVector from(localPos.x, localPos.y, localPos.z + 0.5f);
+                CVector to(slot.curPos.x, slot.curPos.y, slot.curPos.z + 0.5f);
+                if (CWorld::ProcessLineOfSight(from, to, colPoint, hitEnt,
+                                               true, false, false, true, false, false, false, false))
+                    continue;
+            }
             RwV3d worldPos = {slot.curPos.x, slot.curPos.y, slot.curPos.z + 1.05f};
             RwV3d scr = {0, 0, 0};
             float sx = 0, sy = 0;
@@ -1284,7 +1296,9 @@ static void UpdateProjectedOverlays(CPlayerPed *localPed)
                     unsigned int rgb = (slot.color >> 8) & 0xFFFFFFu;
                     n += snprintf(buf + n, sizeof(buf) - n, "N\t%.4f\t%.4f\t%06X\t%d\t%d\t%s\t%d\t%s\n",
                                   nx, ny, rgb, slot.health, slot.armour, slot.name, slot.playerId,
-                                  slot.bubbleActive ? slot.bubble : "");
+                                  slot.bubbleActive ? slot.bubble :
+                                  (slot.lastSyncMs && CTimer::GetTimeInMilliseconds() - slot.lastSyncMs > 3000
+                                       ? "(paused)" : ""));
                 }
             }
         }
@@ -1452,6 +1466,7 @@ static void UpdateUiBuffers(const SampDlState &st)
 
     s_isDownloading = st.isDownloading;
     s_showNameTags = st.showNameTags;
+    s_nameTagLOS = st.nameTagLOS;
     s_nameTagDist = st.nameTagDrawDist;
 
     char extraBuf[1024];
@@ -1772,8 +1787,8 @@ extern "C" void PortSampTick(void)
         CWorld::Players[0].DisplayScore = 0;
     }
     if (st.applyMoneyDelta) {
+        // DisplayScore catches up gradually in CPlayerInfo::Process (PC money roll)
         CWorld::Players[0].Score += st.moneyDelta;
-        CWorld::Players[0].DisplayScore = CWorld::Players[0].Score;
     }
     if (st.applyResetWeapons) ped->ClearWeapons();
     for (int i = 0; i < st.giveWeaponCount; i++) {

@@ -697,6 +697,7 @@ static void OnRpcInitGame(RPCParameters *p)
     g_initGameMs = NowMs();
     g_state.playerId = myId;
     g_state.showNameTags = bShowTags ? 1 : 0;
+    g_state.nameTagLOS = bNameTagLOS ? 1 : 0;
     g_state.nameTagDrawDist = (std::isfinite(fNameTagDist) && fNameTagDist > 5.0f) ? fNameTagDist : 70.0f;
     g_state.applyWeather = 1;
     g_state.setWeather = nWeather;
@@ -1188,7 +1189,7 @@ static void OnRpcWorldPlayerAdd(RPCParameters *p)
     pm.net.headingRad = rot * (3.14159265f / 180.0f);
     pm.net.inVehicleId = -1;
     pm.net.seatId = 0;
-    pm.net.health = 100; pm.net.dirtyPos = 1;
+    pm.net.health = 100; pm.net.dirtyPos = 1; pm.net.lastSyncMs = NowMs();
 }
 
 static void OnRpcWorldPlayerRemove(RPCParameters *p)
@@ -2049,7 +2050,7 @@ static void OnPacketPlayerSync(RakNet::BitStream &bs)
     pl.animId = (int)anim;
     pl.inVehicleId = -1;
     pl.seatId = 0;
-    pl.dirtyPos = 1;
+    pl.dirtyPos = 1; pl.lastSyncMs = NowMs();
 }
 
 static void OnPacketVehicleSync(RakNet::BitStream &bs)
@@ -2090,7 +2091,7 @@ static void OnPacketVehicleSync(RakNet::BitStream &bs)
         pl.headingRad = QuatToHeadingRad(q);
         pl.health = hp; pl.armour = ar;
         pl.weapon = wep & 0x3F;
-        pl.dirtyPos = 1;
+        pl.dirtyPos = 1; pl.lastSyncMs = NowMs();
     }
 }
 
@@ -2113,7 +2114,7 @@ static void OnPacketPassengerSync(RakNet::BitStream &bs)
         pl.pos[0] = pos.x; pl.pos[1] = pos.y; pl.pos[2] = pos.z;
         pl.health = hp; pl.armour = ar;
         pl.weapon = wep & 0x3F;
-        pl.dirtyPos = 1;
+        pl.dirtyPos = 1; pl.lastSyncMs = NowMs();
     }
 }
 

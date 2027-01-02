@@ -59,6 +59,7 @@ typedef struct SampDlRemotePlayer {
     char bubble[148];
     uint32_t bubbleColor;
     int bubbleActive;
+    uint32_t lastSyncMs;
 } SampDlRemotePlayer;
 
 typedef struct SampDlRemoteVehicle {
@@ -260,6 +261,7 @@ typedef struct SampDlState {
     int playerCount;
     int ping;
     int showNameTags;
+    int nameTagLOS;
     float nameTagDrawDist;
     char hostName[SAMP_DL_HOST_LEN];
     char statusText[SAMP_DL_STATUS_LEN];
