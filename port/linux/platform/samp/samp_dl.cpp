@@ -1694,6 +1694,8 @@ static void OnPacketPlayerSync(RakNet::BitStream &bs)
     pl.health = hp; pl.armour = ar;
     pl.weapon = wep & 0x3F;
     pl.specialAction = action;
+    pl.keys = keys;
+    pl.animId = (int)anim;
     pl.inVehicleId = -1;
     pl.seatId = 0;
     pl.dirtyPos = 1;

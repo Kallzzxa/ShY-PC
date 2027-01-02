@@ -666,8 +666,11 @@ static void SyncRemotePlayers(float dt)
 
         // Smooth on-foot position interpolation with velocity dead-reckoning (snap if > 15m)
         float velMagSq = slot->vel.x * slot->vel.x + slot->vel.y * slot->vel.y + slot->vel.z * slot->vel.z;
-        if (velMagSq > 0.000001f && velMagSq < 1.5f)
-            slot->targetPos = slot->targetPos + slot->vel * (dt * 50.0f);
+        if (velMagSq > 0.000001f && velMagSq < 1.5f) {
+            slot->targetPos.x += slot->vel.x * (dt * 50.0f);
+            slot->targetPos.y += slot->vel.y * (dt * 50.0f);
+            // Z: trust the packet, extrapolating vertical velocity makes peds fly
+        }
         CVector diff = slot->targetPos - slot->curPos;
         float distSq = diff.x * diff.x + diff.y * diff.y + diff.z * diff.z;
         CVector prevPos = slot->curPos;
@@ -725,7 +728,13 @@ static void SyncRemotePlayers(float dt)
         eMoveState animState;
         AnimationId animId;
         float rate = 1.0f;
-        if (slot->animSpeed > 5.5f) {
+        if ((rp.keys & 2) && slot->animSpeed <= 2.2f) {
+            animState = PEDMOVE_WALK; animId = ANIM_STD_WALK;
+        } else if ((rp.keys & 2048) && slot->animSpeed > 0.35f) {
+            animState = PEDMOVE_WALK; animId = ANIM_STD_WALK;
+        } else if ((rp.keys & 8) && slot->animSpeed > 3.5f) {
+            animState = PEDMOVE_SPRINT; animId = ANIM_STD_RUNFAST;
+        } else if (slot->animSpeed > 5.5f) {
             animState = PEDMOVE_SPRINT; animId = ANIM_STD_RUNFAST;
         } else if (slot->animSpeed > 2.2f) {
             animState = PEDMOVE_RUN; animId = ANIM_STD_RUN;

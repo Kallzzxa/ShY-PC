@@ -46,6 +46,8 @@ typedef struct SampDlRemotePlayer {
     int armour;
     int weapon;
     int specialAction;
+    int keys;
+    int animId;
     int inVehicleId;   // -1 = on foot
     int seatId;        // 0 = driver, 1+ = passenger
     int dirtyPos;
