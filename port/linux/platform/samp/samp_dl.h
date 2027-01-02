@@ -138,6 +138,8 @@ typedef struct SampDlTextDraw {
     float letterW, letterH;
     uint32_t letterColor;
     uint32_t boxColor;
+    float lineWidth, lineHeight;
+    uint32_t bgColor;
     uint8_t flags;
     uint8_t style;
     char text[256];

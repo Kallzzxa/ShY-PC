@@ -94,7 +94,7 @@ static char s_overlayText[8192];
 static char s_dlStatusText[256];
 static char s_dlTaskText[1200];
 static char s_killfeedText[1024];
-static char s_textDrawText[8192];
+static char s_textDrawText[32768];
 
 struct CustomModelSlot {
     int used;
@@ -1124,15 +1124,21 @@ static void UpdateUiBuffers(const SampDlState &st)
     static SampDlTextDraw tds[SAMP_DL_MAX_TEXTDRAWS];
     int tdCount = 0;
     SampDlPollTextDraws(tds, SAMP_DL_MAX_TEXTDRAWS, &tdCount);
-    char tdBuf[8192];
+    static char tdBuf[32768];
     int tn = 0; tdBuf[0] = '\0';
     for (int i = 0; i < tdCount && tn < (int)sizeof(tdBuf) - 256; i++) {
         unsigned int rgb = (tds[i].letterColor >> 8) & 0xFFFFFFu;
         char single[256];
         snprintf(single, sizeof(single), "%s", tds[i].text);
         for (int c = 0; single[c]; c++) if (single[c] == '\n' || single[c] == '\t') single[c] = ' ';
-        tn += snprintf(tdBuf + tn, sizeof(tdBuf) - tn, "%.2f\t%.2f\t%06X\t%.2f\t%s\n",
-                       tds[i].x / 640.0f, tds[i].y / 480.0f, rgb, tds[i].letterH, single);
+        unsigned int boxRgb = (tds[i].boxColor >> 8) & 0xFFFFFFu;
+        unsigned int boxAlpha = tds[i].boxColor & 0xFFu;
+        tn += snprintf(tdBuf + tn, sizeof(tdBuf) - tn,
+                       "%.2f\t%.2f\t%06X\t%.2f\t%s\t%d\t%d\t%.2f\t%.2f\t%06X\t%u\n",
+                       tds[i].x / 640.0f, tds[i].y / 480.0f, rgb, tds[i].letterH, single,
+                       (int)tds[i].style, (int)tds[i].flags,
+                       tds[i].lineWidth / 640.0f, tds[i].lineHeight / 480.0f,
+                       boxRgb, boxAlpha);
     }
 
     char gtBuf[320];

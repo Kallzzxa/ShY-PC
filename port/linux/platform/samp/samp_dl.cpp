@@ -1410,6 +1410,8 @@ static void OnRpcShowTextDraw(RPCParameters *p)
     td.x = fmt.fX; td.y = fmt.fY;
     td.letterW = fmt.fLetterWidth; td.letterH = fmt.fLetterHeight;
     td.letterColor = fmt.dwLetterColor; td.boxColor = fmt.dwBoxColor;
+    td.lineWidth = fmt.fLineWidth; td.lineHeight = fmt.fLineHeight;
+    td.bgColor = fmt.dwBackgroundColor;
     td.flags = fmt.byteFlags; td.style = fmt.byteStyle;
     std::snprintf(td.text, sizeof(td.text), "%s", CleanText(buf.data()).c_str());
 }

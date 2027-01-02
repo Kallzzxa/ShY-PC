@@ -146,7 +146,7 @@ final class SampOverlayView extends View {
             String[] lines = textDrawRaw.split("\n");
             for (String line : lines) {
                 if (line.isEmpty()) continue;
-                String[] c = line.split("\t", 5);
+                String[] c = line.split("\t", 11);
                 if (c.length < 5) continue;
                 try {
                     float tx = Float.parseFloat(c[0]) * w;
@@ -154,6 +154,24 @@ final class SampOverlayView extends View {
                     int col = 0xFF000000 | Integer.parseInt(c[2], 16);
                     float lh = Float.parseFloat(c[3]);
                     String txt = stripSampCodes(c[4]);
+                    int style = c.length > 5 ? Integer.parseInt(c[5]) : 1;
+                    int flags = c.length > 6 ? Integer.parseInt(c[6]) : 0;
+                    float lw = c.length > 7 ? Float.parseFloat(c[7]) * w : 0f;
+                    float lhh = c.length > 8 ? Float.parseFloat(c[8]) * h : 0f;
+                    int boxCol = c.length > 9 ? Integer.parseInt(c[9], 16) : 0;
+                    int boxAlpha = c.length > 10 ? Integer.parseInt(c[10]) : 0;
+                    // Box / sprite textdraws: SA-MP draws a filled rect sized by
+                    // lineWidth x lineHeight (style 4 = sprite "txd:name" in text).
+                    boolean useBox = (flags & 1) != 0 || style == 4;
+                    if (useBox && lw > 1f && lhh > 1f) {
+                        float bx = tx, by = ty;
+                        if ((flags & 4) != 0) bx = tx - lw / 2f;       // center
+                        else if ((flags & 8) != 0) bx = tx - lw;       // right
+                        panelPaint.setColor((boxAlpha << 24) | boxCol);
+                        canvas.drawRect(bx, by, bx + lw, by + lhh, panelPaint);
+                        panelPaint.setColor(0xD8050608);
+                        if (style == 4) continue; // sprite body drawn as its box
+                    }
                     if (txt.isEmpty()) continue;
                     float sz = Math.max(9f * d, Math.min(24f * d, lh * 9f * d));
                     textPaint.setTextSize(sz);
