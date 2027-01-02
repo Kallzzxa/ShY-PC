@@ -768,6 +768,7 @@ static void OnRpcRequestClass(RPCParameters *p)
     }
     std::lock_guard<std::mutex> lock(g_lock);
     g_state.hasSpawnInfo = 1;
+    g_state.spawnSeq++;
     g_state.spawnPos[0] = pos[0]; g_state.spawnPos[1] = pos[1]; g_state.spawnPos[2] = pos[2];
     g_state.spawnRot = rot; g_state.spawnSkin = skin; g_state.spawnCustomSkin = customSkin;
     fprintf(stderr, "samp-dl: RequestClass reply outcome=%u skin=%d custom=%d pos=(%.1f,%.1f,%.1f)\n",
@@ -782,6 +783,7 @@ static void OnRpcSetSpawnInfo(RPCParameters *p)
     if (!ReadSpawnInfoDL(bs, pos, rot, skin, customSkin)) return;
     std::lock_guard<std::mutex> lock(g_lock);
     g_state.hasSpawnInfo = 1;
+    g_state.spawnSeq++;
     g_state.spawnPos[0] = pos[0]; g_state.spawnPos[1] = pos[1]; g_state.spawnPos[2] = pos[2];
     g_state.spawnRot = rot; g_state.spawnSkin = skin; g_state.spawnCustomSkin = customSkin;
 }
@@ -2348,6 +2350,7 @@ extern "C" void SampDlSendSpawn(void)
 {
     OutMsg m; m.kind = OutMsg::SPAWN;
     std::lock_guard<std::mutex> lock(g_lock);
+    g_state.spawnSeq++;
     g_outQueue.push_back(std::move(m));
     SetStatusLocked(SAMP_STATE_SPAWNED,
                     std::string(g_state.hostName) + " (ID " + std::to_string(g_state.playerId) + ")");

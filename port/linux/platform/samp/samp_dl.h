@@ -192,6 +192,7 @@ typedef struct SampDlState {
     char statusText[SAMP_DL_STATUS_LEN];
 
     int hasSpawnInfo;
+    int spawnSeq;
     float spawnPos[3];
     float spawnRot;
     int spawnSkin;

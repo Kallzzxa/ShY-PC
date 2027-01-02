@@ -65,6 +65,10 @@ static const float SAMP_TWO_PI = 6.28318530f;
 static int s_sampEnabled = 0;
 static int s_sampStarted = 0;
 static int s_sentAutoSpawn = 0;
+static int s_appliedSpawnSeq = -1;
+static int s_localDeadSent = 0;
+static int s_lastLocalVehId = -1;
+static int s_lastLocalSeat = -1;
 static int s_clearedInitFade = 0;
 static int s_pendingLocalSkin = -1;
 static int s_isDownloading = 0;
@@ -1374,6 +1378,40 @@ extern "C" void PortSampTick(void)
         s_scriptCamActive = 1;
     }
     if (st.applyCamBehind) {
+        s_scriptCamActive = 0;
+        s_scriptCamDirty = 0;
+        TheCamera.RestoreWithJumpCut();
+        TheCamera.SetCameraDirectlyBehindForFollowPed_CamOnAString();
+    }
+
+    // Apply server spawn info (position, facing, skin) exactly when we (re)spawn
+    if (st.connState == SAMP_STATE_SPAWNED && !st.spectating && st.hasSpawnInfo &&
+        st.spawnSeq != s_appliedSpawnSeq) {
+        s_appliedSpawnSeq = st.spawnSeq;
+        s_localDeadSent = 0;
+        CVector sp(st.spawnPos[0], st.spawnPos[1], st.spawnPos[2]);
+        CStreaming::LoadScene(sp);
+        CStreaming::LoadSceneCollision(sp);
+        if (ped->m_pMyVehicle && CPools::GetVehiclePool().IsValidPtr(ped->m_pMyVehicle)) {
+            if (ped->m_pMyVehicle->pDriver == ped) ped->m_pMyVehicle->RemoveDriver(true);
+            else ped->m_pMyVehicle->RemovePassenger(ped);
+            ped->m_pMyVehicle = NULL;
+            ped->m_nPedFlags.bInVehicle = false;
+        }
+        CWorld::Remove(ped);
+        ped->SetPosition(sp);
+        CWorld::Add(ped);
+        float rad = st.spawnRot * (SAMP_PI / 180.0f);
+        ped->SetHeading(rad);
+        ped->m_fCurrentHeading = rad;
+        ped->m_fDesiredHeading = rad;
+        ped->m_vecMoveSpeed = CVector(0.0f, 0.0f, 0.0f);
+        ped->m_nHealth = 100.0f;
+        ped->m_nArmour = 0.0f;
+        int resolved = ResolvePedModel(st.spawnSkin, st.spawnCustomSkin);
+        s_pendingLocalSkin = resolved;
+        if (resolved < NUM_STOCK_MODEL_INFOS)
+            CStreaming::RequestModel(resolved, STRFLAG_FORCE_LOAD);
         s_scriptCamActive = 0;
         s_scriptCamDirty = 0;
         TheCamera.RestoreWithJumpCut();
