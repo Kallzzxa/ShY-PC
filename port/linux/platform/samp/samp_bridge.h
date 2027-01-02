@@ -27,6 +27,10 @@ void PortSampExtra(char *out, int size);
 void PortSampClickTextDraw(int textDrawId);
 void PortSampClickPlayer(int playerId);
 void PortSampClass(int dir);
+// Radar drawing hooks, called from CRadar::DrawRadarMap / DrawBlips (minimap)
+// and the frontend map (fullMap=1): gang zones, map icons, checkpoint blips.
+void PortSampDrawRadarAreas(int fullMap);
+void PortSampDrawRadarBlips(int fullMap);
 
 #ifdef __cplusplus
 }

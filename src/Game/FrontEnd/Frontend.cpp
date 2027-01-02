@@ -8,6 +8,7 @@
 
 #if defined(GTA_PORT)
 extern "C" void PortNoteMapScreen(void);  // port/linux/platform/osw_linux.cpp
+extern "C" void PortSampDrawRadarAreas(int fullMap);  // port/linux/platform/samp/samp_bridge.cpp (SA-MP gang zones)
 #if defined(__ANDROID__)
 extern "C" int PortMapConsumeTouch(float *out);  // 8 floats: panDx, panDy, zoomFactor, zoomCx, zoomCy, tapFlag, tapX, tapY
 #endif
@@ -1826,6 +1827,9 @@ void CMenuManager::PrintMap()
     if (status || !InOptionsMenu)
     {
         CRadar::DrawRadarGangOverlay(true);
+#if defined(GTA_PORT)
+        PortSampDrawRadarAreas(1);
+#endif
         if (CTheZones::ZonesRevealed < MAP_ZONES_REVEALED_FOR_ALL_BLIPS)
         {
             // Accepted as readable (maintainer, 2026-11-24; was FAKEMATCH #2970).

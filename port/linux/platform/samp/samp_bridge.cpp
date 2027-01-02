@@ -28,6 +28,7 @@
 #include "Collision/ColPoint.h"
 #include "Core/zones.h"
 #include "Core/player.h"
+#include "FrontEnd/Radar.h"
 #include "FrontEnd/hud.h"
 #include "ModelInfo/AtomicModelInfo.h"
 #include "ModelInfo/ModelInfo.h"
@@ -43,6 +44,8 @@
 #include "Peds/copped.h"
 #include "Peds/population.h"
 #include "Renderer/Draw.h"
+#include "Renderer/color.h"
+#include "Renderer/sprite2d.h"
 #include "Renderer/Sprite.h"
 #include "Renderer/Streaming.h"
 #include "Renderer/specialfx.h"
@@ -1202,6 +1205,129 @@ static void SyncCheckpoints()
         CCheckpoints::DeleteCP(0x5A300002u, CHECKPOINT_ENDTUBE);
         s_raceCpActive = 0;
     }
+    // MAPICON_LOCAL_CHECKPOINT / MAPICON_GLOBAL_CHECKPOINT also carry a
+    // world marker (the GTA blip cone) over the icon position.
+    static SampDlMapIcon icons[SAMP_DL_MAX_MAP_ICONS];
+    int icount = 0;
+    SampDlPollMapIcons(icons, SAMP_DL_MAX_MAP_ICONS, &icount);
+    for (int i = 0; i < icount; i++) {
+        if (icons[i].style != 2 && icons[i].style != 3) continue;
+        CVector p(icons[i].pos[0], icons[i].pos[1], icons[i].pos[2] + 2.7f);
+        uint8 r = 255, g = 0, b = 0;
+        if (icons[i].markerType <= 1) {
+            r = (uint8)(icons[i].color >> 24);
+            g = (uint8)(icons[i].color >> 16);
+            b = (uint8)(icons[i].color >> 8);
+        }
+        C3dMarkers::PlaceMarkerCone(0x5A310000u + (unsigned int)icons[i].slot, p, 1.2f,
+                                    r, g, b, 255, 1024, 0.2f, 5, true);
+    }
+}
+
+// ---- radar: gang zones, map icons, checkpoint blips -----------------------
+// The minimap is the native CRadar (Java only owns its tap hitbox), so these
+// draw inside CRadar::DrawRadarMap / DrawBlips via the PortSampDrawRadar*
+// hooks, reusing the game's own world->radar transform, area clipping and
+// hud.txd blip sprites. SA-MP colours are RRGGBBAA.
+static CRGBA SampRgba(uint32_t col)
+{
+    return CRGBA((uint8)(col >> 24), (uint8)(col >> 16), (uint8)(col >> 8), (uint8)col);
+}
+
+extern "C" void PortSampDrawRadarAreas(int fullMap)
+{
+    if (!s_sampEnabled) return;
+    static SampDlGangZone zones[SAMP_DL_MAX_GANGZONES];
+    int zcount = 0;
+    SampDlPollGangZones(zones, SAMP_DL_MAX_GANGZONES, &zcount);
+    // Flashing zones alternate zone/flash colour every half second (PC).
+    int flashPhase = (int)((CTimer::GetTimeInMilliseconds() / 500) & 1);
+    for (int i = 0; i < zcount; i++) {
+        float minX = zones[i].minX, maxX = zones[i].maxX;
+        float minY = zones[i].minY, maxY = zones[i].maxY;
+        if (minX > maxX) { float t = minX; minX = maxX; maxX = t; }
+        if (minY > maxY) { float t = minY; minY = maxY; maxY = t; }
+        uint32_t col = (zones[i].flashing && flashPhase) ? zones[i].flashColor : zones[i].color;
+        if ((col & 0xFF) == 0) continue; // alpha 0: invisible on PC too
+        CRadar::DrawAreaOnRadar(CRect(minX, minY, maxX, maxY), SampRgba(col), fullMap != 0);
+    }
+}
+
+// World point -> radar screen point. Returns 0 when a local marker is
+// outside the radar range (global markers clamp to the radar edge instead).
+static int SampRadarPoint(float wx, float wy, int global, int fullMap, CVector2D &screenPt)
+{
+    CVector2D radarPt;
+    CRadar::TransformRealWorldPointToRadarSpace(radarPt, CVector2D(wx, wy));
+    if (!fullMap) {
+        float dist = radarPt.Magnitude();
+        if (dist > 1.0f) {
+            if (!global) return 0;
+            radarPt /= dist;
+        }
+    }
+    CRadar::TransformRadarPointToScreenSpace(screenPt, radarPt);
+    return 1;
+}
+
+static void SampDrawCheckpointBlip(const SampDlCheckpoint &cp, int fullMap, float playerZ)
+{
+    if (!cp.active) return;
+    CVector2D screenPt;
+    // Checkpoints are global on PC: the red square sticks to the radar edge.
+    if (!SampRadarPoint(cp.pos[0], cp.pos[1], 1, fullMap, screenPt)) return;
+    uint8 h = BLIP_LEVEL_TO_PLAYER;
+    if (playerZ < cp.pos[2] - 2.0f) h = BLIP_HEIGHER_THAN_PLAYER;
+    else if (playerZ > cp.pos[2] + 4.0f) h = BLIP_LOWER_THAN_PLAYER;
+    CRadar::ShowRadarTraceWithHeight(screenPt.x, screenPt.y, 4, 255, 0, 0, 255, h);
+}
+
+extern "C" void PortSampDrawRadarBlips(int fullMap)
+{
+    if (!s_sampEnabled) return;
+    static SampDlMapIcon icons[SAMP_DL_MAX_MAP_ICONS];
+    int icount = 0;
+    SampDlPollMapIcons(icons, SAMP_DL_MAX_MAP_ICONS, &icount);
+    for (int i = 0; i < icount; i++) {
+        // Styles: 0 local, 1 global, 2 local+checkpoint, 3 global+checkpoint.
+        // Local icons only show inside the radar range; the pause map (where
+        // PC shows every icon) always shows them.
+        int global = (icons[i].style == 1 || icons[i].style == 3);
+        CVector2D screenPt;
+        if (!SampRadarPoint(icons[i].pos[0], icons[i].pos[1], global, fullMap, screenPt))
+            continue;
+        int type = icons[i].markerType;
+        if (type <= 1) {
+            // Type 1 is the coloured square; the colour param applies to it
+            // alone. Type 0 is not a PC sprite either, draw it the same way.
+            CRGBA c = SampRgba(icons[i].color);
+            if (c.alpha == 0) c.alpha = 255;
+            // WithHeight at level: same square, but HUD-scaled (ShowRadarTrace
+            // takes raw pixels and would shrink away on a phone screen).
+            CRadar::ShowRadarTraceWithHeight(screenPt.x, screenPt.y, 4, c.red, c.green, c.blue,
+                                             c.alpha, BLIP_LEVEL_TO_PLAYER);
+        } else if (type < MAX_RADAR_SPRITE_BLIPS) {
+            // Marker types 2..63 are the GTA radar sprite ids themselves.
+            // Draw the sprite directly: CRadar::DrawRadarSprite would gate
+            // it behind the pause-map legend groups, which server icons
+            // must ignore.
+            float x = screenPt.x, y = screenPt.y;
+            if (fullMap) {
+                x *= HUD_MULT_X;
+                y *= HUD_MULT_Y;
+                CRadar::LimitToMap(&x, &y);
+            }
+            float halfX = SCALE_HUD_X(RADAR_BLIP_HALF_SIZE);
+            float halfY = SCALE_HUD_Y(RADAR_BLIP_HALF_SIZE);
+            CRadar::RadarBlipSprites[type].Draw(CRect(x - halfX, y - halfY, x + halfX, y + halfY),
+                                                CRGBA(255, 255, 255, 255));
+        }
+    }
+    SampDlCheckpoint cp, rcp;
+    SampDlPollCheckpoints(&cp, &rcp);
+    float playerZ = FindPlayerCentreOfWorldForMap(0).z;
+    SampDrawCheckpointBlip(cp, fullMap, playerZ);
+    SampDrawCheckpointBlip(rcp, fullMap, playerZ);
 }
 
 static void ProcessRemoveBuildings()
@@ -1348,25 +1474,10 @@ static void UpdateProjectedOverlays(CPlayerPed *localPed)
         }
     }
 
-    {
-        static SampDlGangZone zones[256];
-        int zcount = 0;
-        SampDlPollGangZones(zones, 256, &zcount);
-        for (int i = 0; i < zcount && n < (int)sizeof(buf) - 128; i++) {
-            unsigned int col = zones[i].flashing ? zones[i].flashColor : zones[i].color;
-            n += snprintf(buf + n, sizeof(buf) - n, "G\t%.1f\t%.1f\t%.1f\t%.1f\t%08X\t%d\n",
-                          zones[i].minX, zones[i].minY, zones[i].maxX, zones[i].maxY, col,
-                          zones[i].flashing);
-        }
-        static SampDlMapIcon icons[SAMP_DL_MAX_MAP_ICONS];
-        int icount = 0;
-        SampDlPollMapIcons(icons, SAMP_DL_MAX_MAP_ICONS, &icount);
-        for (int i = 0; i < icount && n < (int)sizeof(buf) - 128; i++) {
-            n += snprintf(buf + n, sizeof(buf) - n, "M\t%.1f\t%.1f\t%d\t%08X\t%d\n",
-                          icons[i].pos[0], icons[i].pos[1], icons[i].markerType,
-                          icons[i].color, icons[i].style);
-        }
-    }
+    // Gang zones / map icons / checkpoint blips are drawn natively in the
+    // radar (PortSampDrawRadarAreas/Blips), not via this overlay text: the
+    // old G/M lines were never parsed by SampOverlayView and only crowded
+    // the nametag buffer.
 
     pthread_mutex_lock(&s_uiLock);
     snprintf(s_overlayText, sizeof(s_overlayText), "%s", buf);

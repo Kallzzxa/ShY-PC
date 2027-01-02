@@ -44,6 +44,11 @@
 #include <stdio.h>
 #include "../Core/ModelIds.h"
 
+#if defined(GTA_PORT)
+extern "C" void PortSampDrawRadarAreas(int fullMap);  // port/linux/platform/samp/samp_bridge.cpp (SA-MP gang zones)
+extern "C" void PortSampDrawRadarBlips(int fullMap);  // port/linux/platform/samp/samp_bridge.cpp (SA-MP map icons + checkpoint blips)
+#endif
+
 // in the reverse of the original's .bss order (ba8300-ba86bb), as the precompiled header lays out the last defined
 // first
 UInt16 CRadar::MapLegendCounter;
@@ -1934,6 +1939,9 @@ void CRadar::DrawRadarMap()
     DrawRadarSection(tileX + 1, tileY + 1);
 
     DrawRadarGangOverlay(false);
+#if defined(GTA_PORT)
+    PortSampDrawRadarAreas(0);
+#endif
 
     if (FindPlayerVehicle() && FindPlayerVehicle()->GetVehicleType() == VEHICLE_TYPE_PLANE &&
         FindPlayerVehicle()->GetModelIndex() != MODEL_VORTEX)
@@ -2664,6 +2672,10 @@ void CRadar::DrawBlips()
 
         Order = !Order;
     } while (!Order);
+
+#if defined(GTA_PORT)
+    PortSampDrawRadarBlips(FrontEndMenuManager.DisplayingMap ? 1 : 0);
+#endif
 
     if (FrontEndMenuManager.DisplayingMap)
     {
