@@ -1189,6 +1189,7 @@ static void OnRpcCreateObject(RPCParameters *p)
     std::lock_guard<std::mutex> lock(g_lock);
     if (g_objects.size() >= SAMP_DL_MAX_OBJECTS && g_objects.find(oid) == g_objects.end()) return;
     SampDlObject &o = g_objects[oid];
+    o = SampDlObject{};
     o.active = 1; o.objectId = oid; o.model = model;
     o.pos[0] = pos.x; o.pos[1] = pos.y; o.pos[2] = pos.z;
     o.rotDeg[0] = rot.x; o.rotDeg[1] = rot.y; o.rotDeg[2] = rot.z;

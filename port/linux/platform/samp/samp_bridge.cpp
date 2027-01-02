@@ -624,6 +624,8 @@ static void SyncRemotePlayers(float dt)
             ped->SetCharCreatedBy(MISSION_CHAR);
             ped->GetPedIntelligence()->SetPedDecisionMakerType(CDecisionMakerTypes::PLAYER_DECISION_MAKER);
             ped->m_nPhysicalFlags.bNotDamagedByCollisions = true;
+            ped->m_nPhysicalFlags.bDoGravity = false;
+            ped->GetPedIntelligence()->FlushIntelligence();
             slot->ped = ped;
             slot->skin = spawnModel;
             slot->curPos = slot->targetPos;
@@ -701,7 +703,7 @@ static void SyncRemotePlayers(float dt)
         }
         slot->ped->m_fCurrentHeading = slot->curHeading;
         slot->ped->m_fDesiredHeading = slot->curHeading;
-        slot->ped->m_vecMoveSpeed = slot->vel;
+        slot->ped->m_vecMoveSpeed = CVector(0.0f, 0.0f, 0.0f);
         slot->ped->m_nHealth = (float)slot->health;
         slot->ped->m_nArmour = (float)slot->armour;
 
@@ -803,6 +805,13 @@ static void SyncObjects(float dt)
             slot->obj = NULL;
             slot->model = 0;
         }
+        if (slot->obj && slot->model != gtaModel) {
+            CWorld::Remove(slot->obj);
+            delete slot->obj;
+            slot->obj = NULL;
+            slot->model = 0;
+            slot->requested = 0;
+        }
         if (!slot->obj) {
             if (!CStreaming::HasModelLoaded(gtaModel)) {
                 if (gtaModel < NUM_STOCK_MODEL_INFOS) {
@@ -814,6 +823,19 @@ static void SyncObjects(float dt)
             }
             CObject *obj = CObject::Create(gtaModel, true);
             if (!obj) continue;
+            obj->ObjectCreatedBy = GAME_OBJECT;
+            obj->SetIsStatic(true);
+            obj->m_nPhysicalFlags.bInfiniteMass = true;
+            obj->m_nPhysicalFlags.bInfiniteMassFixed = true;
+            obj->m_nPhysicalFlags.bDoGravity = false;
+            obj->SetUsesCollision(true);
+            {
+                CBaseModelInfo *mi = CModelInfo::GetModelInfo(gtaModel);
+                if (mi) {
+                    mi->SetAlpha(255);
+                    if (mi->GetLodDistanceUnscaled() < dd) mi->SetLodDistance(dd);
+                }
+            }
             slot->curPos = CVector(so.pos[0], so.pos[1], so.pos[2]);
             slot->curRotDeg = CVector(so.rotDeg[0], so.rotDeg[1], so.rotDeg[2]);
             obj->SetPosition(slot->curPos);
@@ -1476,9 +1498,10 @@ extern "C" void PortSampTick(void)
             uint16_t ud = (uint16_t)(pad ? pad->NewState.LeftStickY : 0);
             uint16_t keys = 0;
             if (pad) {
-                if (pad->NewState.ButtonSquare) keys |= 8;
-                if (pad->NewState.ButtonTriangle) keys |= 32;
-                if (pad->NewState.ButtonCross) keys |= 4;
+                if (pad->NewState.ButtonSquare) keys |= 32;
+                if (pad->NewState.ButtonTriangle) keys |= 16;
+                if (pad->NewState.ButtonCross) keys |= 8;
+                if (pad->NewState.ButtonCircle) keys |= 4;
                 if (pad->NewState.RightShoulder1) keys |= 128;
                 if (pad->NewState.ShockButtonL) keys |= 2;
             }
