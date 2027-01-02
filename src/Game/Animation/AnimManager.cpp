@@ -343,9 +343,12 @@ CAnimBlendAssociation *CAnimManager::BlendAnimation(RpClump *pClump, AssocGroupI
     CAnimBlendAssociation *pNewAnim = NULL;
     CAnimBlendAssociation *pSyncAnim = NULL;
     CAnimBlendClumpData *pAnimBlendClump = RPANIMBLENDCLUMPDATAPTR(pClump);
-    bool isSync = GetAnimAssociation(groupId, animId)->IsFlagSet(ABA_FLAG_ISSYNCRONISED);
-    bool isPartial = GetAnimAssociation(groupId, animId)->IsFlagSet(ABA_FLAG_ISPARTIAL);
-    bool isFacial = GetAnimAssociation(groupId, animId)->IsFlagSet(ABA_FLAG_FACIAL);
+    CAnimBlendStaticAssociation *pBaseAssoc = GetAnimAssociation(groupId, animId);
+    if (!pBaseAssoc || !pAnimBlendClump)
+        return NULL;
+    bool isSync = pBaseAssoc->IsFlagSet(ABA_FLAG_ISSYNCRONISED);
+    bool isPartial = pBaseAssoc->IsFlagSet(ABA_FLAG_ISPARTIAL);
+    bool isFacial = pBaseAssoc->IsFlagSet(ABA_FLAG_FACIAL);
 
     ListLink *pList;
     for (pList = pAnimBlendClump->GetList()->pNext; pList != NULL; pList = pList->pNext)

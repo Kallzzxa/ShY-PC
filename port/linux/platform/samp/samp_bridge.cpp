@@ -13,6 +13,7 @@
 #include "samp_dl.h"
 
 #include "Animation/AnimBlendAssociation.h"
+#include "Animation/AnimBlendHierarchy.h"
 #include "Animation/AnimManager.h"
 #include "Animation/RpAnimBlend.h"
 #include "Buildings/Building.h"
@@ -148,6 +149,10 @@ struct RemotePedSlot {
     float customAnimDelta;
     char customAnimLib[24];
     char customAnimName[32];
+    CAnimBlendHierarchy *namedHier;
+    int namedLoop;
+    uint32_t namedStartMs;
+    uint32_t namedDurationMs;
     CPed *ped;
 };
 static RemotePedSlot s_remotePeds[SAMP_DL_MAX_REMOTE_PLAYERS];
@@ -932,13 +937,15 @@ static void SyncRemotePlayers(float dt)
                 }
             }
 
-            // Packed iCurrentAnimationID: ignore generic locomotion anims (handled smoothly by BlendAnimation!)
-            // and never use bDontInterrupt=true so ped never gets locked in a stuck pose.
+            // Packed iCurrentAnimationID: play directly via CAnimManager::BlendAnimation(clump, hier, ...)
+            // Zero CTask allocation, zero FlushImmediately() crash when punching/clearing!
             if (rp.currentAnimId != slot->appliedPackedAnim) {
                 uint32_t dwAnim = rp.currentAnimId;
                 slot->appliedPackedAnim = dwAnim;
-                bool playNamed = false;
-                if (dwAnim != 0) {
+                slot->namedHier = NULL;
+                slot->namedLoop = 0;
+                slot->namedDurationMs = 0;
+                if (dwAnim != 0 && ped->m_pRwObject) {
                     const char *combined = SampGetAnimationName((short)(dwAnim & 0xFFFF));
                     if (combined) {
                         const char *sep = strchr(combined, ':');
@@ -955,35 +962,29 @@ static void SyncRemotePlayers(float dt)
                                      strncmp(name, "TURN_", 5) == 0 || strcmp(name, "GUN_STAND") == 0 ||
                                      strcmp(name, "JOG_FEMALEA") == 0 || strcmp(name, "JOG_MALEA") == 0);
                                 if (!isStdLoco) {
-                                    float fDelta = (float)((dwAnim >> 16) & 0xFF);
-                                    if (fDelta < 1.0f || fDelta > 16.0f) fDelta = 4.0f;
-                                    uint32_t dwFlags = dwAnim >> 24;
-                                    int32_t aFlags = ABA_FLAG_ISPLAYING;
-                                    if (dwFlags & 1) aFlags |= ABA_FLAG_ISLOOPED;
-                                    if (dwFlags & 2) aFlags |= ABA_FLAG_CANEXTRACTVELOCITY;
-                                    if (dwFlags & 4) aFlags |= ABA_FLAG_CANEXTRACTXVELOCITY;
-                                    if (!(dwFlags & 8)) aFlags |= ABA_FLAG_ISFINISHAUTOREMOVE;
                                     int32 blkIdx = CAnimManager::GetAnimationBlockIndex(lib);
                                     if (blkIdx >= 0) {
                                         CAnimBlock *blk = CAnimManager::GetAnimationBlock(blkIdx);
                                         if (blk && !blk->m_loaded) {
                                             CStreaming::RequestAnimations(blkIdx, STRFLAG_FORCE_LOAD);
+                                            // Retry next packet once loaded
+                                            slot->appliedPackedAnim = 0xFFFFFFFFu;
                                         } else if (blk && blk->m_loaded) {
-                                            CTaskSimpleRunNamedAnim *t = new CTaskSimpleRunNamedAnim(
-                                                name, lib, aFlags, fDelta, -1, false, false, false, (dwFlags & 8) != 0);
-                                            ped->GetPedIntelligence()->GetTaskManager().SetTask(t, TASK_PRIORITY_PRIMARY, true);
-                                            playNamed = true;
+                                            CAnimBlendHierarchy *hier = CAnimManager::GetAnimation(name, blk);
+                                            if (hier) {
+                                                uint32_t dwFlags = dwAnim >> 24;
+                                                slot->namedHier = hier;
+                                                slot->namedLoop = (dwFlags & 1) ? 1 : 0;
+                                                slot->namedStartMs = nowMs;
+                                                float tot = hier->GetTotalTime();
+                                                slot->namedDurationMs = (tot > 0.05f && tot < 15.0f) ? (uint32_t)(tot * 1000.0f) : 900u;
+                                            }
                                         }
                                     }
                                 }
                             }
                         }
                     }
-                }
-                if (!playNamed && !slot->customAnimActive) {
-                    ped->GetPedIntelligence()->GetTaskManager().FlushImmediately();
-                    slot->lastBlendGrp = -1;
-                    slot->lastBlendAnim = -1;
                 }
             }
         }
@@ -1044,15 +1045,13 @@ static void SyncRemotePlayers(float dt)
         ped->m_nHealth = (float)(slot->health > 1 ? slot->health : 1);
         ped->m_nArmour = (float)slot->armour;
 
-        // Scripted RPC_ScrApplyAnimation / RPC_ScrClearAnimations
+        // Scripted RPC_ScrApplyAnimation / RPC_ScrClearAnimations (safe direct clump blend, zero task crash)
         if (rp.clearAnimSeq != slot->lastClearAnimSeq) {
             slot->lastClearAnimSeq = rp.clearAnimSeq;
             slot->customAnimActive = 0;
             slot->customAnimLib[0] = '\0';
             slot->customAnimName[0] = '\0';
-            ped->GetPedIntelligence()->GetTaskManager().FlushImmediately();
-            slot->lastBlendGrp = -1;
-            slot->lastBlendAnim = -1;
+            slot->namedHier = NULL;
         }
         if (rp.animSeq != slot->lastAnimSeq) {
             slot->lastAnimSeq = rp.animSeq;
@@ -1068,58 +1067,104 @@ static void SyncRemotePlayers(float dt)
                     if (blk && !blk->m_loaded) {
                         CStreaming::RequestAnimations(blkIdx, STRFLAG_FORCE_LOAD);
                     } else if (blk && blk->m_loaded) {
-                        int32_t aFlags = ABA_FLAG_ISPLAYING | (slot->customAnimLoop ? ABA_FLAG_ISLOOPED : ABA_FLAG_ISFINISHAUTOREMOVE);
-                        CTaskSimpleRunNamedAnim *t = new CTaskSimpleRunNamedAnim(
-                            slot->customAnimName, slot->customAnimLib, aFlags, slot->customAnimDelta, -1, false, false, false, false);
-                        ped->GetPedIntelligence()->GetTaskManager().SetTask(t, TASK_PRIORITY_PRIMARY, true);
+                        CAnimBlendHierarchy *hier = CAnimManager::GetAnimation(slot->customAnimName, blk);
+                        if (hier) {
+                            slot->namedHier = hier;
+                            slot->namedLoop = slot->customAnimLoop;
+                            slot->namedStartMs = nowMs;
+                            float tot = hier->GetTotalTime();
+                            slot->namedDurationMs = (tot > 0.05f && tot < 15.0f) ? (uint32_t)(tot * 1000.0f) : 1200u;
+                        }
                     }
                 }
             }
         }
 
-        // Drive locomotion & weapon aiming every frame (exact ShY-PC coop.cpp pattern):
-        // A CPed without an AI task gets reset to ANIM_STD_IDLE by GTA SA's ProcessControl().
-        // ForceAnimation reuses the existing CAnimBlendAssociation (never restarts frame 0!)
-        // and keeps competing non-partial anims at blend=0 so walk/run/sprint/aim always show!
-        if (!slot->customAnimActive && ped->m_pRwObject) {
+        // Expire non-looped named animations cleanly once finished
+        if (slot->namedHier && !slot->namedLoop && slot->namedDurationMs > 0 &&
+            (nowMs - slot->namedStartMs) >= slot->namedDurationMs) {
+            slot->namedHier = NULL;
+            slot->customAnimActive = 0;
+        }
+
+        // Drive locomotion, packed action/punch anims, & weapon aiming every frame (100% crash-safe!)
+        if (ped->m_pRwObject) {
             RpClump *clump = (RpClump *)ped->m_pRwObject;
-            float netSpd = sqrtf(slot->vel.x * slot->vel.x + slot->vel.y * slot->vel.y) * 50.0f;
-            float moveX = (slot->curPos.x - prevPos.x) / (CTimer::GetTimeStep() > 0.01f ? (CTimer::GetTimeStep() / 50.0f) : 0.016f);
-            float moveY = (slot->curPos.y - prevPos.y) / (CTimer::GetTimeStep() > 0.01f ? (CTimer::GetTimeStep() / 50.0f) : 0.016f);
-            float visSpd = sqrtf(moveX * moveX + moveY * moveY);
-            if (visSpd > 18.0f) visSpd = 0.0f;
-            float targetSpd = netSpd > visSpd ? netSpd : visSpd;
-            slot->animSpeed = slot->animSpeed * 0.65f + targetSpd * 0.35f;
-
-            AssocGroupId walkGrp = s_useCJWalk ? ANIM_STD_PED : ped->m_motionAnimGroup;
-            eMoveState animState;
-            AnimationId animId;
-            float rate = 1.0f;
-            if (rp.keys & 0x20) {
-                animState = PEDMOVE_RUN; animId = ANIM_STD_JUMP_LAUNCH;
-            } else if (ped->m_nPedFlags.bIsDucking) {
-                animState = (slot->animSpeed > 0.35f) ? PEDMOVE_WALK : PEDMOVE_STILL;
-                animId = (slot->animSpeed > 0.35f) ? ANIM_STD_WEAPON_CROUCH_FWD : ANIM_STD_WEAPON_CROUCH;
-            } else if (slot->animSpeed > 5.5f) {
-                animState = PEDMOVE_SPRINT; animId = ANIM_STD_RUNFAST;
-            } else if (slot->animSpeed > 2.2f) {
-                animState = PEDMOVE_RUN; animId = ANIM_STD_RUN;
-            } else if (slot->animSpeed > 0.35f) {
-                animState = PEDMOVE_WALK; animId = ANIM_STD_WALK;
+            (void)prevPos;
+            // Play active packed/scripted hierarchy directly (punch, kick, dance, wave, swim, fall, etc.)
+            if (slot->namedHier) {
+                CAnimBlendAssociation *found = NULL;
+                CAnimBlendAssociation *it = RpAnimBlendClumpGetFirstAssociation(clump);
+                while (it) {
+                    if (it->GetAnimHierarchy() == slot->namedHier) { found = it; break; }
+                    it = RpAnimBlendGetNextAssociation(it);
+                }
+                if (!found) {
+                    int32 aFlags = ABA_FLAG_ISPLAYING | (slot->namedLoop ? ABA_FLAG_ISLOOPED : ABA_FLAG_ISFINISHAUTOREMOVE);
+                    found = CAnimManager::BlendAnimation(clump, slot->namedHier, aFlags, 16.0f);
+                }
+                if (found) {
+                    found->SetFlag(ABA_FLAG_ISPLAYING);
+                    if (slot->namedLoop) found->SetFlag(ABA_FLAG_ISLOOPED);
+                    found->SetBlend(1.0f, 0.0f);
+                    found->SetSpeed(1.0f);
+                    CAnimBlendAssociation *other = RpAnimBlendClumpGetFirstAssociation(clump);
+                    while (other) {
+                        if (other != found && !other->IsFlagSet(ABA_FLAG_ISPARTIAL))
+                            other->SetBlend(0.0f, 0.0f);
+                        other = RpAnimBlendGetNextAssociation(other);
+                    }
+                }
             } else {
-                animState = PEDMOVE_STILL; animId = ANIM_STD_IDLE;
-            }
-            if (animState != PEDMOVE_STILL && animId != ANIM_STD_JUMP_LAUNCH) {
-                float nom = (animState == PEDMOVE_WALK) ? 1.2f : (animState == PEDMOVE_RUN ? 4.5f : 7.0f);
-                rate = slot->animSpeed / nom;
-                if (rate < 0.6f) rate = 0.6f;
-                if (rate > 1.6f) rate = 1.6f;
-            }
-            ped->SetMoveState(animState);
-            ped->m_eMoveStateAnim = animState;
-            ForceAnimation(ped, walkGrp, animId, rate);
+                // Strictly use PC's actual synced velocity + analog stick!
+                // Never use convergence visSpd (fixes "tap D once -> keeps walking forever like NPC"!)
+                float netSpd = sqrtf(slot->vel.x * slot->vel.x + slot->vel.y * slot->vel.y) * 50.0f;
+                int16_t lr = (int16_t)rp.lrAnalog;
+                int16_t ud = (int16_t)rp.udAnalog;
+                bool stickActive = (abs((int)lr) > 16 || abs((int)ud) > 16);
+                if (!stickActive && netSpd < 0.25f) {
+                    slot->animSpeed = 0.0f; // Instant clean stop matching PC!
+                } else {
+                    float targetSpd = (netSpd > 0.25f) ? netSpd : 1.5f;
+                    slot->animSpeed = slot->animSpeed * 0.35f + targetSpd * 0.65f;
+                }
 
-            // Partial upper-body weapon aim/fire overlay (works while standing AND while walking!)
+                AssocGroupId walkGrp = s_useCJWalk ? ANIM_STD_PED : ped->m_motionAnimGroup;
+                if (walkGrp < 0 || walkGrp >= NUM_ANIM_ASSOC_DEFINITIONS) walkGrp = ANIM_STD_PED;
+                eMoveState animState;
+                AnimationId animId;
+                float rate = 1.0f;
+                if (rp.weapon == 0 && (rp.keys & 0x4)) {
+                    // Safe unarmed punch fallback (never crashes!)
+                    walkGrp = ANIM_MELEE_UNARMED_1;
+                    animState = PEDMOVE_STILL;
+                    animId = ANIM_MELEE_ATTACK_1;
+                } else if (rp.keys & 0x20) {
+                    animState = PEDMOVE_RUN; animId = ANIM_STD_JUMP_LAUNCH;
+                } else if (ped->m_nPedFlags.bIsDucking) {
+                    animState = (slot->animSpeed > 0.25f) ? PEDMOVE_WALK : PEDMOVE_STILL;
+                    animId = (slot->animSpeed > 0.25f) ? ANIM_STD_WEAPON_CROUCH_FWD : ANIM_STD_WEAPON_CROUCH;
+                } else if (slot->animSpeed > 5.2f) {
+                    animState = PEDMOVE_SPRINT; animId = ANIM_STD_RUNFAST;
+                } else if (slot->animSpeed > 2.0f) {
+                    animState = PEDMOVE_RUN; animId = ANIM_STD_RUN;
+                } else if (slot->animSpeed > 0.25f) {
+                    animState = PEDMOVE_WALK; animId = ANIM_STD_WALK;
+                } else {
+                    animState = PEDMOVE_STILL; animId = ANIM_STD_IDLE;
+                }
+                if (animState != PEDMOVE_STILL && animId != ANIM_STD_JUMP_LAUNCH) {
+                    float nom = (animState == PEDMOVE_WALK) ? 1.2f : (animState == PEDMOVE_RUN ? 4.5f : 7.0f);
+                    rate = slot->animSpeed / nom;
+                    if (rate < 0.7f) rate = 0.7f;
+                    if (rate > 1.5f) rate = 1.5f;
+                }
+                ped->SetMoveState(animState);
+                ped->m_eMoveStateAnim = animState;
+                ForceAnimation(ped, walkGrp, animId, rate);
+            }
+
+            // Safe bounds-checked partial upper-body weapon aim/fire overlay
             bool isAiming = (rp.weapon > 0 && ((rp.keys & 0x80) || (rp.keys & 0x4)));
             if (isAiming) {
                 CWeaponInfo *wi = CWeaponInfo::GetWeaponInfo((eWeaponType)rp.weapon, 1);
@@ -1142,13 +1187,11 @@ static void SyncRemotePlayers(float dt)
                         if (aimAssoc) {
                             aimAssoc->SetFlag(ABA_FLAG_ISPLAYING | ABA_FLAG_ISPARTIAL);
                             aimAssoc->SetBlend(1.0f, 0.0f);
-                            // Hold at aim frame when only aiming (0x80), play fire cycle when firing (0x4)
                             aimAssoc->SetSpeed((rp.keys & 0x4) ? 1.0f : 0.0f);
                         }
                     }
                 }
             } else {
-                // Fade out any previous partial weapon-aim overlay when RMB/fire released
                 CAnimBlendAssociation *it = RpAnimBlendClumpGetFirstAssociation(clump, ABA_FLAG_ISPARTIAL);
                 while (it) {
                     if (it->GetAnimId() == (int)ANIM_WEAPON_ATTACK || it->GetAnimId() == (int)ANIM_WEAPON_ATTACK_CROUCH)

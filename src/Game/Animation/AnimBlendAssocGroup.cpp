@@ -262,7 +262,13 @@ CAnimBlendStaticAssociation *CAnimBlendAssocGroup::GetAnimation(const char *pNam
 
 CAnimBlendStaticAssociation *CAnimBlendAssocGroup::GetAnimation(uint32 id)
 {
+    if (!m_aAssociationArray || m_numAssociations <= 0)
+        return NULL;
+    if ((int32)id < m_idOffset)
+        return NULL;
     id -= m_idOffset;
+    if (id >= (uint32)m_numAssociations)
+        return NULL;
 
     return &m_aAssociationArray[id];
 }
