@@ -42,6 +42,8 @@ enum {
     ID_NET_VEHICLE_SYNC = 200,
     ID_NET_PLAYER_SYNC = 207,
     ID_NET_PASSENGER_SYNC = 211,
+    ID_NET_AIM_SYNC = 203,
+    ID_NET_BULLET_SYNC = 206,
 };
 
 enum {
@@ -122,6 +124,12 @@ enum {
     RPC_ScrModelFile = 183,
     RPC_RequestsComplete = 184,
     RPC_ScrModelsFinished = 185,
+    RPC_OnPlayerDeath = 53,
+    RPC_OnPlayerClickPlayer = 23,
+    RPC_OnPlayerSelectTextDraw = 83,
+    RPC_OnPlayerGiveTakeDamage = 115,
+    RPC_OnPlayerInteriorChange = 118,
+    RPC_OnPlayerPickUpPickup = 131,
 };
 
 enum {
@@ -459,7 +467,8 @@ struct OutMsg {
     enum Kind {
         CHAT, COMMAND, SPAWN, REQUEST_CLASS, DIALOG_RESPONSE,
         CLIENT_CHECK, REQUEST_MODEL_FILE, MODELS_COMPLETE, REQUEST_SCORES,
-        ONFOOT, INCAR
+        ONFOOT, INCAR, DEATH, ENTER_VEHICLE, EXIT_VEHICLE, CLICK_TEXTDRAW,
+        CLICK_PLAYER, DAMAGE, AIM_SYNC, BULLET_SYNC, INTERIOR_CHANGE, PICKUP_PICKUP
     } kind;
     std::string text;
     int classId = 0;
@@ -473,6 +482,11 @@ struct OutMsg {
     uint32_t reqCrc = 0;
     OnFootSyncWire onfoot;
     InCarSyncWire incar;
+    int a = 0, b = 0, c = 0, d = 0;
+    float f = 0.0f;
+    float vec1[3] = {0, 0, 0};
+    float vec2[3] = {0, 0, 0};
+    float vec3[3] = {0, 0, 0};
 };
 
 struct PlayerMeta {
@@ -1862,6 +1876,73 @@ static void ProcessOutgoing()
             RakNet::BitStream bs;
             char rpc = static_cast<char>(RPC_UpdateScoresPingsIPs);
             g_client->RPC(&rpc, &bs, LOW_PRIORITY, RELIABLE, 0, false);
+        } else if (m.kind == OutMsg::DEATH) {
+            RakNet::BitStream bs;
+            bs.Write(static_cast<uint8_t>(m.a));
+            bs.Write(static_cast<uint16_t>(m.b));
+            char rpc = static_cast<char>(RPC_OnPlayerDeath);
+            g_client->RPC(&rpc, &bs, HIGH_PRIORITY, RELIABLE_ORDERED, 0, false);
+        } else if (m.kind == OutMsg::ENTER_VEHICLE) {
+            RakNet::BitStream bs;
+            bs.Write(static_cast<uint16_t>(m.a));
+            bs.Write(static_cast<uint8_t>(m.b));
+            char rpc = static_cast<char>(RPC_EnterVehicle);
+            g_client->RPC(&rpc, &bs, HIGH_PRIORITY, RELIABLE_SEQUENCED, 0, false);
+        } else if (m.kind == OutMsg::EXIT_VEHICLE) {
+            RakNet::BitStream bs;
+            bs.Write(static_cast<uint16_t>(m.a));
+            char rpc = static_cast<char>(RPC_ExitVehicle);
+            g_client->RPC(&rpc, &bs, HIGH_PRIORITY, RELIABLE_SEQUENCED, 0, false);
+        } else if (m.kind == OutMsg::CLICK_TEXTDRAW) {
+            RakNet::BitStream bs;
+            bs.Write(static_cast<uint16_t>(m.a));
+            char rpc = static_cast<char>(RPC_OnPlayerSelectTextDraw);
+            g_client->RPC(&rpc, &bs, HIGH_PRIORITY, RELIABLE_ORDERED, 0, false);
+        } else if (m.kind == OutMsg::CLICK_PLAYER) {
+            RakNet::BitStream bs;
+            bs.Write(static_cast<uint16_t>(m.a));
+            bs.Write(static_cast<uint8_t>(m.b));
+            char rpc = static_cast<char>(RPC_OnPlayerClickPlayer);
+            g_client->RPC(&rpc, &bs, HIGH_PRIORITY, RELIABLE_ORDERED, 0, false);
+        } else if (m.kind == OutMsg::DAMAGE) {
+            RakNet::BitStream bs;
+            bs.Write(m.a != 0);
+            bs.Write(static_cast<uint16_t>(m.b));
+            bs.Write(m.f * 0.33f);
+            bs.Write(static_cast<int32_t>(m.c));
+            bs.Write(static_cast<int32_t>(m.d));
+            char rpc = static_cast<char>(RPC_OnPlayerGiveTakeDamage);
+            g_client->RPC(&rpc, &bs, HIGH_PRIORITY, RELIABLE_ORDERED, 0, false);
+        } else if (m.kind == OutMsg::AIM_SYNC) {
+            RakNet::BitStream bs;
+            bs.Write(static_cast<uint8_t>(ID_NET_AIM_SYNC));
+            bs.Write(static_cast<uint8_t>(m.a));
+            bs.Write(reinterpret_cast<const char *>(m.vec1), sizeof(m.vec1));
+            bs.Write(reinterpret_cast<const char *>(m.vec2), sizeof(m.vec2));
+            bs.Write(m.f);
+            bs.Write(static_cast<uint8_t>(m.b));
+            bs.Write(static_cast<uint8_t>(m.c));
+            g_client->Send(&bs, HIGH_PRIORITY, UNRELIABLE_SEQUENCED, 1);
+        } else if (m.kind == OutMsg::BULLET_SYNC) {
+            RakNet::BitStream bs;
+            bs.Write(static_cast<uint8_t>(ID_NET_BULLET_SYNC));
+            bs.Write(static_cast<uint8_t>(m.a));
+            bs.Write(static_cast<uint16_t>(m.b));
+            bs.Write(reinterpret_cast<const char *>(m.vec1), sizeof(m.vec1));
+            bs.Write(reinterpret_cast<const char *>(m.vec2), sizeof(m.vec2));
+            bs.Write(reinterpret_cast<const char *>(m.vec3), sizeof(m.vec3));
+            bs.Write(static_cast<uint8_t>(m.c));
+            g_client->Send(&bs, HIGH_PRIORITY, UNRELIABLE_SEQUENCED, 0);
+        } else if (m.kind == OutMsg::INTERIOR_CHANGE) {
+            RakNet::BitStream bs;
+            bs.Write(static_cast<uint8_t>(m.a));
+            char rpc = static_cast<char>(RPC_OnPlayerInteriorChange);
+            g_client->RPC(&rpc, &bs, HIGH_PRIORITY, RELIABLE_ORDERED, 0, false);
+        } else if (m.kind == OutMsg::PICKUP_PICKUP) {
+            RakNet::BitStream bs;
+            bs.Write(static_cast<int32_t>(m.a));
+            char rpc = static_cast<char>(RPC_OnPlayerPickUpPickup);
+            g_client->RPC(&rpc, &bs, HIGH_PRIORITY, RELIABLE_ORDERED, 0, false);
         } else if (m.kind == OutMsg::ONFOOT) {
             RakNet::BitStream bs;
             bs.Write(static_cast<uint8_t>(ID_NET_PLAYER_SYNC));
@@ -2361,4 +2442,66 @@ extern "C" void SampDlRequestClass(int classId)
     OutMsg m; m.kind = OutMsg::REQUEST_CLASS; m.classId = classId;
     std::lock_guard<std::mutex> lock(g_lock);
     g_outQueue.push_back(std::move(m));
+}
+
+static void QueueOut(OutMsg &&m)
+{
+    std::lock_guard<std::mutex> lock(g_lock);
+    g_outQueue.push_back(std::move(m));
+}
+extern "C" void SampDlSendDeath(int reason, int killerId)
+{
+    OutMsg m; m.kind = OutMsg::DEATH; m.a = reason; m.b = killerId < 0 ? 0xFFFF : killerId;
+    QueueOut(std::move(m));
+}
+extern "C" void SampDlSendEnterVehicle(int vehicleId, int passenger)
+{
+    OutMsg m; m.kind = OutMsg::ENTER_VEHICLE; m.a = vehicleId; m.b = passenger ? 1 : 0;
+    QueueOut(std::move(m));
+}
+extern "C" void SampDlSendExitVehicle(int vehicleId)
+{
+    OutMsg m; m.kind = OutMsg::EXIT_VEHICLE; m.a = vehicleId;
+    QueueOut(std::move(m));
+}
+extern "C" void SampDlSendClickTextDraw(int textDrawId)
+{
+    OutMsg m; m.kind = OutMsg::CLICK_TEXTDRAW; m.a = textDrawId < 0 ? 0xFFFF : textDrawId;
+    QueueOut(std::move(m));
+}
+extern "C" void SampDlSendClickPlayer(int playerId, int source)
+{
+    OutMsg m; m.kind = OutMsg::CLICK_PLAYER; m.a = playerId; m.b = source;
+    QueueOut(std::move(m));
+}
+extern "C" void SampDlSendGiveTakeDamage(int taking, int playerId, float damage, int weapon, int bodypart)
+{
+    OutMsg m; m.kind = OutMsg::DAMAGE; m.a = taking; m.b = playerId; m.f = damage; m.c = weapon; m.d = bodypart;
+    QueueOut(std::move(m));
+}
+extern "C" void SampDlSendAimSync(int camMode, const float camFront[3], const float camPos[3], float aimZ, int zoomWeapon, int aspect)
+{
+    OutMsg m; m.kind = OutMsg::AIM_SYNC; m.a = camMode; m.b = zoomWeapon; m.c = aspect; m.f = aimZ;
+    std::memcpy(m.vec1, camFront, sizeof(m.vec1));
+    std::memcpy(m.vec2, camPos, sizeof(m.vec2));
+    std::lock_guard<std::mutex> lock(g_lock);
+    if (g_outQueue.size() < 64) g_outQueue.push_back(std::move(m));
+}
+extern "C" void SampDlSendBulletSync(int hitType, int hitId, const float origin[3], const float hitPos[3], const float offset[3], int weapon)
+{
+    OutMsg m; m.kind = OutMsg::BULLET_SYNC; m.a = hitType; m.b = hitId < 0 ? 0xFFFF : hitId; m.c = weapon;
+    std::memcpy(m.vec1, origin, sizeof(m.vec1));
+    std::memcpy(m.vec2, hitPos, sizeof(m.vec2));
+    std::memcpy(m.vec3, offset, sizeof(m.vec3));
+    QueueOut(std::move(m));
+}
+extern "C" void SampDlSendInteriorChange(int interior)
+{
+    OutMsg m; m.kind = OutMsg::INTERIOR_CHANGE; m.a = interior;
+    QueueOut(std::move(m));
+}
+extern "C" void SampDlSendPickupPickup(int pickupId)
+{
+    OutMsg m; m.kind = OutMsg::PICKUP_PICKUP; m.a = pickupId;
+    QueueOut(std::move(m));
 }

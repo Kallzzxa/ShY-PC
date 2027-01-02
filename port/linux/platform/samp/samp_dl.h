@@ -295,6 +295,16 @@ void SampDlSendLocalOnFoot(const float pos[3], float headingRad, float health, f
 void SampDlSendLocalInCar(int vehicleId, const float pos[3], float headingRad, float carHealth,
                           float playerHealth, float playerArmour, const float vel[3], int weaponId);
 void SampDlSendChat(const char *text);
+void SampDlSendDeath(int reason, int killerId);
+void SampDlSendEnterVehicle(int vehicleId, int passenger);
+void SampDlSendExitVehicle(int vehicleId);
+void SampDlSendClickTextDraw(int textDrawId);
+void SampDlSendClickPlayer(int playerId, int source);
+void SampDlSendGiveTakeDamage(int taking, int playerId, float damage, int weapon, int bodypart);
+void SampDlSendAimSync(int camMode, const float camFront[3], const float camPos[3], float aimZ, int zoomWeapon, int aspect);
+void SampDlSendBulletSync(int hitType, int hitId, const float origin[3], const float hitPos[3], const float offset[3], int weapon);
+void SampDlSendInteriorChange(int interior);
+void SampDlSendPickupPickup(int pickupId);
 void SampDlSendSpawn(void);
 void SampDlRequestClass(int classId);
 

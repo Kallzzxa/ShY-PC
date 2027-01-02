@@ -69,6 +69,9 @@ static int s_appliedSpawnSeq = -1;
 static int s_localDeadSent = 0;
 static int s_lastLocalVehId = -1;
 static int s_lastLocalSeat = -1;
+static float s_lastLocalHealth = 100.0f;
+static int s_lastLocalAmmo = -1;
+static int s_lastLocalWeapon = 0;
 static int s_clearedInitFade = 0;
 static int s_pendingLocalSkin = -1;
 static int s_isDownloading = 0;
@@ -941,6 +944,12 @@ static void SyncPickups()
             if (s_pickups[i].used && s_pickups[i].pickupId == pk.pickupId) { slotIdx = i; break; }
         }
         if (slotIdx >= 0) {
+            if (pdistSq < 2.25f && s_pickups[slotIdx].gtaIndex > 0) {
+                // Walked into the pickup: tell the server (OnPlayerPickUpPickup)
+                SampDlSendPickupPickup(pk.pickupId);
+                CPickups::RemovePickUp(s_pickups[slotIdx].gtaIndex);
+                s_pickups[slotIdx].gtaIndex = 0;
+            }
             if (pdistSq > 250.0f * 250.0f && s_pickups[slotIdx].gtaIndex > 0) {
                 CPickups::RemovePickUp(s_pickups[slotIdx].gtaIndex);
                 s_pickups[slotIdx].gtaIndex = 0;
@@ -1558,6 +1567,72 @@ extern "C" void PortSampTick(void)
         int wep = ped->GetWeapon() ? (int)ped->GetWeapon()->GetWeaponType() : 0;
         CVehicle *myVeh = ped->m_pMyVehicle;
         int srvVehId = myVeh ? FindServerVehicleId(myVeh) : -1;
+
+        // Local enter/exit vehicle events (OnPlayerEnterVehicle/ExitVehicle)
+        int curSeat = -1;
+        if (myVeh && srvVehId >= 0) {
+            if (myVeh->pDriver == ped) curSeat = 0;
+            else {
+                for (int si = 0; si < 8; si++)
+                    if (myVeh->pPassengers[si] == ped) { curSeat = si + 1; break; }
+                if (curSeat < 0) curSeat = 1;
+            }
+        }
+        if (srvVehId >= 0 && srvVehId != s_lastLocalVehId)
+            SampDlSendEnterVehicle(srvVehId, curSeat > 0 ? 1 : 0);
+        if (srvVehId < 0 && s_lastLocalVehId >= 0)
+            SampDlSendExitVehicle(s_lastLocalVehId);
+        s_lastLocalVehId = srvVehId;
+        s_lastLocalSeat = curSeat;
+
+        // Death notification (OnPlayerDeath) once per life
+        float localHp = ped->GetHealth();
+        if (!s_localDeadSent && (localHp <= 0.0f || ped->GetPedState() == PED_DEAD ||
+                                 ped->GetPedState() == PED_DIE)) {
+            s_localDeadSent = 1;
+            SampDlSendDeath(255, -1);
+        }
+        // Take-damage report when local health drops (issuer = nearest armed remote)
+        if (!s_localDeadSent && localHp > 0.0f && localHp < s_lastLocalHealth - 0.5f) {
+            int issuer = -1, issuerWep = 0;
+            float bestSq = 120.0f * 120.0f;
+            CVector lp = ped->GetPosition();
+            for (int i = 0; i < SAMP_DL_MAX_REMOTE_PLAYERS; i++) {
+                if (!s_remotePeds[i].used || !s_remotePeds[i].ped) continue;
+                float dx = s_remotePeds[i].curPos.x - lp.x;
+                float dy = s_remotePeds[i].curPos.y - lp.y;
+                float dsq = dx * dx + dy * dy;
+                if (dsq < bestSq) { bestSq = dsq; issuer = s_remotePeds[i].playerId; issuerWep = s_remotePeds[i].weapon; }
+            }
+            SampDlSendGiveTakeDamage(1, issuer < 0 ? 0xFFFF : issuer,
+                                     s_lastLocalHealth - localHp, issuerWep, 3);
+        }
+        if (localHp > 0.0f) s_lastLocalHealth = localHp;
+
+        // Aim + bullet sync while armed on foot
+        if (!myVeh && wep > 0) {
+            CVector camFront = TheCamera.FindCamFrontVector();
+            CVector camPos = TheCamera.GetPosition();
+            float front[3] = {camFront.x, camFront.y, camFront.z};
+            float cpos[3] = {camPos.x, camPos.y, camPos.z};
+            int ammo = ped->GetWeapon() ? ped->GetWeapon()->GetWeaponAmmoTotal() : 0;
+            int wepState = ammo > 1 ? 2 : (ammo == 1 ? 1 : 0);
+            SampDlSendAimSync(4, front, cpos, camFront.z, wepState << 6, 0);
+            if (s_lastLocalWeapon == wep && s_lastLocalAmmo > ammo && ammo >= 0) {
+                CVector org = ped->GetPosition();
+                org.z += 0.7f;
+                CVector hit = org + camFront * 120.0f;
+                float o[3] = {org.x, org.y, org.z};
+                float h[3] = {hit.x, hit.y, hit.z};
+                float off[3] = {0.0f, 0.0f, 0.0f};
+                SampDlSendBulletSync(0, -1, o, h, off, wep);
+            }
+            s_lastLocalAmmo = ammo;
+            s_lastLocalWeapon = wep;
+        } else {
+            s_lastLocalAmmo = -1;
+            s_lastLocalWeapon = wep;
+        }
         if (myVeh && myVeh->pDriver == ped && srvVehId >= 0) {
             const CVector &vp = myVeh->GetPosition();
             float p[3] = {vp.x, vp.y, vp.z};
