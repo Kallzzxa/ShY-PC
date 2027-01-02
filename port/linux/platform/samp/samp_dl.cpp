@@ -44,6 +44,7 @@ enum {
     ID_NET_PASSENGER_SYNC = 211,
     ID_NET_AIM_SYNC = 203,
     ID_NET_BULLET_SYNC = 206,
+    ID_NET_SPECTATING_SYNC = 212,
 };
 
 enum {
@@ -501,7 +502,7 @@ struct OutMsg {
         CLIENT_CHECK, REQUEST_MODEL_FILE, MODELS_COMPLETE, REQUEST_SCORES,
         ONFOOT, INCAR, DEATH, ENTER_VEHICLE, EXIT_VEHICLE, CLICK_TEXTDRAW,
         CLICK_PLAYER, DAMAGE, AIM_SYNC, BULLET_SYNC, INTERIOR_CHANGE, PICKUP_PICKUP,
-        VEHICLE_DAMAGE
+        VEHICLE_DAMAGE, SPECTATING_SYNC
     } kind;
     std::string text;
     int classId = 0;
@@ -620,6 +621,21 @@ static void SetStatusLocked(int connState, const std::string &text)
     g_state.connState = connState;
     std::snprintf(g_state.statusText, sizeof(g_state.statusText), "%s", text.c_str());
     fprintf(stderr, "samp-dl: %s\n", g_state.statusText);
+}
+
+// Entities carry no interior/virtual-world on the wire: the server streams
+// player entities in only for the matching world, so stamp each creation
+// with the local world at that moment. Creations before spawn are global
+// (all worlds), matching PC where global objects show in every interior/VW.
+static void StampWorldLocked(int &interior, int &virtualWorld)
+{
+    if (g_state.connState >= SAMP_STATE_SPAWNED) {
+        interior = g_state.interior;
+        virtualWorld = g_state.virtualWorld;
+    } else {
+        interior = -1;
+        virtualWorld = -1;
+    }
 }
 
 static void PushChatLocked(const std::string &line, uint32_t rgbaColor = 0xFFFFFFFFu)
@@ -976,6 +992,7 @@ static void OnRpcSetPlayerInterior(RPCParameters *p)
     uint8_t i = 0; if (!bs.Read(i)) return;
     std::lock_guard<std::mutex> lock(g_lock);
     g_state.applyInterior = 1; g_state.setInterior = i;
+    g_state.interior = i;
 }
 
 static void OnRpcSetPlayerCameraPos(RPCParameters *p)
@@ -1001,6 +1018,20 @@ static void OnRpcSetCameraBehindPlayer(RPCParameters *)
 {
     std::lock_guard<std::mutex> lock(g_lock);
     g_state.applyCamBehind = 1;
+    g_state.applyCamAttach = 1;
+    g_state.camAttachObjectId = -1;
+}
+
+static void OnRpcAttachCameraToObject(RPCParameters *p)
+{
+    // AttachCameraToObject / AttachCameraToPlayerObject share RPC 81 with a
+    // single object id; the camera then follows that object every frame.
+    RakNet::BitStream bs(p->input, (p->numberOfBitsOfData + 7) / 8, false);
+    uint16_t oid = 0xFFFF;
+    if (!bs.Read(oid)) return;
+    std::lock_guard<std::mutex> lock(g_lock);
+    g_state.applyCamAttach = 1;
+    g_state.camAttachObjectId = (oid == 0xFFFF) ? -1 : (int)oid;
 }
 
 static void OnRpcInterpolateCamera(RPCParameters *p)
@@ -1301,6 +1332,7 @@ static void OnRpcCreateObject(RPCParameters *p)
     o.rotDeg[0] = rot.x; o.rotDeg[1] = rot.y; o.rotDeg[2] = rot.z;
     o.drawDist = (std::isfinite(drawDist) && drawDist > 0.0f) ? drawDist : 300.0f;
     o.dirty = 1;
+    StampWorldLocked(o.interior, o.virtualWorld);
 }
 
 static void OnRpcSetObjectPos(RPCParameters *p)
@@ -1383,6 +1415,7 @@ static void OnRpcCreatePickup(RPCParameters *p)
     SampDlPickup &pk = g_pickups[pid];
     pk.active = 1; pk.pickupId = pid; pk.model = model; pk.type = type;
     pk.pos[0] = pos.x; pk.pos[1] = pos.y; pk.pos[2] = pos.z;
+    StampWorldLocked(pk.interior, pk.virtualWorld);
 }
 
 static void OnRpcDestroyPickup(RPCParameters *p)
@@ -1493,6 +1526,7 @@ static void OnRpcCreate3DTextLabel(RPCParameters *p)
     lb.testLOS = los;
     lb.attachedPlayerId = attachedPid == 0xFFFF ? -1 : attachedPid;
     lb.attachedVehicleId = attachedVid == 0xFFFF ? -1 : attachedVid;
+    StampWorldLocked(lb.interior, lb.virtualWorld);
     std::snprintf(lb.text, sizeof(lb.text), "%s", CleanText(text).c_str());
 }
 
@@ -1727,6 +1761,7 @@ static void OnRpcShowActor(RPCParameters *p)
     ac.active = 1; ac.actorId = aid; ac.skin = (int)skin; ac.customSkin = (int)custom;
     ac.pos[0] = pos.x; ac.pos[1] = pos.y; ac.pos[2] = pos.z;
     ac.headingDeg = angle; ac.health = health; ac.invulnerable = invuln; ac.dirty = 1;
+    StampWorldLocked(ac.interior, ac.virtualWorld);
 }
 static void OnRpcHideActor(RPCParameters *p)
 {
@@ -1971,6 +2006,8 @@ static void OnRpcSetObjectMaterial(RPCParameters *p)
             it->second.materialColor = col;
             std::snprintf(it->second.materialTxd, sizeof(it->second.materialTxd), "%s", txd.c_str());
             std::snprintf(it->second.materialTexture, sizeof(it->second.materialTexture), "%s", tex.c_str());
+            it->second.materialText[0] = '\0';
+            it->second.materialSeq++;
             it->second.dirty = 1;
         }
     } else if (type == 2) {
@@ -1982,7 +2019,14 @@ static void OnRpcSetObjectMaterial(RPCParameters *p)
         if (it != g_objects.end()) {
             it->second.materialType = 2;
             it->second.materialIndex = matIndex;
+            it->second.materialModel = -1;
             it->second.materialColor = fontCol;
+            it->second.materialBgColor = bgCol;
+            it->second.materialSize = size;
+            it->second.materialFontSize = fontSize;
+            it->second.materialBold = bold;
+            it->second.materialAlign = align;
+            it->second.materialSeq++;
             std::snprintf(it->second.materialTxd, sizeof(it->second.materialTxd), "%s", font.c_str());
             std::snprintf(it->second.materialText, sizeof(it->second.materialText), "%s", CleanText(text).c_str());
             it->second.dirty = 1;
@@ -2336,6 +2380,34 @@ static void OnPacketPassengerSync(RakNet::BitStream &bs)
     }
 }
 
+static void OnPacketBulletSync(RakNet::BitStream &bs)
+{
+    // Server relays other players' bullet sync with the shooter id first.
+    // Record hits on us so death/damage reports name the real killer,
+    // weapon and body part instead of guessing the nearest armed player.
+    uint16_t pid = 0, hitId = 0xFFFF;
+    uint8_t hitType = 0, weapon = 0;
+    Vec3Packed origin = {0}, hitPos = {0}, offset = {0};
+    if (!bs.Read(pid) || !bs.Read(hitType) || !bs.Read(hitId)) return;
+    if (!bs.Read(reinterpret_cast<char *>(&origin), sizeof(origin))) return;
+    if (!bs.Read(reinterpret_cast<char *>(&hitPos), sizeof(hitPos))) return;
+    if (!bs.Read(reinterpret_cast<char *>(&offset), sizeof(offset))) return;
+    if (!bs.Read(weapon)) return;
+    if (!std::isfinite(offset.x) || !std::isfinite(offset.y) || !std::isfinite(offset.z)) return;
+    std::lock_guard<std::mutex> lock(g_lock);
+    if (hitType != 1 || hitId != (uint16_t)g_state.playerId) return;
+    int bodyPart;
+    float ax = std::fabs(offset.x);
+    if (offset.z > 0.55f) bodyPart = 9;                    // head
+    else if (offset.z > 0.05f) bodyPart = ax > 0.38f ? (offset.x < 0.0f ? 5 : 6) : 3; // arms/torso
+    else if (offset.z > -0.35f) bodyPart = 4;              // groin
+    else bodyPart = offset.x < 0.0f ? 7 : 8;               // legs
+    g_state.lastBulletKillerId = pid;
+    g_state.lastBulletWeapon = weapon;
+    g_state.lastBulletBodyPart = bodyPart;
+    g_state.lastBulletMs = NowMs();
+}
+
 static void RegisterRpc(int id, void (*fn)(RPCParameters *))
 {
     char c = static_cast<char>(id);
@@ -2458,7 +2530,7 @@ static void ProcessOutgoing()
             RakNet::BitStream bs;
             bs.Write(m.a != 0);
             bs.Write(static_cast<uint16_t>(m.b));
-            bs.Write(m.f * 0.33f);
+            bs.Write(m.f);
             bs.Write(static_cast<int32_t>(m.c));
             bs.Write(static_cast<int32_t>(m.d));
             char rpc = static_cast<char>(RPC_OnPlayerGiveTakeDamage);
@@ -2504,6 +2576,17 @@ static void ProcessOutgoing()
             bs.Write(static_cast<uint8_t>(m.c));
             char rpc = static_cast<char>(RPC_DamageVehicle);
             g_client->RPC(&rpc, &bs, HIGH_PRIORITY, RELIABLE_ORDERED, 0, false);
+        } else if (m.kind == OutMsg::SPECTATING_SYNC) {
+            // Spectating sync: analogs + keys + camera position, so the
+            // server tracks where the spectator is looking (OnPlayerUpdate
+            // camera data) instead of a frozen pre-spectate position.
+            RakNet::BitStream bs;
+            bs.Write(static_cast<uint8_t>(ID_NET_SPECTATING_SYNC));
+            bs.Write(static_cast<uint16_t>(m.a));
+            bs.Write(static_cast<uint16_t>(m.b));
+            bs.Write(static_cast<uint16_t>(m.c));
+            bs.Write(reinterpret_cast<const char *>(m.vec1), sizeof(m.vec1));
+            g_client->Send(&bs, HIGH_PRIORITY, UNRELIABLE_SEQUENCED, 0);
         } else if (m.kind == OutMsg::ONFOOT) {
             RakNet::BitStream bs;
             bs.Write(static_cast<uint8_t>(ID_NET_PLAYER_SYNC));
@@ -2563,6 +2646,7 @@ static void NetThreadMain()
     RegisterRpc(RPC_ScrSetPlayerCameraLookAt, OnRpcSetPlayerCameraLookAt);
     RegisterRpc(RPC_ScrSetCameraBehindPlayer, OnRpcSetCameraBehindPlayer);
     RegisterRpc(RPC_ScrInterpolateCamera, OnRpcInterpolateCamera);
+    RegisterRpc(RPC_ScrAttachCameraToObject, OnRpcAttachCameraToObject);
     RegisterRpc(RPC_ScrTogglePlayerSpectating, OnRpcTogglePlayerSpectating);
     RegisterRpc(RPC_ScrGivePlayerMoney, OnRpcGivePlayerMoney);
     RegisterRpc(RPC_ScrResetPlayerMoney, OnRpcResetPlayerMoney);
@@ -2678,6 +2762,8 @@ static void NetThreadMain()
                     OnPacketVehicleSync(bs);
                 } else if (id == ID_NET_PASSENGER_SYNC) {
                     OnPacketPassengerSync(bs);
+                } else if (id == ID_NET_BULLET_SYNC) {
+                    OnPacketBulletSync(bs);
                 } else if (id == ID_CONNECTION_ATTEMPT_FAILED) {
                     std::lock_guard<std::mutex> lock(g_lock);
                     SetStatusLocked(SAMP_STATE_FAILED, "Connection attempt failed");
@@ -2734,6 +2820,9 @@ extern "C" void SampDlStart(const char *host, int port, const char *nick, const 
         std::memset(&g_dialog, 0, sizeof(g_dialog));
         std::memset(&g_dlTask, 0, sizeof(g_dlTask));
         g_state.showNameTags = 1;
+        g_state.camAttachObjectId = -1;
+        g_state.spectateTargetId = -1;
+        g_state.lastBulletKillerId = -1;
         g_state.nameTagDrawDist = 70.0f;
         g_state.fightingStyle = 4;
         g_chat.clear(); g_kills.clear(); g_outQueue.clear();
@@ -2771,6 +2860,12 @@ extern "C" void SampDlPoll(SampDlState *out)
     if (!out) return;
     std::lock_guard<std::mutex> lock(g_lock);
     *out = g_state;
+    // Expose bullet-hit age (ms) instead of the network clock timestamp so
+    // the bridge can judge recency against its own frame time.
+    if (g_state.lastBulletMs) {
+        uint32_t age = NowMs() - g_state.lastBulletMs;
+        out->lastBulletMs = age < 10000 ? age : 10000;
+    }
     out->chatCount = static_cast<int>(g_chat.size());
     for (int i = 0; i < out->chatCount; i++) {
         out->chatColors[i] = g_chat[i].color;
@@ -2790,6 +2885,7 @@ extern "C" void SampDlPoll(SampDlState *out)
     g_state.applyWeather = 0; g_state.applyTime = 0; g_state.applyGravity = 0;
     g_state.applyInterior = 0; g_state.applyControllable = 0;
     g_state.applyCamPos = 0; g_state.applyCamLook = 0; g_state.applyCamBehind = 0;
+    g_state.applyCamAttach = 0;
     g_state.applyInterpMove = 0; g_state.applyInterpTrack = 0;
     g_state.applyMoneySet = 0; g_state.applyMoneyDelta = 0; g_state.moneyDelta = 0;
     g_state.applyResetWeapons = 0; g_state.giveWeaponCount = 0;
@@ -3101,7 +3197,17 @@ extern "C" void SampDlSendBulletSync(int hitType, int hitId, const float origin[
 extern "C" void SampDlSendInteriorChange(int interior)
 {
     OutMsg m; m.kind = OutMsg::INTERIOR_CHANGE; m.a = interior;
-    QueueOut(std::move(m));
+    std::lock_guard<std::mutex> lock(g_lock);
+    g_state.interior = interior;
+    g_outQueue.push_back(std::move(m));
+}
+extern "C" void SampDlSendSpectatingSync(const float camPos[3], uint16_t lrAnalog, uint16_t udAnalog, uint16_t wKeys)
+{
+    OutMsg m; m.kind = OutMsg::SPECTATING_SYNC;
+    m.a = lrAnalog; m.b = udAnalog; m.c = wKeys;
+    std::memcpy(m.vec1, camPos, sizeof(m.vec1));
+    std::lock_guard<std::mutex> lock(g_lock);
+    if (g_outQueue.size() < 64) g_outQueue.push_back(std::move(m));
 }
 extern "C" void SampDlSendPickupPickup(int pickupId)
 {

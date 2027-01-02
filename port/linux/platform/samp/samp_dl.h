@@ -104,6 +104,14 @@ typedef struct SampDlObject {
     char materialTxd[64];
     char materialTexture[64];
     char materialText[128];
+    int materialSeq;        // bumped on every material change
+    uint32_t materialBgColor;
+    int materialSize;       // material-text size enum
+    int materialFontSize;
+    int materialBold;
+    int materialAlign;
+    int interior;           // -1 = all interiors (created pre-spawn/global)
+    int virtualWorld;       // -1 = all virtual worlds
 } SampDlObject;
 
 typedef struct SampDlPickup {
@@ -112,6 +120,8 @@ typedef struct SampDlPickup {
     int model;
     int type;
     float pos[3];
+    int interior;
+    int virtualWorld;
 } SampDlPickup;
 
 typedef struct SampDlCheckpoint {
@@ -152,6 +162,8 @@ typedef struct SampDlLabel {
     int testLOS;
     int attachedPlayerId;
     int attachedVehicleId;
+    int interior;
+    int virtualWorld;
     char text[256];
 } SampDlLabel;
 
@@ -195,6 +207,8 @@ typedef struct SampDlActor {
     int animTimeMs;
     char animLib[32];
     char animName[32];
+    int interior;
+    int virtualWorld;
 } SampDlActor;
 
 typedef struct SampDlAttachedObject {
@@ -315,6 +329,8 @@ typedef struct SampDlState {
     float camLook[3];
     int camLookStyle;
     int applyCamBehind;
+    int applyCamAttach;
+    int camAttachObjectId;  // -1 = detach
     int spectating;
     int applyInterpMove;
     float interpMoveFrom[3];
@@ -344,6 +360,11 @@ typedef struct SampDlState {
     int applyDrunkLevel;
     int drunkLevel;
     int virtualWorld;
+    int interior;           // current local interior (server-set or reported)
+    int lastBulletKillerId; // -1 = none; from inbound bullet sync hitting us
+    int lastBulletWeapon;
+    int lastBulletBodyPart;
+    uint32_t lastBulletMs;  // age of that hit in ms (0 = none/just now)
     int applyVelocity;
     float setVelocity[3];
     int applySpecialAction;
@@ -419,6 +440,7 @@ void SampDlSendGiveTakeDamage(int taking, int playerId, float damage, int weapon
 void SampDlSendAimSync(int camMode, const float camFront[3], const float camPos[3], float aimZ, int zoomWeapon, int aspect);
 void SampDlSendBulletSync(int hitType, int hitId, const float origin[3], const float hitPos[3], const float offset[3], int weapon);
 void SampDlSendInteriorChange(int interior);
+void SampDlSendSpectatingSync(const float camPos[3], uint16_t lrAnalog, uint16_t udAnalog, uint16_t wKeys);
 void SampDlSendPickupPickup(int pickupId);
 void SampDlSendVehicleDamage(int vehicleId, uint32_t panels, uint32_t doors,
                              uint8_t lights, uint8_t tires);
