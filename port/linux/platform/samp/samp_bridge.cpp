@@ -1925,7 +1925,7 @@ extern "C" void PortSampTick(void)
 
         // Aim + bullet sync while armed on foot
         if (!myVeh && wep > 0) {
-            CVector camFront = TheCamera.FindCamFrontVector();
+            CVector camFront = TheCamera.GetMatrix().GetForward();
             CVector camPos = TheCamera.GetPosition();
             float front[3] = {camFront.x, camFront.y, camFront.z};
             float cpos[3] = {camPos.x, camPos.y, camPos.z};
