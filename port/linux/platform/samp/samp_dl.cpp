@@ -1435,11 +1435,22 @@ static void OnRpcClientCheck(RPCParameters *p)
     RakNet::BitStream bs(p->input, (p->numberOfBitsOfData + 7) / 8, false);
     uint8_t nType = 0; uint32_t nArg = 0; uint16_t nOffset = 0, nLength = 0;
     if (!bs.Read(nType) || !bs.Read(nArg) || !bs.Read(nOffset) || !bs.Read(nLength)) return;
-    uint32_t replyArg = (nType == 0x48) ? NowMs() : nArg;
-    fprintf(stderr, "samp-dl: ClientCheck type=0x%02x arg=%u -> reply %u\n", nType, nArg, replyArg);
+    // Match K1X78/SampSourceClone netrpc.cpp:1347-1450 exactly
+    if (nOffset > 256 || nLength > 256 || nLength < 2) return;
+    uint32_t replyArg = nArg;
+    uint8_t replyResult = 0;
+    if (nType == 0x48) {
+        replyArg = NowMs();
+        replyResult = 0;
+    } else if (nType == 2) {
+        replyResult = 1; // 1 = on foot (2 = in vehicle)
+        replyArg = 0;
+    }
+    fprintf(stderr, "samp-dl: ClientCheck type=0x%02x arg=%u off=%u len=%u -> reply arg=%u res=%u\n",
+            nType, nArg, nOffset, nLength, replyArg, replyResult);
     std::lock_guard<std::mutex> lock(g_lock);
     OutMsg m;
-    m.kind = OutMsg::CLIENT_CHECK; m.checkType = nType; m.checkArg = replyArg; m.checkResult = 0;
+    m.kind = OutMsg::CLIENT_CHECK; m.checkType = nType; m.checkArg = replyArg; m.checkResult = replyResult;
     g_outQueue.push_back(std::move(m));
 }
 

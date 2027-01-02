@@ -26,6 +26,7 @@
 #include "Core/Timer.h"
 #include "Core/World.h"
 #include "Core/player.h"
+#include "FrontEnd/hud.h"
 #include "ModelInfo/AtomicModelInfo.h"
 #include "ModelInfo/ModelInfo.h"
 #include "ModelInfo/PedModelInfo.h"
@@ -1131,6 +1132,15 @@ extern "C" void PortSampTick(void)
         s_scriptCamPos = CVector(1093.0f, -2036.0f, 90.0f);
         s_scriptCamLook = CVector(384.0f, -1557.0f, 20.0f);
         s_scriptCamDirty = 1;
+        // Clear any single-player init help popup (e.g. "Respect - Upgraded")
+        CHud::SetHelpMessage(NULL, true, false, false);
+        CHud::m_HelpMessage[0] = '\0';
+        CHud::m_HelpMessageToPrint[0] = '\0';
+    }
+    if (CHud::m_HelpMessage[0] != '\0' || CHud::m_HelpMessageToPrint[0] != '\0') {
+        CHud::SetHelpMessage(NULL, true, false, false);
+        CHud::m_HelpMessage[0] = '\0';
+        CHud::m_HelpMessageToPrint[0] = '\0';
     }
 
     float dt = CTimer::GetTimeStep() / 50.0f;

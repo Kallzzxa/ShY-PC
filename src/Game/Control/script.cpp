@@ -605,6 +605,8 @@ void CUpsideDownCarCheck::Init()
 
 Bool8 CUpsideDownCarCheck::IsCarUpsideDown(const CVehicle *pVehicleToCheck)
 {
+    if (!pVehicleToCheck || !CPools::GetVehiclePool().IsValidPtr((CVehicle *)pVehicleToCheck))
+        return false;
     uint32 nNumWheelsOnGround = 0;
 
     if (pVehicleToCheck->GetBaseVehicleType() == VEHICLE_TYPE_CAR)
