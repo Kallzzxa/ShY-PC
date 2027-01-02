@@ -1039,6 +1039,7 @@ static void SyncRemotePlayers(float dt)
             }
         }
 
+        CVector prevPos = slot->curPos;
         slot->curPos = ped->GetPosition();
         ped->m_nHealth = (float)(slot->health > 1 ? slot->health : 1);
         ped->m_nArmour = (float)slot->armour;
@@ -1076,24 +1077,26 @@ static void SyncRemotePlayers(float dt)
             }
         }
 
-        // Smooth GTA SA locomotion & aiming blend (only calls BlendAnimation on state CHANGE!)
+        // Drive locomotion & weapon aiming every frame (exact ShY-PC coop.cpp pattern):
+        // A CPed without an AI task gets reset to ANIM_STD_IDLE by GTA SA's ProcessControl().
+        // ForceAnimation reuses the existing CAnimBlendAssociation (never restarts frame 0!)
+        // and keeps competing non-partial anims at blend=0 so walk/run/sprint/aim always show!
         if (!slot->customAnimActive && ped->m_pRwObject) {
+            RpClump *clump = (RpClump *)ped->m_pRwObject;
             float netSpd = sqrtf(slot->vel.x * slot->vel.x + slot->vel.y * slot->vel.y) * 50.0f;
-            slot->animSpeed = slot->animSpeed * 0.7f + netSpd * 0.3f;
-            bool isAiming = (rp.weapon > 0 && ((rp.keys & 0x80) || (rp.keys & 0x4)));
+            float moveX = (slot->curPos.x - prevPos.x) / (CTimer::GetTimeStep() > 0.01f ? (CTimer::GetTimeStep() / 50.0f) : 0.016f);
+            float moveY = (slot->curPos.y - prevPos.y) / (CTimer::GetTimeStep() > 0.01f ? (CTimer::GetTimeStep() / 50.0f) : 0.016f);
+            float visSpd = sqrtf(moveX * moveX + moveY * moveY);
+            if (visSpd > 18.0f) visSpd = 0.0f;
+            float targetSpd = netSpd > visSpd ? netSpd : visSpd;
+            slot->animSpeed = slot->animSpeed * 0.65f + targetSpd * 0.35f;
+
             AssocGroupId walkGrp = s_useCJWalk ? ANIM_STD_PED : ped->m_motionAnimGroup;
             eMoveState animState;
             AnimationId animId;
+            float rate = 1.0f;
             if (rp.keys & 0x20) {
                 animState = PEDMOVE_RUN; animId = ANIM_STD_JUMP_LAUNCH;
-            } else if (isAiming && slot->animSpeed <= 0.35f) {
-                animState = PEDMOVE_STILL;
-                animId = ANIM_STD_WEAPON_2IDLE;
-                if (rp.weapon == 22 || rp.weapon == 23) { walkGrp = ANIM_ATTACK_COLT45; animId = ANIM_WEAPON_ATTACK; }
-                else if (rp.weapon == 24) { walkGrp = ANIM_ATTACK_PYTHON; animId = ANIM_WEAPON_ATTACK; }
-                else if (rp.weapon == 25 || rp.weapon == 26 || rp.weapon == 27) { walkGrp = ANIM_ATTACK_SHOTGUN; animId = ANIM_WEAPON_ATTACK; }
-                else if (rp.weapon >= 30 && rp.weapon <= 34) { walkGrp = ANIM_ATTACK_RIFLE; animId = ANIM_WEAPON_ATTACK; }
-                else if (rp.weapon == 28 || rp.weapon == 29 || rp.weapon == 32) { walkGrp = ANIM_ATTACK_UZI; animId = ANIM_WEAPON_ATTACK; }
             } else if (ped->m_nPedFlags.bIsDucking) {
                 animState = (slot->animSpeed > 0.35f) ? PEDMOVE_WALK : PEDMOVE_STILL;
                 animId = (slot->animSpeed > 0.35f) ? ANIM_STD_WEAPON_CROUCH_FWD : ANIM_STD_WEAPON_CROUCH;
@@ -1106,13 +1109,56 @@ static void SyncRemotePlayers(float dt)
             } else {
                 animState = PEDMOVE_STILL; animId = ANIM_STD_IDLE;
             }
+            if (animState != PEDMOVE_STILL && animId != ANIM_STD_JUMP_LAUNCH) {
+                float nom = (animState == PEDMOVE_WALK) ? 1.2f : (animState == PEDMOVE_RUN ? 4.5f : 7.0f);
+                rate = slot->animSpeed / nom;
+                if (rate < 0.6f) rate = 0.6f;
+                if (rate > 1.6f) rate = 1.6f;
+            }
             ped->SetMoveState(animState);
             ped->m_eMoveStateAnim = animState;
-            if (slot->lastBlendGrp != (int)walkGrp || slot->lastBlendAnim != (int)animId) {
-                slot->lastBlendGrp = (int)walkGrp;
-                slot->lastBlendAnim = (int)animId;
-                CAnimManager::BlendAnimation((RpClump *)ped->m_pRwObject, walkGrp, animId, 8.0f);
+            ForceAnimation(ped, walkGrp, animId, rate);
+
+            // Partial upper-body weapon aim/fire overlay (works while standing AND while walking!)
+            bool isAiming = (rp.weapon > 0 && ((rp.keys & 0x80) || (rp.keys & 0x4)));
+            if (isAiming) {
+                CWeaponInfo *wi = CWeaponInfo::GetWeaponInfo((eWeaponType)rp.weapon, 1);
+                AssocGroupId atkGrp = wi ? wi->GetAnimGroup() : ANIM_STD_PED;
+                if (atkGrp > 0 && atkGrp < NUM_ANIM_ASSOC_DEFINITIONS) {
+                    AnimationId atkId = ped->m_nPedFlags.bIsDucking ? ANIM_WEAPON_ATTACK_CROUCH : ANIM_WEAPON_ATTACK;
+                    CAnimBlendStaticAssociation *stAssoc = CAnimManager::GetAnimAssociation(atkGrp, atkId);
+                    if (stAssoc && stAssoc->GetAnimHierarchy()) {
+                        CAnimBlendAssociation *aimAssoc = NULL;
+                        CAnimBlendAssociation *it = RpAnimBlendClumpGetFirstAssociation(clump);
+                        while (it) {
+                            if (it->GetAnimId() == (int)atkId && it->GetAnimGrp() == (int)atkGrp) {
+                                aimAssoc = it;
+                                break;
+                            }
+                            it = RpAnimBlendGetNextAssociation(it);
+                        }
+                        if (!aimAssoc)
+                            aimAssoc = CAnimManager::BlendAnimation(clump, atkGrp, atkId, 16.0f);
+                        if (aimAssoc) {
+                            aimAssoc->SetFlag(ABA_FLAG_ISPLAYING | ABA_FLAG_ISPARTIAL);
+                            aimAssoc->SetBlend(1.0f, 0.0f);
+                            // Hold at aim frame when only aiming (0x80), play fire cycle when firing (0x4)
+                            aimAssoc->SetSpeed((rp.keys & 0x4) ? 1.0f : 0.0f);
+                        }
+                    }
+                }
+            } else {
+                // Fade out any previous partial weapon-aim overlay when RMB/fire released
+                CAnimBlendAssociation *it = RpAnimBlendClumpGetFirstAssociation(clump, ABA_FLAG_ISPARTIAL);
+                while (it) {
+                    if (it->GetAnimId() == (int)ANIM_WEAPON_ATTACK || it->GetAnimId() == (int)ANIM_WEAPON_ATTACK_CROUCH)
+                        it->SetBlend(0.0f, 0.0f);
+                    it = RpAnimBlendGetNextAssociation(it, ABA_FLAG_ISPARTIAL);
+                }
             }
+            RpAnimBlendClumpUpdateAnimations(clump, 0.0f, true);
+            ped->UpdateRwMatrix();
+            ped->UpdateRwFrame();
         }
     }
 }
