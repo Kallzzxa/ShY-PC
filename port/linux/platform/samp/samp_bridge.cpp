@@ -87,7 +87,7 @@ static pthread_mutex_t s_uiLock = PTHREAD_MUTEX_INITIALIZER;
 static char s_hudText[512];
 static char s_chatText[4096];
 static char s_dialogText[5120];
-static char s_scoreboardText[4096];
+static char s_scoreboardText[65536];
 static char s_gameText[320];
 static char s_overlayText[8192];
 static char s_dlStatusText[256];
@@ -563,7 +563,7 @@ static void SyncRemoteVehicles(float dt)
 
 static void SyncRemotePlayers(float dt)
 {
-    SampDlRemotePlayer list[SAMP_DL_MAX_REMOTE_PLAYERS];
+    static SampDlRemotePlayer list[SAMP_DL_MAX_REMOTE_PLAYERS];
     int count = 0;
     SampDlPollRemotePlayers(list, SAMP_DL_MAX_REMOTE_PLAYERS, &count);
 
@@ -1070,10 +1070,10 @@ static void UpdateUiBuffers(const SampDlState &st)
     else
         taskBuf[0] = '\0';
 
-    SampDlScoreEntry scores[SAMP_DL_MAX_SCOREBOARD_PLAYERS];
+    static SampDlScoreEntry scores[SAMP_DL_MAX_SCOREBOARD_PLAYERS];
     int scoreCount = 0;
     SampDlPollScoreboard(scores, SAMP_DL_MAX_SCOREBOARD_PLAYERS, &scoreCount);
-    char scoreBuf[4096];
+    static char scoreBuf[65536];
     int sn = 0; scoreBuf[0] = '\0';
     for (int i = 0; i < scoreCount && sn < (int)sizeof(scoreBuf) - 64; i++) {
         unsigned int rgb = (scores[i].color >> 8) & 0xFFFFFFu;
