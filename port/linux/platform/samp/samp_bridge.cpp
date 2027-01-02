@@ -97,7 +97,7 @@ static char s_pass[64];
 
 static pthread_mutex_t s_uiLock = PTHREAD_MUTEX_INITIALIZER;
 static char s_hudText[512];
-static char s_chatText[4096];
+static char s_chatText[8192]; // 20 chat lines (/pagesize max)
 static char s_dialogText[5120];
 static char s_scoreboardText[65536];
 static char s_gameText[320];
@@ -1382,7 +1382,7 @@ static void UpdateUiBuffers(const SampDlState &st)
     else
         snprintf(hud, sizeof(hud), "SA-MP 0.3.DL | %s", st.statusText);
 
-    char chat[4096];
+    char chat[8192];
     int cn = 0; chat[0] = '\0';
     for (int i = 0; i < st.chatCount && cn < (int)sizeof(chat) - 16; i++) {
         unsigned int rgb = (st.chatColors[i] >> 8) & 0xFFFFFFu;

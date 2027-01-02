@@ -6,7 +6,7 @@
 extern "C" {
 #endif
 
-#define SAMP_DL_MAX_CHAT_LINES 10
+#define SAMP_DL_MAX_CHAT_LINES 20 // PC /pagesize max; Java shows the last N
 #define SAMP_DL_CHAT_LINE_LEN 256
 #define SAMP_DL_HOST_LEN 128
 #define SAMP_DL_STATUS_LEN 160

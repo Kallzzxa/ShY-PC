@@ -41,6 +41,18 @@ final class SampOverlayView extends View {
     private String killfeedRaw = "";
     private String textDrawRaw = "";
     private String dlStatus = "";
+    // PC interface toggles (F7 cycle / F9 killfeed / F10 hide interface,
+    // nametags via long-press HUD or F11). Download banner stays visible
+    // under F10 so a model download is never silently hidden on touch.
+    private boolean showNametags = true;
+    private boolean showKillfeed = true;
+    private boolean showTextDraws = true;
+    private boolean hudHidden = false;
+    void setShowNametags(boolean on) { showNametags = on; postInvalidateOnAnimation(); }
+    boolean isShowNametags() { return showNametags; }
+    void setShowKillfeed(boolean on) { showKillfeed = on; postInvalidateOnAnimation(); }
+    void setShowTextDraws(boolean on) { showTextDraws = on; postInvalidateOnAnimation(); }
+    void setHudHidden(boolean on) { hudHidden = on; postInvalidateOnAnimation(); }
     private boolean selectMode = false;
     private java.util.function.IntConsumer clickListener;
     void setSelectMode(boolean on, java.util.function.IntConsumer listener) {
@@ -102,7 +114,7 @@ final class SampOverlayView extends View {
         File base = context.getExternalFilesDir(null);
         File root = (base != null && base.getParentFile() != null) ? base.getParentFile() : base;
         weaponFont = loadGameFont(root, base, "gtaweap3.ttf");
-        auxFont = loadGameFont(root, base, "sampaux3.ttf");
+        auxFont = loadAuxFont(context);
         if (weaponFont != null) {
             weapPaint.setTypeface(weaponFont);
             weapBgPaint.setTypeface(weaponFont);
@@ -125,6 +137,40 @@ final class SampOverlayView extends View {
             }
         }
         return null;
+    }
+
+    /**
+     * sampaux3.ttf from the player's own game folder, used as the SA-MP
+     * client face for chat / killfeed names / nametags / dialogs when it
+     * really carries a text glyph set. A symbol-only face (no lowercase or
+     * digits) is rejected so chat can never turn into weapon icons; the
+     * caller then falls back to bold sans, exactly as before.
+     */
+    static Typeface loadAuxFont(Context context) {
+        File base = context.getExternalFilesDir(null);
+        File root = (base != null && base.getParentFile() != null) ? base.getParentFile() : base;
+        Typeface tf = loadGameFont(root, base, "sampaux3.ttf");
+        if (tf == null)
+            return null;
+        Paint probe = new Paint();
+        probe.setTypeface(tf);
+        probe.setTextSize(20f);
+        String need = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789 .,!?()[]:/-_'";
+        for (int i = 0; i < need.length(); i++) {
+            if (!probe.hasGlyph(String.valueOf(need.charAt(i))))
+                return null;
+        }
+        if (probe.measureText("Hello") <= probe.measureText("Hi"))
+            return null;
+        return tf;
+    }
+
+    /** Client text face: sampaux3 when valid, else bold sans. */
+    private void applyClientFont() {
+        Typeface tf = auxFont != null ? auxFont
+                : Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD);
+        textPaint.setTypeface(tf);
+        outlinePaint.setTypeface(tf);
     }
 
     void update(String overlays, String killfeed, String textDraws, String downloadStatus) {
@@ -161,13 +207,15 @@ final class SampOverlayView extends View {
         float out = Math.max(1f, 0.75f * d);
 
         // 1. Projected 3D Nametags & 3D Text Labels (smooth VSYNC updates)
-        if (!overlayRaw.isEmpty()) {
+        applyClientFont();
+        if (!hudHidden && !overlayRaw.isEmpty()) {
             String[] lines = overlayRaw.split("\n");
             for (String line : lines) {
                 if (line.isEmpty()) continue;
                 char kind = line.charAt(0);
                 if (kind == 'N') {
-                    drawNametag(canvas, line, w, h, d, out);
+                    if (showNametags)
+                        drawNametag(canvas, line, w, h, d, out);
                 } else if (kind == 'L') {
                     drawLabel3D(canvas, line, w, h, d, out);
                 }
@@ -175,7 +223,11 @@ final class SampOverlayView extends View {
         }
 
         // 2. 2D TextDraws (scaled from SA-MP 640x480)
-        if (!textDrawRaw.isEmpty()) {
+        if (!hudHidden && showTextDraws && !textDrawRaw.isEmpty()) {
+            // TextDraws keep the game face, not the client (sampaux) face.
+            Typeface gameFace = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD);
+            textPaint.setTypeface(gameFace);
+            outlinePaint.setTypeface(gameFace);
             textPaint.setTextAlign(Paint.Align.LEFT);
             outlinePaint.setTextAlign(Paint.Align.LEFT);
             String[] lines = textDrawRaw.split("\n");
@@ -218,7 +270,8 @@ final class SampOverlayView extends View {
         }
 
         // 3. 1:1 PC Killfeed (top-right, below money HUD, real gtaweap3.ttf weapon glyphs!)
-        if (!killfeedRaw.isEmpty()) {
+        applyClientFont();
+        if (!hudHidden && showKillfeed && !killfeedRaw.isEmpty()) {
             float sz = 10.5f * d;
             float iconSz = 16f * d;
             textPaint.setTextSize(sz);
@@ -267,23 +320,119 @@ final class SampOverlayView extends View {
             }
         }
 
-        // 4. PC-style 0.3.DL Model Download Banner (sharp corners matching sampgui)
+        // 4. PC-style 0.3.DL model download banner (sharp corners matching
+        // sampgui): per-file name, percent, bytes and speed, plus a bar.
+        // Structured status from native/Java HTTP progress:
+        //   DL1 \t done \t total \t fileName \t bytesDone \t bytesTotal \t bytesPerSec
+        // Anything else is drawn as the old single line (cache check etc.).
         if (!dlStatus.isEmpty()) {
-            float bw = Math.min(w * 0.68f, 360f * d);
-            float bh = 38f * d;
-            float left = (w - bw) * 0.5f;
-            float top = 42f * d;
-            rect.set(left, top, left + bw, top + bh);
-            canvas.drawRect(rect, panelPaint);
-            canvas.drawRect(rect, borderPaint);
-
-            float sz = 11.5f * d;
-            textPaint.setTextSize(sz);
-            outlinePaint.setTextSize(sz);
-            textPaint.setTextAlign(Paint.Align.CENTER);
-            outlinePaint.setTextAlign(Paint.Align.CENTER);
-            drawOutlinedText(canvas, dlStatus, w * 0.5f, top + 23f * d, 0xFFA9C4E4, out);
+            drawDownloadBanner(canvas, w, d, out);
         }
+    }
+
+    private void drawDownloadBanner(Canvas canvas, float w, float d, float out) {
+        String title = dlStatus;
+        String fileName = "";
+        long bytesDone = -1, bytesTotal = -1, bytesPerSec = 0;
+        int filesDone = -1, filesTotal = -1;
+        if (dlStatus.startsWith("DL1\t")) {
+            String[] c = dlStatus.split("\t", -1);
+            if (c.length >= 7) {
+                try {
+                    filesDone = Integer.parseInt(c[1]);
+                    filesTotal = Integer.parseInt(c[2]);
+                    fileName = c[3];
+                    bytesDone = Long.parseLong(c[4]);
+                    bytesTotal = Long.parseLong(c[5]);
+                    bytesPerSec = Long.parseLong(c[6]);
+                    title = "Downloading models... [" + filesDone + "/" + filesTotal + "]";
+                } catch (NumberFormatException ignored) {
+                    fileName = "";
+                }
+            }
+        }
+        boolean structured = !fileName.isEmpty();
+        float bw = Math.min(w * 0.72f, 400f * d);
+        float bh = (structured ? 64f : 38f) * d;
+        float left = (w - bw) * 0.5f;
+        float top = 42f * d;
+        rect.set(left, top, left + bw, top + bh);
+        panelPaint.setColor(0xD8050608);
+        canvas.drawRect(rect, panelPaint);
+        canvas.drawRect(rect, borderPaint);
+
+        float sz = 11.5f * d;
+        textPaint.setTextSize(sz);
+        outlinePaint.setTextSize(sz);
+        textPaint.setTextAlign(Paint.Align.CENTER);
+        outlinePaint.setTextAlign(Paint.Align.CENTER);
+        drawOutlinedText(canvas, title, w * 0.5f, top + 17f * d, 0xFFA9C4E4, out);
+        if (!structured)
+            return;
+
+        float pad = 10f * d;
+        float innerL = left + pad;
+        float innerR = left + bw - pad;
+        float frac;
+        String pct;
+        if (bytesTotal > 0 && bytesDone >= 0) {
+            frac = Math.max(0f, Math.min(1f, bytesDone / (float) bytesTotal));
+            pct = Math.round(frac * 100f) + "%";
+        } else if (filesTotal > 0) {
+            frac = Math.max(0f, Math.min(1f, filesDone / (float) filesTotal));
+            pct = Math.round(frac * 100f) + "%";
+        } else {
+            frac = 0f;
+            pct = "--%";
+        }
+        // File name left, percent right (fixed-size text: inScaled=false).
+        float small = 10.5f * d;
+        textPaint.setTextSize(small);
+        outlinePaint.setTextSize(small);
+        textPaint.setTextAlign(Paint.Align.LEFT);
+        outlinePaint.setTextAlign(Paint.Align.LEFT);
+        String shownName = fileName;
+        float nameMax = (innerR - innerL) - textPaint.measureText(pct) - 8f * d;
+        while (shownName.length() > 4 && textPaint.measureText(shownName) > nameMax)
+            shownName = shownName.substring(0, shownName.length() - 4) + "...";
+        drawOutlinedText(canvas, shownName, innerL, top + 33f * d, Color.WHITE, out);
+        textPaint.setTextAlign(Paint.Align.RIGHT);
+        outlinePaint.setTextAlign(Paint.Align.RIGHT);
+        drawOutlinedText(canvas, pct, innerR, top + 33f * d, Color.WHITE, out);
+
+        // Progress bar: sampgui-style sharp rect, crimson fill like the
+        // dialog selection / health bar family.
+        float barTop = top + 39f * d;
+        float barH = 7f * d;
+        float border = Math.max(1f, d);
+        canvas.drawRect(innerL - border, barTop - border, innerR + border, barTop + barH + border, barBorderPaint);
+        barBgPaint.setColor(0xFF222222);
+        canvas.drawRect(innerL, barTop, innerR, barTop + barH, barBgPaint);
+        barFillPaint.setColor(0xFFB92228);
+        canvas.drawRect(innerL, barTop, innerL + (innerR - innerL) * frac, barTop + barH, barFillPaint);
+
+        String detail;
+        if (bytesTotal > 0 && bytesDone >= 0)
+            detail = formatBytes(bytesDone) + " / " + formatBytes(bytesTotal);
+        else if (bytesDone > 0)
+            detail = formatBytes(bytesDone);
+        else
+            detail = "waiting for data...";
+        if (bytesPerSec > 0)
+            detail += "   " + formatBytes(bytesPerSec) + "/s";
+        textPaint.setTextAlign(Paint.Align.CENTER);
+        outlinePaint.setTextAlign(Paint.Align.CENTER);
+        drawOutlinedText(canvas, detail, w * 0.5f, top + 59f * d, 0xFFD8E4F2, out);
+    }
+
+    static String formatBytes(long bytes) {
+        if (bytes < 1024)
+            return bytes + " B";
+        if (bytes < 1024 * 1024)
+            return String.format(java.util.Locale.US, "%.1f KB", bytes / 1024f);
+        if (bytes < 1024L * 1024 * 1024)
+            return String.format(java.util.Locale.US, "%.2f MB", bytes / (1024f * 1024f));
+        return String.format(java.util.Locale.US, "%.2f GB", bytes / (1024f * 1024f * 1024f));
     }
 
     private void drawNametag(Canvas canvas, String line, float w, float h, float d, float out) {
