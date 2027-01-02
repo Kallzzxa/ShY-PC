@@ -566,20 +566,14 @@ static void FinishAllDownloadsLocked()
         m.kind = OutMsg::MODELS_COMPLETE;
         g_outQueue.push_back(std::move(m));
     }
-    // Note: Do NOT send uninvited RequestClass(0) for 0.3.DL custom-model servers (matches ReSAMP/SampSourceClone);
-    // the server opens login dialogs / class selection itself after receiving RPC_RequestsComplete.
-    if (!g_sawModelsInfo && !g_sentInitialClassReq) {
-        g_sentInitialClassReq = true;
-        OutMsg rc;
-        rc.kind = OutMsg::REQUEST_CLASS;
-        rc.classId = 0;
-        g_outQueue.push_back(std::move(rc));
-    }
 }
 
 static void PumpDownloadQueueLocked()
 {
     if (g_dlInFlight)
+        return;
+    // Wait for InitGame (CONNECTED) before finishing/requesting models (exact PC order)
+    if (g_state.connState < SAMP_STATE_CONNECTED)
         return;
     if (g_dlQueue.empty()) {
         if (g_sawModelsInfo || g_state.modelsTotal > 0)
@@ -679,6 +673,10 @@ static void OnRpcInitGame(RPCParameters *p)
     self.net.inVehicleId = -1;
     self.net.color = 0xFFFFFFFFu;
     std::snprintf(self.net.name, sizeof(self.net.name), "%s", g_nick.c_str());
+
+    // Now that InitGame completed, pump any ModelInfo that arrived early (exact PC order)
+    if (g_sawModelsInfo)
+        PumpDownloadQueueLocked();
 }
 
 static void OnRpcClientMessage(RPCParameters *p)
@@ -764,11 +762,16 @@ static void OnRpcRequestClass(RPCParameters *p)
     uint8_t outcome = 0;
     float pos[3] = {0}, rot = 0.0f;
     int skin = 0, customSkin = 0;
-    if (!bs.Read(outcome) || !ReadSpawnInfoDL(bs, pos, rot, skin, customSkin)) return;
+    if (!bs.Read(outcome) || !ReadSpawnInfoDL(bs, pos, rot, skin, customSkin)) {
+        fprintf(stderr, "samp-dl: RequestClass reply parse failed (bits=%d)\n", p->numberOfBitsOfData);
+        return;
+    }
     std::lock_guard<std::mutex> lock(g_lock);
     g_state.hasSpawnInfo = 1;
     g_state.spawnPos[0] = pos[0]; g_state.spawnPos[1] = pos[1]; g_state.spawnPos[2] = pos[2];
     g_state.spawnRot = rot; g_state.spawnSkin = skin; g_state.spawnCustomSkin = customSkin;
+    fprintf(stderr, "samp-dl: RequestClass reply outcome=%u skin=%d custom=%d pos=(%.1f,%.1f,%.1f)\n",
+            outcome, skin, customSkin, pos[0], pos[1], pos[2]);
 }
 
 static void OnRpcSetSpawnInfo(RPCParameters *p)
@@ -1070,10 +1073,14 @@ static void OnRpcSetGravity(RPCParameters *p)
 
 static void OnRpcShowDialog(RPCParameters *p)
 {
+    fprintf(stderr, "samp-dl: ShowDialog RAW bits=%d\n", p->numberOfBitsOfData);
     RakNet::BitStream bs(p->input, (p->numberOfBitsOfData + 7) / 8, false);
     int16_t id = 0; uint8_t style = 0;
     std::string caption, btn1, btn2, info;
-    if (!bs.Read(id) || !bs.Read(style)) return;
+    if (!bs.Read(id) || !bs.Read(style)) {
+        fprintf(stderr, "samp-dl: ShowDialog header read failed\n");
+        return;
+    }
     ReadText8(bs, caption); ReadText8(bs, btn1); ReadText8(bs, btn2);
     info = ReadPackedText(bs, 4096);
 
@@ -1648,6 +1655,15 @@ static void OnRpcModelsFinished(RPCParameters *)
     } else {
         PumpDownloadQueueLocked();
     }
+    // After 0.3.DL finishes downloading, request initial class 0 once (matches SampSourceClone localplayer.cpp:1255)
+    if (!g_sentInitialClassReq) {
+        g_sentInitialClassReq = true;
+        fprintf(stderr, "samp-dl: sending initial RequestClass(0) after FinishedDownloading\n");
+        OutMsg rc;
+        rc.kind = OutMsg::REQUEST_CLASS;
+        rc.classId = 0;
+        g_outQueue.push_back(std::move(rc));
+    }
 }
 
 static void OnPacketPlayerSync(RakNet::BitStream &bs)
@@ -1814,7 +1830,7 @@ static void ProcessOutgoing()
         } else if (m.kind == OutMsg::REQUEST_CLASS) {
             RakNet::BitStream bs; bs.Write(static_cast<int32_t>(m.classId));
             char rpc = static_cast<char>(RPC_RequestClass);
-            g_client->RPC(&rpc, &bs, HIGH_PRIORITY, RELIABLE_ORDERED, 0, false);
+            g_client->RPC(&rpc, &bs, HIGH_PRIORITY, RELIABLE, 0, false);
         } else if (m.kind == OutMsg::SPAWN) {
             RakNet::BitStream req; char reqRpc = static_cast<char>(RPC_RequestSpawn);
             g_client->RPC(&reqRpc, &req, HIGH_PRIORITY, RELIABLE_ORDERED, 0, false);
