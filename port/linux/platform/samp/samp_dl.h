@@ -50,6 +50,7 @@ typedef struct SampDlRemotePlayer {
     int armour;
     int weapon;
     int specialAction;
+    int fightingStyle;
     int keys;
     int animId;
     int inVehicleId;   // -1 = on foot
@@ -79,8 +80,8 @@ typedef struct SampDlRemoteVehicle {
     uint32_t panelDamage;
     uint8_t lightDamage;
     uint8_t tireDamage;
-    uint8_t mods[14];
-    uint8_t paintjob;
+    int mods[14];      // component model ids (1000..1193), 0 = empty slot
+    int paintjob;      // -1 = none, 0..2 = paintjob index
     int interior;
 } SampDlRemoteVehicle;
 
@@ -182,6 +183,18 @@ typedef struct SampDlActor {
     float health;
     int invulnerable;
     int dirty;
+    // ApplyActorAnimation (RPC 173) / ClearActorAnimations (RPC 174) state.
+    // animSeq bumps on every apply/clear so the bridge can spot changes.
+    int animSeq;
+    int animActive;
+    float animDelta;
+    int animLoop;
+    int animLockX;
+    int animLockY;
+    int animFreeze;
+    int animTimeMs;
+    char animLib[32];
+    char animName[32];
 } SampDlActor;
 
 typedef struct SampDlAttachedObject {
@@ -328,6 +341,8 @@ typedef struct SampDlState {
     int applyRemoveVehicle;
     int wantedLevel;
     int fightingStyle;
+    int applyDrunkLevel;
+    int drunkLevel;
     int virtualWorld;
     int applyVelocity;
     float setVelocity[3];
@@ -405,6 +420,8 @@ void SampDlSendAimSync(int camMode, const float camFront[3], const float camPos[
 void SampDlSendBulletSync(int hitType, int hitId, const float origin[3], const float hitPos[3], const float offset[3], int weapon);
 void SampDlSendInteriorChange(int interior);
 void SampDlSendPickupPickup(int pickupId);
+void SampDlSendVehicleDamage(int vehicleId, uint32_t panels, uint32_t doors,
+                             uint8_t lights, uint8_t tires);
 void SampDlSendSpawn(void);
 void SampDlRequestClass(int classId);
 

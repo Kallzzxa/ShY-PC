@@ -28,6 +28,9 @@
 #include "Collision/ColPoint.h"
 #include "Core/zones.h"
 #include "Core/player.h"
+#include "Event/Events.h"
+#include "Task/TaskJumpFall.h"
+#include "Vehicles/Automobile.h"
 #include "FrontEnd/hud.h"
 #include "ModelInfo/AtomicModelInfo.h"
 #include "ModelInfo/ModelInfo.h"
@@ -75,6 +78,14 @@ static float s_lastLocalHealth = 100.0f;
 static int s_lastLocalAmmo = -1;
 static int s_lastLocalWeapon = 0;
 static int s_classId = 0;
+static int s_localSpecialAction = 0;
+static int s_drunkLevel = 0;
+static int s_damageReportVehId = -1;
+static uint32_t s_damageReportPanels = 0;
+static uint32_t s_damageReportDoors = 0;
+static int s_damageReportLights = 0;
+static int s_damageReportTires = 0;
+static unsigned int s_damageReportMs = 0;
 static int s_clearedInitFade = 0;
 static int s_pendingLocalSkin = -1;
 static int s_isDownloading = 0;
@@ -142,6 +153,10 @@ struct RemotePedSlot {
     float curHeading;
     float targetHeading;
     float animSpeed;
+    int specialAction;
+    int prevSpecialAction;
+    int fightingStyle;
+    CObject *jetpackObj;
     CPed *ped;
 };
 static RemotePedSlot s_remotePeds[SAMP_DL_MAX_REMOTE_PLAYERS];
@@ -157,6 +172,19 @@ struct RemoteVehSlot {
     CVector vel;
     float curHeading;
     float targetHeading;
+    // Visual state already pushed into the GTA entity (-2/-1 = not applied
+    // yet), so colour/mod/paintjob/damage only re-apply when the server
+    // value actually changes and never fight local driving damage.
+    int appliedColor1;
+    int appliedColor2;
+    int appliedPaintjob;
+    int appliedMods[14];
+    uint32_t appliedPanelDamage;
+    uint32_t appliedDoorDamage;
+    int appliedLightDamage;
+    int appliedTireDamage;
+    int damageApplied;
+    float appliedHealth;
     CVehicle *veh;
 };
 static RemoteVehSlot s_remoteVehs[SAMP_DL_MAX_REMOTE_VEHICLES];
@@ -190,6 +218,10 @@ struct ActorSlot {
     int actorId;
     int skin;
     int requestedSkin;
+    int appliedAnimSeq;
+    unsigned int animEndMs;   // 0 = no timed end
+    int animFreeze;
+    int animFrozen;
     CPed *ped;
 };
 static ActorSlot s_actors[256];
@@ -405,8 +437,213 @@ static void DriverAnimation(CVehicle *veh, AssocGroupId &group, AnimationId &ani
     }
 }
 
+// Play an animation by SA-MP animlib/animname pair. Returns 1 when playing,
+// 0 when the anim block is still streaming in (call again next tick), -1
+// when the library or animation does not exist.
+static int PlayNamedAnimation(CPed *ped, const char *lib, const char *name,
+                              float delta, int loop, int lockX, int lockY,
+                              int partial, int restart)
+{
+    if (!ped || !ped->m_pRwObject || !lib || !name)
+        return -1;
+    CAnimBlock *block = CAnimManager::GetAnimationBlock(lib);
+    if (!block)
+        return -1;
+    if (!block->m_loaded) {
+        int32 blockIndex = CAnimManager::GetAnimationBlockIndex(lib);
+        if (blockIndex >= 0)
+            CStreaming::RequestAnimations(blockIndex, STRFLAG_FORCE_LOAD);
+        return 0;
+    }
+    CAnimBlendHierarchy *hier = CAnimManager::GetAnimation(name, block);
+    if (!hier)
+        return -1;
+    RpClump *clump = (RpClump *)ped->m_pRwObject;
+    int32 flags = ABA_FLAG_ISPLAYING;
+    if (loop) flags |= ABA_FLAG_ISLOOPED;
+    if (partial) flags |= ABA_FLAG_ISPARTIAL;
+    if (!lockX && !lockY) flags |= ABA_FLAG_CANEXTRACTVELOCITY;
+    else if (!lockX) flags |= ABA_FLAG_CANEXTRACTXVELOCITY;
+
+    CAnimBlendAssociation *existing = NULL;
+    CAnimBlendAssociation *other = RpAnimBlendClumpGetFirstAssociation(clump);
+    while (other) {
+        if (other->GetAnimHierarchy() == hier)
+            existing = other;
+        other = RpAnimBlendGetNextAssociation(other);
+    }
+    if (existing && !restart) {
+        existing->SetFlags((uint32)flags);
+        existing->SetBlend(1.0f, 0.0f);
+        if (existing->GetSpeed() == 0.0f)
+            existing->SetSpeed(1.0f);
+        return 1;
+    }
+    CAnimBlendAssociation *anim =
+        CAnimManager::BlendAnimation(clump, hier, flags, delta > 0.0f ? delta : 4.1f);
+    if (!anim)
+        return -1;
+    anim->SetFlags((uint32)flags);
+    anim->SetBlend(1.0f, 0.0f);
+    anim->SetSpeed(1.0f);
+    if (restart)
+        anim->SetCurrentTime(0.0f);
+    if (!partial) {
+        other = RpAnimBlendClumpGetFirstAssociation(clump);
+        while (other) {
+            if (other != anim && !other->IsFlagSet(ABA_FLAG_ISPARTIAL))
+                other->SetBlend(0.0f, 0.0f);
+            other = RpAnimBlendGetNextAssociation(other);
+        }
+    }
+    RpAnimBlendClumpUpdateAnimations(clump, 0.0f, true);
+    return 1;
+}
+
+// Partial (upper-body) variant of ForceAnimation for handsup/phone style
+// actions that must not kill the locomotion animation underneath.
+static void PlayPartialAnimation(CPed *ped, AssocGroupId group, AnimationId animId, int loop)
+{
+    if (!ped || !ped->m_pRwObject)
+        return;
+    RpClump *clump = (RpClump *)ped->m_pRwObject;
+    CAnimBlendAssociation *anim = NULL;
+    CAnimBlendAssociation *other = RpAnimBlendClumpGetFirstAssociation(clump);
+    while (other) {
+        if (other->GetAnimId() == (int)animId && other->GetAnimGrp() == (int)group)
+            anim = other;
+        other = RpAnimBlendGetNextAssociation(other);
+    }
+    if (!anim)
+        anim = CAnimManager::BlendAnimation(clump, group, animId, 4.1f);
+    if (!anim)
+        return;
+    anim->SetFlag(ABA_FLAG_ISPLAYING | ABA_FLAG_ISPARTIAL);
+    if (loop)
+        anim->SetFlag(ABA_FLAG_ISLOOPED);
+    anim->SetBlend(1.0f, 0.0f);
+    anim->SetSpeed(1.0f);
+}
+
+// Blend out partial (upper-body) animations, e.g. when a special action
+// like hands-up or carry ends.
+static void ClearPartialAnimations(CPed *ped)
+{
+    if (!ped || !ped->m_pRwObject)
+        return;
+    RpClump *clump = (RpClump *)ped->m_pRwObject;
+    CAnimBlendAssociation *other = RpAnimBlendClumpGetFirstAssociation(clump);
+    while (other) {
+        if (other->IsFlagSet(ABA_FLAG_ISPARTIAL)) {
+            other->ClearFlag(ABA_FLAG_ISLOOPED);
+            other->SetBlend(0.0f, 0.0f);
+        }
+        other = RpAnimBlendGetNextAssociation(other);
+    }
+}
+
+// Blend every non-partial animation out and fall back to idle
+// (ClearActorAnimations / special action end).
+static void ClearPedAnimations(CPed *ped)
+{
+    if (!ped || !ped->m_pRwObject)
+        return;
+    RpClump *clump = (RpClump *)ped->m_pRwObject;
+    CAnimBlendAssociation *other = RpAnimBlendClumpGetFirstAssociation(clump);
+    while (other) {
+        other->ClearFlag(ABA_FLAG_ISLOOPED);
+        other->SetBlend(0.0f, 0.0f);
+        other = RpAnimBlendGetNextAssociation(other);
+    }
+    ForceAnimation(ped, ped->m_motionAnimGroup, ANIM_STD_IDLE, 1.0f);
+}
+
+static int IsValidFightingStyle(int style)
+{
+    return style == 4 || style == 5 || style == 6 || style == 7 ||
+           style == 15 || style == 16;
+}
+
+// SA-MP fighting styles are GTA melee combo sets: 4 normal, 5 boxing,
+// 6 kung-fu, 7 knee-head, 15 grab-kick, 16 elbow.
+static void ApplyFightingStyle(CPed *ped, int style)
+{
+    if (!ped || !IsValidFightingStyle(style))
+        return;
+    if (ped->m_nExtraMeleeCombo != (uint8)style) {
+        ped->m_nExtraMeleeCombo = (uint8)style;
+        ped->m_nExtraMeleeComboFlags = 0xf;
+    }
+}
+
+// True when the special action owns the whole body, so locomotion must not
+// overwrite it (dance, pissing, jetpack hover).
+static int SpecialActionOwnsBody(int action)
+{
+    return (action >= 5 && action <= 8) || action == 2 || action == 68;
+}
+
+// Visual side of SetPlayerSpecialAction for local and remote peds. Called
+// every tick while the action is active; every branch is idempotent.
+static void ApplySpecialActionVisual(CPed *ped, int action, int isLocal)
+{
+    if (!ped)
+        return;
+    ped->m_nPedFlags.bIsDucking = (action == 1);
+    ped->m_nPedFlags.bUsingMobilePhone = (action == 11);
+    switch (action) {
+    case 2: // jetpack: real flight task locally, hover anim remotely
+        if (isLocal) {
+            if (!ped->GetPedIntelligence()->GetTaskJetPack()) {
+                CTask *task = new CTaskSimpleJetPack(NULL, 10.0f, 0, NULL);
+                CEventScriptCommand event(TASK_PRIORITY_PRIMARY, task, false);
+                ped->GetPedIntelligence()->AddEvent(event, false);
+            }
+        } else {
+            ForceAnimation(ped, ANIM_PLAYER_JETPACK_PED, ANIM_STD_IDLE, 1.0f);
+        }
+        break;
+    case 5: case 6: case 7: case 8: { // dance styles 1..4
+        static const char *const danceLibs[4] = {"WOP", "GFUNK", "RUNNINGMAN", "STRIP"};
+        static const char *const danceAnims[4] = {"DANCE_LOOP", "DANCE_LOOP", "DANCE_LOOP", "STR_Loop_B"};
+        PlayNamedAnimation(ped, danceLibs[action - 5], danceAnims[action - 5],
+                           4.1f, 1, 1, 1, 0, 0);
+        break;
+    }
+    case 10: // hands up (upper body, can still walk)
+        PlayPartialAnimation(ped, ANIM_STD_PED, ANIM_STD_HANDSUP, 1);
+        break;
+    case 11: // cellphone
+        PlayPartialAnimation(ped, ANIM_STD_PED, ANIM_STD_PHONE_TALK, 1);
+        break;
+    case 20: case 22: case 23: // drink beer / wine / sprunk
+        PlayNamedAnimation(ped, "BAR", "dnk_stndM_loop", 4.1f, 1, 1, 1, 1, 0);
+        break;
+    case 21: // smoke cigarette
+        PlayNamedAnimation(ped, "SMOKING", "M_smkstnd_loop", 4.1f, 1, 1, 1, 1, 0);
+        break;
+    case 24: // cuffed: PC bends the arm bones; closest stock partial is handsup
+        PlayPartialAnimation(ped, ANIM_STD_PED, ANIM_STD_HANDSUP, 1);
+        break;
+    case 25: // carry
+        PlayNamedAnimation(ped, "CARRY", "crry_prtial", 4.1f, 1, 1, 1, 1, 0);
+        break;
+    case 68: // pissing
+        PlayNamedAnimation(ped, "PAULNMAC", "PISS_LOOP", 4.1f, 1, 1, 1, 0, 0);
+        break;
+    default:
+        break;
+    }
+    if (isLocal && action != 2 && ped->GetPedIntelligence()->GetTaskJetPack())
+        ped->GetPedIntelligence()->GetTaskJetPack()->DropJetPack(ped);
+}
+
 static void RemoveRemotePed(RemotePedSlot &slot)
 {
+    if (slot.jetpackObj && CPools::GetObjectPool().IsValidPtr(slot.jetpackObj)) {
+        CWorld::Remove(slot.jetpackObj);
+        delete slot.jetpackObj;
+    }
     if (slot.ped && CPools::GetPedPool().IsValidPtr(slot.ped)) {
         CWorld::Remove(slot.ped);
         delete slot.ped;
@@ -416,6 +653,20 @@ static void RemoveRemotePed(RemotePedSlot &slot)
     slot.skin = -1;
     slot.requestedSkin = -1;
     slot.inVehicleId = -1;
+}
+
+static void ResetVehVisual(RemoteVehSlot &slot)
+{
+    slot.appliedColor1 = -2;
+    slot.appliedColor2 = -2;
+    slot.appliedPaintjob = -2;
+    memset(slot.appliedMods, 0, sizeof(slot.appliedMods));
+    slot.appliedPanelDamage = 0;
+    slot.appliedDoorDamage = 0;
+    slot.appliedLightDamage = 0;
+    slot.appliedTireDamage = 0;
+    slot.damageApplied = 0;
+    slot.appliedHealth = -1.0f;
 }
 
 static void RemoveRemoteVeh(RemoteVehSlot &slot)
@@ -472,6 +723,7 @@ static RemoteVehSlot *FindOrAllocVehSlot(int vehicleId)
             s_remoteVehs[i].used = 1;
             s_remoteVehs[i].vehicleId = vehicleId;
             s_remoteVehs[i].driverId = -1;
+            ResetVehVisual(s_remoteVehs[i]);
             return &s_remoteVehs[i];
         }
     }
@@ -505,6 +757,156 @@ static ServerObjSlot *FindOrAllocObjSlot(int objectId)
     return NULL;
 }
 
+static int ComponentUpgradeId(int component)
+{
+    CBaseModelInfo *mi = CModelInfo::GetModelInfo(component);
+    if (!mi)
+        return -1;
+    return ((CAtomicModelInfo *)mi)->GetUpgradeId();
+}
+
+// Push server colour / paintjob / components / damage / health into the GTA
+// vehicle, only where the server value changed since the last apply.
+static void ApplyVehicleVisual(RemoteVehSlot *slot, const SampDlRemoteVehicle &rv)
+{
+    CVehicle *veh = slot->veh;
+    if (!veh || !veh->m_pRwObject)
+        return;
+
+    if (rv.color1 >= 0 && rv.color1 <= 255 && rv.color1 != slot->appliedColor1) {
+        veh->m_colour1 = (uint8)rv.color1;
+        slot->appliedColor1 = rv.color1;
+    }
+    if (rv.color2 >= 0 && rv.color2 <= 255 && rv.color2 != slot->appliedColor2) {
+        veh->m_colour2 = (uint8)rv.color2;
+        slot->appliedColor2 = rv.color2;
+    }
+
+    if (rv.paintjob != slot->appliedPaintjob) {
+        if (rv.paintjob < 0) {
+            veh->SetRemap(-1);
+            slot->appliedPaintjob = rv.paintjob;
+        } else {
+            CVehicleModelInfo *mi =
+                (CVehicleModelInfo *)CModelInfo::GetModelInfo(veh->GetModelIndex());
+            if (mi && rv.paintjob < mi->GetNumRemaps()) {
+                veh->SetRemap(rv.paintjob);
+                slot->appliedPaintjob = rv.paintjob;
+            } else {
+                // Model has no such paintjob: remember it so we do not retry
+                // (and never index past the remap table).
+                slot->appliedPaintjob = rv.paintjob;
+            }
+        }
+    }
+
+    // Components: remove applied parts the server no longer lists, add the
+    // rest once their models have streamed in.
+    for (int i = 0; i < 14; i++) {
+        int applied = slot->appliedMods[i];
+        if (!applied)
+            continue;
+        int wanted = 0;
+        for (int j = 0; j < 14; j++)
+            if (rv.mods[j] == applied) wanted = 1;
+        if (wanted)
+            continue;
+        // Removing by slot would also strip a newer part in the same slot,
+        // so only remove when no wanted component shares the upgrade slot.
+        int upgradeId = ComponentUpgradeId(applied);
+        int slotTaken = 0;
+        for (int j = 0; j < 14; j++) {
+            if (rv.mods[j] && rv.mods[j] != applied &&
+                ComponentUpgradeId(rv.mods[j]) == upgradeId)
+                slotTaken = 1;
+        }
+        if (!slotTaken && upgradeId >= 0)
+            veh->RemoveVehicleUpgrade(applied);
+        slot->appliedMods[i] = 0;
+    }
+    for (int j = 0; j < 14; j++) {
+        int component = rv.mods[j];
+        if (component < 1000 || component > 1193)
+            continue;
+        int already = 0;
+        for (int i = 0; i < 14; i++)
+            if (slot->appliedMods[i] == component) already = 1;
+        if (already)
+            continue;
+        CBaseModelInfo *mi = CModelInfo::GetModelInfo(component);
+        if (!mi)
+            continue;
+        if (!CStreaming::HasModelLoaded(component)) {
+            CStreaming::RequestModel(component, STRFLAG_FORCE_LOAD);
+            continue;
+        }
+        veh->AddVehicleUpgrade(component);
+        for (int i = 0; i < 14; i++) {
+            if (!slot->appliedMods[i]) {
+                slot->appliedMods[i] = component;
+                break;
+            }
+        }
+    }
+
+    int damageChanged = !slot->damageApplied ||
+                        slot->appliedPanelDamage != rv.panelDamage ||
+                        slot->appliedDoorDamage != rv.doorDamage ||
+                        slot->appliedLightDamage != rv.lightDamage ||
+                        slot->appliedTireDamage != rv.tireDamage;
+    if (damageChanged) {
+        int baseType = veh->GetBaseVehicleType();
+        if (baseType == VEHICLE_TYPE_CAR || baseType == VEHICLE_TYPE_MONSTERTRUCK ||
+            baseType == VEHICLE_TYPE_QUADBIKE || baseType == VEHICLE_TYPE_HELI ||
+            baseType == VEHICLE_TYPE_PLANE) {
+            CAutomobile *car = (CAutomobile *)veh;
+            if (!rv.panelDamage && !rv.doorDamage && !rv.lightDamage && !rv.tireDamage &&
+                slot->damageApplied) {
+                car->Fix();
+            } else {
+                // Panels: 4 bits each in ePanels order. Doors: one byte each
+                // for bonnet, boot, front-left, front-right. Lights: status
+                // bits at 0/2/4/6. Tires: bit0 rear-right, bit1 front-right,
+                // bit2 rear-left, bit3 front-left.
+                for (int i = 0; i < MAX_PANELS; i++) {
+                    uint32_t status = (rv.panelDamage >> (i * 4)) & 0xF;
+                    if (status > 3) status = 3;
+                    car->Damage.SetPanelStatus(i, status);
+                }
+                static const int doorOrder[4] = {BONNET, BOOT, FRONT_LEFT_DOOR, FRONT_RIGHT_DOOR};
+                for (int i = 0; i < 4; i++) {
+                    uint32_t status = (rv.doorDamage >> (i * 8)) & 0x7;
+                    if (status > 4) status = 4;
+                    car->Damage.SetDoorStatus((eDoors)doorOrder[i], status);
+                }
+                for (int i = 0; i < MAX_LIGHTS; i++)
+                    car->Damage.SetLightStatus((eLights)i, (rv.lightDamage >> (i * 2)) & 1);
+                static const int wheelOrder[4] = {REAR_RIGHT_WHEEL, FRONT_RIGHT_WHEEL,
+                                                  REAR_LEFT_WHEEL, FRONT_LEFT_WHEEL};
+                for (int i = 0; i < 4; i++) {
+                    int burst = (rv.tireDamage >> i) & 1;
+                    car->Damage.SetWheelStatus(wheelOrder[i],
+                                               burst ? DT_WHEEL_BURST : DT_WHEEL_INTACT);
+                }
+                car->SetupDamageAfterLoad();
+                car->SetPanelDamage(WINDSCREEN_PANEL, true);
+                veh->m_nVehicleFlags.bIsDamaged =
+                    (rv.panelDamage || rv.doorDamage || rv.lightDamage || rv.tireDamage) != 0;
+            }
+        }
+        slot->appliedPanelDamage = rv.panelDamage;
+        slot->appliedDoorDamage = rv.doorDamage;
+        slot->appliedLightDamage = rv.lightDamage;
+        slot->appliedTireDamage = rv.tireDamage;
+        slot->damageApplied = 1;
+    }
+
+    if (rv.health > 0.0f && rv.health != slot->appliedHealth) {
+        veh->m_nHealth = rv.health;
+        slot->appliedHealth = rv.health;
+    }
+}
+
 static void SyncRemoteVehicles(float dt)
 {
     static SampDlRemoteVehicle list[SAMP_DL_MAX_REMOTE_VEHICLES];
@@ -536,6 +938,21 @@ static void SyncRemoteVehicles(float dt)
         if (slot->veh && !CPools::GetVehiclePool().IsValidPtr(slot->veh)) {
             slot->veh = NULL;
             slot->model = 0;
+            ResetVehVisual(*slot);
+        }
+        // Linked to another interior: not visible here (PC behaviour), unless
+        // the local player is sitting in it.
+        if (rv.interior != CGame::currArea &&
+            (!local || !slot->veh || local->m_pMyVehicle != slot->veh)) {
+            if (slot->veh) {
+                CWorld::Remove(slot->veh);
+                delete slot->veh;
+                slot->veh = NULL;
+                slot->model = 0;
+                slot->requested = 0;
+                ResetVehVisual(*slot);
+            }
+            continue;
         }
         slot->driverId = rv.driverId;
         slot->targetPos = CVector(rv.pos[0], rv.pos[1], rv.pos[2]);
@@ -556,6 +973,7 @@ static void SyncRemoteVehicles(float dt)
             slot->veh = NULL;
             slot->model = 0;
             slot->requested = 0;
+            ResetVehVisual(*slot);
         }
         if (!slot->veh) {
             if (vehDistSq > 400.0f * 400.0f) continue;
@@ -572,11 +990,13 @@ static void SyncRemoteVehicles(float dt)
             veh->SetStatus(STATUS_ABANDONED);
             veh->SetPosition(slot->targetPos);
             veh->SetHeading(slot->targetHeading);
+            veh->SetAreaCode((uint8)rv.interior);
             CWorld::Add(veh);
             slot->veh = veh;
             slot->model = rv.model;
             slot->curPos = slot->targetPos;
             slot->curHeading = slot->targetHeading;
+            ResetVehVisual(*slot);
         } else if (!local || local->m_pMyVehicle != slot->veh) {
             // Velocity dead-reckoning between network packets so vehicles glide smoothly
             float velMagSq = slot->vel.x * slot->vel.x + slot->vel.y * slot->vel.y + slot->vel.z * slot->vel.z;
@@ -606,11 +1026,54 @@ static void SyncRemoteVehicles(float dt)
             if (rv.params[1] <= 1) slot->veh->m_nVehicleFlags.bLightsOn = rv.params[1] != 0;
             if (rv.params[3] <= 1) slot->veh->SetCarDoorLocks(rv.params[3] ? CARLOCK_LOCKED : CARLOCK_UNLOCKED);
             slot->veh->SetMoveSpeed(slot->vel.x, slot->vel.y, slot->vel.z);
-            slot->veh->m_nHealth = rv.health > 0.0f ? rv.health : 1000.0f;
             slot->veh->UpdateRwMatrix();
             slot->veh->UpdateRwFrame();
         }
+        // Colour/mod/paintjob/damage/health, also for the vehicle the local
+        // player drives (diff-based, so local crash damage is not undone).
+        if (slot->veh)
+            ApplyVehicleVisual(slot, rv);
     }
+}
+
+// Jetpack model (370) strapped to a remote ped's back while their special
+// action is USE_JETPACK; removed as soon as the action ends.
+static void SyncRemoteJetpack(RemotePedSlot *slot)
+{
+    int want = slot->ped && slot->specialAction == 2 && slot->inVehicleId < 0;
+    if (!want) {
+        if (slot->jetpackObj && CPools::GetObjectPool().IsValidPtr(slot->jetpackObj)) {
+            CWorld::Remove(slot->jetpackObj);
+            delete slot->jetpackObj;
+        }
+        slot->jetpackObj = NULL;
+        return;
+    }
+    if (!slot->jetpackObj) {
+        if (!CStreaming::HasModelLoaded(370)) {
+            CStreaming::RequestModel(370, STRFLAG_FORCE_LOAD);
+            return;
+        }
+        CObject *obj = CObject::Create(370, true);
+        if (!obj)
+            return;
+        obj->ObjectCreatedBy = GAME_OBJECT;
+        obj->SetIsStatic(true);
+        obj->m_nPhysicalFlags.bDoGravity = false;
+        obj->SetUsesCollision(false);
+        CWorld::Add(obj);
+        slot->jetpackObj = obj;
+    }
+    float heading = slot->curHeading;
+    float backX = sinf(heading) * 0.28f;
+    float backY = -cosf(heading) * 0.28f;
+    CVector pos(slot->curPos.x + backX, slot->curPos.y + backY, slot->curPos.z + 0.15f);
+    CWorld::Remove(slot->jetpackObj);
+    slot->jetpackObj->SetPosition(pos);
+    slot->jetpackObj->SetOrientation(0.0f, 0.0f, heading);
+    CWorld::Add(slot->jetpackObj);
+    slot->jetpackObj->UpdateRwMatrix();
+    slot->jetpackObj->UpdateRwFrame();
 }
 
 static void SyncRemotePlayers(float dt)
@@ -646,6 +1109,8 @@ static void SyncRemotePlayers(float dt)
 
         slot->health = rp.health;
         slot->armour = rp.armour;
+        slot->specialAction = rp.specialAction;
+        slot->fightingStyle = rp.fightingStyle;
         slot->color = rp.color;
         slot->inVehicleId = rp.inVehicleId;
         slot->seatId = rp.seatId;
@@ -705,6 +1170,9 @@ static void SyncRemotePlayers(float dt)
             CWorld::Add(slot->ped);
             slot->ped->m_nPedFlags.bInVehicle = true;
             slot->ped->m_pMyVehicle = veh;
+            slot->ped->m_nPedFlags.bIsDucking = false;
+            slot->ped->m_nPedFlags.bUsingMobilePhone = false;
+            ApplyFightingStyle(slot->ped, slot->fightingStyle);
             slot->ped->m_nHealth = (float)slot->health;
             slot->ped->m_nArmour = (float)slot->armour;
             AssocGroupId grp; AnimationId aid;
@@ -805,7 +1273,24 @@ static void SyncRemotePlayers(float dt)
         }
         slot->ped->SetMoveState(animState);
         slot->ped->m_eMoveStateAnim = animState;
-        ForceAnimation(slot->ped, slot->ped->m_motionAnimGroup, animId, rate);
+        ApplyFightingStyle(slot->ped, slot->fightingStyle);
+        if (slot->specialAction != slot->prevSpecialAction) {
+            ClearPartialAnimations(slot->ped);
+            slot->prevSpecialAction = slot->specialAction;
+        }
+        if (SpecialActionOwnsBody(slot->specialAction)) {
+            // Dance / pissing / jetpack hover own the whole body.
+            ApplySpecialActionVisual(slot->ped, slot->specialAction, 0);
+        } else if (slot->specialAction == 1 && animState == PEDMOVE_STILL) {
+            ForceAnimation(slot->ped, ANIM_STD_PED, ANIM_STD_WEAPON_CROUCH, 1.0f);
+            ApplySpecialActionVisual(slot->ped, slot->specialAction, 0);
+        } else {
+            ForceAnimation(slot->ped, slot->ped->m_motionAnimGroup, animId, rate);
+            // Partial actions (hands up, phone, carry, drink, smoke, cuffed)
+            // layer over locomotion; duck/phone flags are set here too.
+            ApplySpecialActionVisual(slot->ped, slot->specialAction, 0);
+        }
+        SyncRemoteJetpack(slot);
         slot->ped->UpdateRwMatrix();
         slot->ped->UpdateRwFrame();
     }
@@ -1011,6 +1496,60 @@ static void SyncActors()
             slot->ped->m_fCurrentHeading = rad;
             slot->ped->m_fDesiredHeading = rad;
             CWorld::Add(slot->ped);
+        }
+        // ApplyActorAnimation / ClearActorAnimations, keyed by sequence so a
+        // looping animation survives position updates but restarts on re-apply.
+        if (ac.animSeq != slot->appliedAnimSeq) {
+            if (!ac.animActive) {
+                ClearPedAnimations(slot->ped);
+                slot->appliedAnimSeq = ac.animSeq;
+                slot->animEndMs = 0;
+                slot->animFrozen = 0;
+            } else {
+                int result = PlayNamedAnimation(slot->ped, ac.animLib, ac.animName,
+                                                ac.animDelta, ac.animLoop, ac.animLockX,
+                                                ac.animLockY, 0, 1);
+                if (result != 0) { // applied, or invalid name: do not retry
+                    slot->appliedAnimSeq = ac.animSeq;
+                    slot->animFreeze = ac.animFreeze;
+                    slot->animFrozen = 0;
+                    slot->animEndMs = (result > 0 && ac.animTimeMs > 0)
+                        ? CTimer::GetTimeInMilliseconds() + (unsigned int)ac.animTimeMs : 0;
+                }
+            }
+        }
+        if (slot->animEndMs &&
+            (int)(CTimer::GetTimeInMilliseconds() - slot->animEndMs) >= 0) {
+            slot->animEndMs = 0;
+            if (slot->animFreeze && slot->ped->m_pRwObject) {
+                CAnimBlendAssociation *anim =
+                    RpAnimBlendClumpGetFirstAssociation((RpClump *)slot->ped->m_pRwObject);
+                while (anim) {
+                    if (!anim->IsFlagSet(ABA_FLAG_ISPARTIAL)) {
+                        anim->ClearFlag(ABA_FLAG_ISLOOPED);
+                        anim->SetSpeed(0.0f);
+                    }
+                    anim = RpAnimBlendGetNextAssociation(anim);
+                }
+                slot->animFrozen = 1;
+            } else {
+                ClearPedAnimations(slot->ped);
+            }
+        } else if (ac.animActive && ac.animFreeze && !ac.animLoop && !slot->animFrozen &&
+                   slot->ped->m_pRwObject) {
+            // Freeze on the final frame of a one-shot animation.
+            CAnimBlendAssociation *anim =
+                RpAnimBlendClumpGetFirstAssociation((RpClump *)slot->ped->m_pRwObject);
+            while (anim) {
+                if (!anim->IsFlagSet(ABA_FLAG_ISPARTIAL) && anim->GetBlendAmount() > 0.5f &&
+                    anim->GetAnimHierarchy() &&
+                    anim->GetCurrentTime() >= anim->GetAnimHierarchy()->GetTotalTime() - 0.01f) {
+                    anim->SetCurrentTime(anim->GetAnimHierarchy()->GetTotalTime());
+                    anim->SetSpeed(0.0f);
+                    slot->animFrozen = 1;
+                }
+                anim = RpAnimBlendGetNextAssociation(anim);
+            }
         }
         slot->ped->m_nHealth = ac.health > 0.0f ? ac.health : 100.0f;
         slot->ped->m_vecMoveSpeed = CVector(0.0f, 0.0f, 0.0f);
@@ -1260,6 +1799,60 @@ static int FindServerVehicleId(CVehicle *veh)
     return -1;
 }
 
+// As driver, report visual damage changes so the server can broadcast them
+// (OnVehicleDamageStatusUpdate). The first read after entering is only a
+// baseline: that damage came from the server in the first place.
+static void ReportLocalVehicleDamage(CPlayerPed *ped)
+{
+    CVehicle *veh = ped ? ped->m_pMyVehicle : NULL;
+    int vehId = (veh && veh->pDriver == ped) ? FindServerVehicleId(veh) : -1;
+    if (vehId < 0) {
+        s_damageReportVehId = -1;
+        return;
+    }
+    int baseType = veh->GetBaseVehicleType();
+    if (baseType != VEHICLE_TYPE_CAR && baseType != VEHICLE_TYPE_MONSTERTRUCK &&
+        baseType != VEHICLE_TYPE_QUADBIKE && baseType != VEHICLE_TYPE_HELI &&
+        baseType != VEHICLE_TYPE_PLANE) {
+        s_damageReportVehId = -1;
+        return;
+    }
+    CAutomobile *car = (CAutomobile *)veh;
+    uint32_t panels = car->Damage.m_Panels & 0x0FFFFFFF;
+    uint32_t doors = (uint32_t)car->Damage.GetDoorStatus(BONNET) |
+                     ((uint32_t)car->Damage.GetDoorStatus(BOOT) << 8) |
+                     ((uint32_t)car->Damage.GetDoorStatus(FRONT_LEFT_DOOR) << 16) |
+                     ((uint32_t)car->Damage.GetDoorStatus(FRONT_RIGHT_DOOR) << 24);
+    int lights = car->Damage.m_Lights & 0xFF;
+    int tires = 0;
+    if (car->Damage.GetWheelStatus(REAR_RIGHT_WHEEL) == DT_WHEEL_BURST) tires |= 1;
+    if (car->Damage.GetWheelStatus(FRONT_RIGHT_WHEEL) == DT_WHEEL_BURST) tires |= 2;
+    if (car->Damage.GetWheelStatus(REAR_LEFT_WHEEL) == DT_WHEEL_BURST) tires |= 4;
+    if (car->Damage.GetWheelStatus(FRONT_LEFT_WHEEL) == DT_WHEEL_BURST) tires |= 8;
+
+    unsigned int now = CTimer::GetTimeInMilliseconds();
+    if (vehId != s_damageReportVehId) {
+        s_damageReportVehId = vehId;
+        s_damageReportPanels = panels;
+        s_damageReportDoors = doors;
+        s_damageReportLights = lights;
+        s_damageReportTires = tires;
+        s_damageReportMs = now;
+        return;
+    }
+    if (panels == s_damageReportPanels && doors == s_damageReportDoors &&
+        lights == s_damageReportLights && tires == s_damageReportTires)
+        return;
+    if (now - s_damageReportMs < 500)
+        return;
+    s_damageReportPanels = panels;
+    s_damageReportDoors = doors;
+    s_damageReportLights = lights;
+    s_damageReportTires = tires;
+    s_damageReportMs = now;
+    SampDlSendVehicleDamage(vehId, panels, doors, (uint8_t)lights, (uint8_t)tires);
+}
+
 static void UpdateProjectedOverlays(CPlayerPed *localPed)
 {
     char buf[8192];
@@ -1330,7 +1923,17 @@ static void UpdateProjectedOverlays(CPlayerPed *localPed)
         float dx = lb.pos[0] - localPos.x;
         float dy = lb.pos[1] - localPos.y;
         float dz = lb.pos[2] - localPos.z;
-        if (dx * dx + dy * dy + dz * dz > lb.drawDist * lb.drawDist) continue;
+        float labelDistSq = dx * dx + dy * dy + dz * dz;
+        if (labelDistSq > lb.drawDist * lb.drawDist) continue;
+        if (lb.testLOS && labelDistSq > 9.0f) {
+            CColPoint colPoint;
+            CEntity *hitEnt = NULL;
+            CVector from(localPos.x, localPos.y, localPos.z + 0.5f);
+            CVector to(lb.pos[0], lb.pos[1], lb.pos[2]);
+            if (CWorld::ProcessLineOfSight(from, to, colPoint, hitEnt,
+                                           true, false, false, true, false, false, false, false))
+                continue;
+        }
         RwV3d worldPos = {lb.pos[0], lb.pos[1], lb.pos[2]};
         RwV3d scr = {0, 0, 0};
         float sx = 0, sy = 0;
@@ -1753,8 +2356,26 @@ extern "C" void PortSampTick(void)
         ped->SetWantedLevelNoDrop(st.wantedLevel);
     if (st.applyVelocity && !preSpawnOrSpec)
         ped->m_vecMoveSpeed = CVector(st.setVelocity[0], st.setVelocity[1], st.setVelocity[2]);
-    if (st.applySpecialAction) {
-        ped->m_nPedFlags.bIsDucking = (st.specialAction == 1);
+    if (st.applySpecialAction && st.specialAction != s_localSpecialAction) {
+        ClearPartialAnimations(ped);
+        s_localSpecialAction = st.specialAction;
+        if (s_localSpecialAction == 0) {
+            ped->m_nPedFlags.bIsDucking = false;
+            ped->m_nPedFlags.bUsingMobilePhone = false;
+        }
+    }
+    if (st.applyDrunkLevel)
+        s_drunkLevel = st.drunkLevel;
+    if (!preSpawnOrSpec) {
+        ApplyFightingStyle(ped, st.fightingStyle);
+        if (s_localSpecialAction != 0 || ped->GetPedIntelligence()->GetTaskJetPack())
+            ApplySpecialActionVisual(ped, s_localSpecialAction, 1);
+        // Drunk level drives the game's own drunkenness (blur + camera sway);
+        // re-assert it so the game does not fade it out under the server.
+        int drunk = s_drunkLevel <= 0 ? 0 : s_drunkLevel / 40;
+        if (drunk > 255) drunk = 255;
+        ped->GetPlayerData()->m_nDrunkenness = (uint8)drunk;
+        ped->GetPlayerData()->m_bFadeDrunkenness = false;
     }
     if (st.applyExplosion) {
         CVector ep(st.explosionPos[0], st.explosionPos[1], st.explosionPos[2]);
@@ -1866,6 +2487,7 @@ extern "C" void PortSampTick(void)
     if (st.connState >= SAMP_STATE_CONNECTED) {
         ProcessRemoveBuildings();
         SyncRemoteVehicles(dt);
+        ReportLocalVehicleDamage(ped);
         SyncRemotePlayers(dt);
         SyncObjects(dt);
         SyncActors();
@@ -1966,7 +2588,11 @@ extern "C" void PortSampTick(void)
                 if (pad->NewState.RightShoulder1) keys |= 128;
                 if (pad->NewState.ShockButtonL) keys |= 2;
             }
-            int spAction = ped->m_nPedFlags.bIsDucking ? 1 : 0;
+            int spAction = s_localSpecialAction;
+            if (ped->GetPedIntelligence()->GetTaskJetPack())
+                spAction = 2;
+            else if (!spAction && ped->m_nPedFlags.bIsDucking)
+                spAction = 1;
             const CVector &pos = ped->GetPosition();
             float p[3] = {pos.x, pos.y, pos.z};
             float vel[3] = {ped->m_vecMoveSpeed.x, ped->m_vecMoveSpeed.y, ped->m_vecMoveSpeed.z};

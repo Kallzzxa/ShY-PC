@@ -156,6 +156,12 @@ enum {
     RPC_ScrSetActorFacingAngle = 175,
     RPC_ScrSetActorPos = 176,
     RPC_ScrSetActorHealth = 178,
+    RPC_ScrSetPlayerDrunkLevel = 35,
+    RPC_ScrRemoveVehicleComponent = 57,
+    RPC_ScrLinkVehicleToInterior = 65,
+    RPC_ScmEvent = 96,
+    RPC_DamageVehicle = 106,
+    RPC_ScrSetVehicleHealth = 147,
 };
 
 enum {
@@ -494,7 +500,8 @@ struct OutMsg {
         CHAT, COMMAND, SPAWN, REQUEST_CLASS, DIALOG_RESPONSE,
         CLIENT_CHECK, REQUEST_MODEL_FILE, MODELS_COMPLETE, REQUEST_SCORES,
         ONFOOT, INCAR, DEATH, ENTER_VEHICLE, EXIT_VEHICLE, CLICK_TEXTDRAW,
-        CLICK_PLAYER, DAMAGE, AIM_SYNC, BULLET_SYNC, INTERIOR_CHANGE, PICKUP_PICKUP
+        CLICK_PLAYER, DAMAGE, AIM_SYNC, BULLET_SYNC, INTERIOR_CHANGE, PICKUP_PICKUP,
+        VEHICLE_DAMAGE
     } kind;
     std::string text;
     int classId = 0;
@@ -509,6 +516,7 @@ struct OutMsg {
     OnFootSyncWire onfoot;
     InCarSyncWire incar;
     int a = 0, b = 0, c = 0, d = 0;
+    uint32_t u1 = 0, u2 = 0;
     float f = 0.0f;
     float vec1[3] = {0, 0, 0};
     float vec2[3] = {0, 0, 0};
@@ -1186,6 +1194,7 @@ static void OnRpcWorldPlayerAdd(RPCParameters *p)
     pm.net.active = 1; pm.net.streamed = 1; pm.net.playerId = pid;
     pm.net.skin = skin; pm.net.customSkin = customSkin; pm.net.color = col;
     pm.net.pos[0] = pos[0]; pm.net.pos[1] = pos[1]; pm.net.pos[2] = pos[2];
+    pm.net.fightingStyle = fight ? fight : 4;
     pm.net.headingRad = rot * (3.14159265f / 180.0f);
     pm.net.inVehicleId = -1;
     pm.net.seatId = 0;
@@ -1222,8 +1231,11 @@ static void OnRpcWorldVehicleAdd(RPCParameters *p)
     rv.panelDamage = v.dwPanelDamageStatus;
     rv.lightDamage = v.byteLightDamageStatus;
     rv.tireDamage = v.byteTireDamageStatus;
-    std::memcpy(rv.mods, v.byteModSlots, sizeof(rv.mods));
-    rv.paintjob = v.bytePaintjob;
+    // Wire encoding: mod slot byte 0 = empty, else component id = byte + 999
+    // (so component 1000 survives); paintjob byte 0 = none, else index + 1.
+    for (int i = 0; i < 14; i++)
+        rv.mods[i] = v.byteModSlots[i] ? (int)v.byteModSlots[i] + 999 : 0;
+    rv.paintjob = (v.bytePaintjob >= 1 && v.bytePaintjob <= 3) ? (int)v.bytePaintjob - 1 : -1;
     rv.interior = v.byteInterior;
     std::memset(rv.params, 0xFF, sizeof(rv.params));
 }
@@ -1577,7 +1589,12 @@ static void OnRpcSetPlayerFightingStyle(RPCParameters *p)
     uint16_t pid = 0; uint8_t style = 0;
     if (!bs.Read(pid) || !bs.Read(style)) return;
     std::lock_guard<std::mutex> lock(g_lock);
-    if (pid == g_state.playerId) g_state.fightingStyle = style;
+    if (pid == g_state.playerId) {
+        g_state.fightingStyle = style;
+    } else {
+        auto it = g_players.find(pid);
+        if (it != g_players.end()) it->second.net.fightingStyle = style;
+    }
 }
 static void OnRpcPlayAudioStream(RPCParameters *p)
 {
@@ -1715,6 +1732,160 @@ static void OnRpcSetActorHealth(RPCParameters *p)
     auto it = g_actors.find(aid);
     if (it != g_actors.end()) it->second.health = health;
 }
+// Vehicle tuning events (AddVehicleComponent / ChangeVehicleColor /
+// ChangeVehiclePaintjob and mod-shop changes by other players) all arrive as
+// one SCM event: playerId, event type, then three params. Event 1 = paintjob
+// (param1 vehicle, param2 paintjob 0..2, 3+ = remove), 2 = component
+// (param1 vehicle, param2 component id), 3 = colour (param1 vehicle,
+// param2 colour1, param3 colour2), 4 = enter/exit mod shop (ignored here).
+static void OnRpcScmEvent(RPCParameters *p)
+{
+    RakNet::BitStream bs(p->input, (p->numberOfBitsOfData + 7) / 8, false);
+    uint16_t pid = 0;
+    int32_t event = 0;
+    uint32_t param1 = 0, param2 = 0, param3 = 0;
+    if (!bs.Read(pid) || !bs.Read(event) || !bs.Read(param1) ||
+        !bs.Read(param2) || !bs.Read(param3)) return;
+    (void)pid;
+    if (event < 1 || event > 3) return;
+    std::lock_guard<std::mutex> lock(g_lock);
+    auto it = g_vehicles.find((int)param1);
+    if (it == g_vehicles.end()) return;
+    SampDlRemoteVehicle &rv = it->second;
+    if (event == 1) {
+        rv.paintjob = (param2 <= 2) ? (int)param2 : -1;
+    } else if (event == 2) {
+        int component = (int)param2;
+        if (component < 1000 || component > 1193) return;
+        for (int i = 0; i < 14; i++)
+            if (rv.mods[i] == component) return;
+        for (int i = 0; i < 14; i++) {
+            if (rv.mods[i] == 0) { rv.mods[i] = component; return; }
+        }
+        // All slots full (stale replaced components): drop the oldest entry;
+        // the bridge removes it from the game unless a same-slot part stays.
+        std::memmove(&rv.mods[0], &rv.mods[1], sizeof(int) * 13);
+        rv.mods[13] = component;
+    } else if (event == 3) {
+        if (param2 <= 255) rv.color1 = (int)param2;
+        if (param3 <= 255) rv.color2 = (int)param3;
+    }
+}
+
+static void OnRpcRemoveVehicleComponent(RPCParameters *p)
+{
+    RakNet::BitStream bs(p->input, (p->numberOfBitsOfData + 7) / 8, false);
+    uint16_t vid = 0;
+    uint32_t component = 0;
+    if (!bs.Read(vid) || !bs.Read(component)) return;
+    std::lock_guard<std::mutex> lock(g_lock);
+    auto it = g_vehicles.find(vid);
+    if (it == g_vehicles.end()) return;
+    for (int i = 0; i < 14; i++)
+        if (it->second.mods[i] == (int)component) it->second.mods[i] = 0;
+}
+
+// UpdateVehicleDamageStatus broadcast: vehicle, panels, doors, lights, tires
+// (tires byte only present on newer servers).
+static void OnRpcDamageVehicle(RPCParameters *p)
+{
+    RakNet::BitStream bs(p->input, (p->numberOfBitsOfData + 7) / 8, false);
+    uint16_t vid = 0;
+    uint32_t panels = 0, doors = 0;
+    uint8_t lights = 0, tires = 0;
+    if (!bs.Read(vid) || !bs.Read(panels) || !bs.Read(doors) || !bs.Read(lights)) return;
+    bool hasTires = bs.Read(tires);
+    std::lock_guard<std::mutex> lock(g_lock);
+    auto it = g_vehicles.find(vid);
+    if (it == g_vehicles.end()) return;
+    it->second.panelDamage = panels;
+    it->second.doorDamage = doors;
+    it->second.lightDamage = lights;
+    if (hasTires) it->second.tireDamage = tires;
+}
+
+static void OnRpcSetVehicleHealth(RPCParameters *p)
+{
+    RakNet::BitStream bs(p->input, (p->numberOfBitsOfData + 7) / 8, false);
+    uint16_t vid = 0;
+    float health = 0.0f;
+    if (!bs.Read(vid) || !bs.Read(health)) return;
+    if (!std::isfinite(health)) return;
+    std::lock_guard<std::mutex> lock(g_lock);
+    auto it = g_vehicles.find(vid);
+    if (it != g_vehicles.end()) it->second.health = health;
+}
+
+static void OnRpcLinkVehicleToInterior(RPCParameters *p)
+{
+    RakNet::BitStream bs(p->input, (p->numberOfBitsOfData + 7) / 8, false);
+    uint16_t vid = 0;
+    uint8_t interior = 0;
+    if (!bs.Read(vid) || !bs.Read(interior)) return;
+    std::lock_guard<std::mutex> lock(g_lock);
+    auto it = g_vehicles.find(vid);
+    if (it != g_vehicles.end()) it->second.interior = interior;
+}
+
+static void OnRpcSetPlayerDrunkLevel(RPCParameters *p)
+{
+    RakNet::BitStream bs(p->input, (p->numberOfBitsOfData + 7) / 8, false);
+    int32_t first = 0;
+    if (!bs.Read(first)) return;
+    int32_t level = first;
+    // Some servers wrap this in a generic set-player op (op 1 = drunk level,
+    // followed by the level); a plain level is a single int32.
+    if (first == 1 && p->numberOfBitsOfData >= 64) {
+        int32_t wrapped = 0;
+        if (bs.Read(wrapped)) level = wrapped;
+    }
+    if (level < 0) level = 0;
+    if (level > 50000) level = 50000;
+    std::lock_guard<std::mutex> lock(g_lock);
+    g_state.applyDrunkLevel = 1;
+    g_state.drunkLevel = level;
+}
+
+static void OnRpcApplyActorAnimation(RPCParameters *p)
+{
+    RakNet::BitStream bs(p->input, (p->numberOfBitsOfData + 7) / 8, false);
+    uint16_t aid = 0;
+    std::string lib, name;
+    float delta = 4.1f;
+    bool loop = false, lockX = false, lockY = false, freeze = false;
+    int32_t timeMs = 0;
+    if (!bs.Read(aid) || !ReadText8(bs, lib, 31) || !ReadText8(bs, name, 31) ||
+        !bs.Read(delta) || !bs.Read(loop) || !bs.Read(lockX) || !bs.Read(lockY) ||
+        !bs.Read(freeze) || !bs.Read(timeMs)) return;
+    if (!std::isfinite(delta) || delta <= 0.0f) delta = 4.1f;
+    std::lock_guard<std::mutex> lock(g_lock);
+    auto it = g_actors.find(aid);
+    if (it == g_actors.end()) return;
+    SampDlActor &ac = it->second;
+    ac.animSeq++;
+    ac.animActive = 1;
+    ac.animDelta = delta;
+    ac.animLoop = loop ? 1 : 0;
+    ac.animLockX = lockX ? 1 : 0;
+    ac.animLockY = lockY ? 1 : 0;
+    ac.animFreeze = freeze ? 1 : 0;
+    ac.animTimeMs = timeMs;
+    std::snprintf(ac.animLib, sizeof(ac.animLib), "%s", lib.c_str());
+    std::snprintf(ac.animName, sizeof(ac.animName), "%s", name.c_str());
+}
+
+static void OnRpcClearActorAnimations(RPCParameters *p)
+{
+    RakNet::BitStream bs(p->input, (p->numberOfBitsOfData + 7) / 8, false);
+    uint16_t aid = 0;
+    if (!bs.Read(aid)) return;
+    std::lock_guard<std::mutex> lock(g_lock);
+    auto it = g_actors.find(aid);
+    if (it == g_actors.end()) return;
+    it->second.animSeq++;
+    it->second.animActive = 0;
+}
+
 static void OnRpcSetAttachedObject(RPCParameters *p)
 {
     RakNet::BitStream bs(p->input, (p->numberOfBitsOfData + 7) / 8, false);
@@ -2275,6 +2446,17 @@ static void ProcessOutgoing()
             bs.Write(static_cast<int32_t>(m.a));
             char rpc = static_cast<char>(RPC_OnPlayerPickUpPickup);
             g_client->RPC(&rpc, &bs, HIGH_PRIORITY, RELIABLE_ORDERED, 0, false);
+        } else if (m.kind == OutMsg::VEHICLE_DAMAGE) {
+            // Driver reports visual damage so the server can broadcast it
+            // (OnVehicleDamageStatusUpdate): vehicle, panels, doors, lights, tires.
+            RakNet::BitStream bs;
+            bs.Write(static_cast<uint16_t>(m.a));
+            bs.Write(m.u1);
+            bs.Write(m.u2);
+            bs.Write(static_cast<uint8_t>(m.b));
+            bs.Write(static_cast<uint8_t>(m.c));
+            char rpc = static_cast<char>(RPC_DamageVehicle);
+            g_client->RPC(&rpc, &bs, HIGH_PRIORITY, RELIABLE_ORDERED, 0, false);
         } else if (m.kind == OutMsg::ONFOOT) {
             RakNet::BitStream bs;
             bs.Write(static_cast<uint8_t>(ID_NET_PLAYER_SYNC));
@@ -2403,6 +2585,14 @@ static void NetThreadMain()
     RegisterRpc(RPC_ScrSetActorPos, OnRpcSetActorPos);
     RegisterRpc(RPC_ScrSetActorFacingAngle, OnRpcSetActorFacingAngle);
     RegisterRpc(RPC_ScrSetActorHealth, OnRpcSetActorHealth);
+    RegisterRpc(RPC_ScrApplyActorAnimation, OnRpcApplyActorAnimation);
+    RegisterRpc(RPC_ScrClearActorAnimations, OnRpcClearActorAnimations);
+    RegisterRpc(RPC_ScmEvent, OnRpcScmEvent);
+    RegisterRpc(RPC_DamageVehicle, OnRpcDamageVehicle);
+    RegisterRpc(RPC_ScrRemoveVehicleComponent, OnRpcRemoveVehicleComponent);
+    RegisterRpc(RPC_ScrSetVehicleHealth, OnRpcSetVehicleHealth);
+    RegisterRpc(RPC_ScrLinkVehicleToInterior, OnRpcLinkVehicleToInterior);
+    RegisterRpc(RPC_ScrSetPlayerDrunkLevel, OnRpcSetPlayerDrunkLevel);
     RegisterRpc(RPC_ScrSetPlayerAttachedObject, OnRpcSetAttachedObject);
     RegisterRpc(RPC_OnPlayerSelectTextDraw, OnRpcSelectTextDraw);
     RegisterRpc(RPC_ScrSetObjectMaterial, OnRpcSetObjectMaterial);
@@ -2498,6 +2688,7 @@ extern "C" void SampDlStart(const char *host, int port, const char *nick, const 
         std::memset(&g_dlTask, 0, sizeof(g_dlTask));
         g_state.showNameTags = 1;
         g_state.nameTagDrawDist = 70.0f;
+        g_state.fightingStyle = 4;
         g_chat.clear(); g_kills.clear(); g_outQueue.clear();
         g_players.clear(); g_vehicles.clear(); g_objects.clear();
         g_pickups.clear(); g_labels.clear(); g_textDraws.clear();
@@ -2557,6 +2748,7 @@ extern "C" void SampDlPoll(SampDlState *out)
     g_state.applyResetWeapons = 0; g_state.giveWeaponCount = 0;
     g_state.applyArmedWeapon = 0; g_state.applyPutVehicle = 0; g_state.applyRemoveVehicle = 0;
     g_state.applyVelocity = 0; g_state.applySpecialAction = 0; g_state.applyExplosion = 0;
+    g_state.applyDrunkLevel = 0;
 }
 
 extern "C" void SampDlPollRemotePlayers(SampDlRemotePlayer *out, int maxCount, int *outCount)
@@ -2867,6 +3059,14 @@ extern "C" void SampDlSendInteriorChange(int interior)
 extern "C" void SampDlSendPickupPickup(int pickupId)
 {
     OutMsg m; m.kind = OutMsg::PICKUP_PICKUP; m.a = pickupId;
+    QueueOut(std::move(m));
+}
+extern "C" void SampDlSendVehicleDamage(int vehicleId, uint32_t panels, uint32_t doors,
+                                        uint8_t lights, uint8_t tires)
+{
+    OutMsg m;
+    m.kind = OutMsg::VEHICLE_DAMAGE;
+    m.a = vehicleId; m.u1 = panels; m.u2 = doors; m.b = lights; m.c = tires;
     QueueOut(std::move(m));
 }
 
