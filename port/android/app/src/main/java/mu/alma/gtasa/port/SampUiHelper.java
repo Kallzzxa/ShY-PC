@@ -143,6 +143,13 @@ final class SampUiHelper {
     void attach(ViewGroup root) {
         float d = activity.getResources().getDisplayMetrics().density;
         auxFont = SampOverlayView.loadAuxFont(activity);
+        android.content.SharedPreferences prefs = activity.getSharedPreferences(
+                LauncherSettings.PREFS, Activity.MODE_PRIVATE);
+        chatPageSize = Math.max(10, Math.min(20,
+                prefs.getInt(LauncherSettings.KEY_SAMP_CHAT_PAGESIZE, 10)));
+        chatFontSize = 11.5f + Math.max(-3, Math.min(5,
+                prefs.getInt(LauncherSettings.KEY_SAMP_CHAT_FONTSIZE, 0)));
+        timestampOn = prefs.getBoolean(LauncherSettings.KEY_SAMP_CHAT_TIMESTAMP, false);
 
         // Hardware-accelerated 60 FPS overlay (nametags, 3D labels, killfeed, textdraws, 0.3.DL download banner)
         overlayView = new SampOverlayView(activity);

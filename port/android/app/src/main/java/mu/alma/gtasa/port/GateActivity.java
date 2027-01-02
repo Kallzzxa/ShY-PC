@@ -130,6 +130,8 @@ public class GateActivity extends Activity {
     private LinearLayout sampBrowserList;
     private TextView sampBrowserInfo;
     private final Button[] sampTabButtons = new Button[3];
+    private SliderRow sampPageSizeRow, sampFontSizeRow;
+    private Switch sampTimestampSwitch;
     private int sampQueryGeneration = 0;
     private long sampLastRowTapMs = 0;
     private String sampLastRowTapKey = "";
@@ -501,6 +503,17 @@ public class GateActivity extends Activity {
         sampNote.setPadding(0, dp(2), 0, dp(4));
         root.addView(sampNote);
 
+        // PC client chat settings (same values /pagesize, /fontsize and
+        // /timestamp change in game; SampUiHelper reads them on attach).
+        sampPageSizeRow = addSlider(root, "Chat pagesize (lines)", 10, 20,
+                prefs.getInt(LauncherSettings.KEY_SAMP_CHAT_PAGESIZE, 10), "");
+        sampFontSizeRow = addSlider(root, "Chat fontsize offset", -3, 5,
+                prefs.getInt(LauncherSettings.KEY_SAMP_CHAT_FONTSIZE, 0), "");
+        sampTimestampSwitch = new Switch(this);
+        sampTimestampSwitch.setChecked(
+                prefs.getBoolean(LauncherSettings.KEY_SAMP_CHAT_TIMESTAMP, false));
+        addRow(root, "Chat timestamps", sampTimestampSwitch, false);
+
         buildSampBrowser(root);
 
         // private LAN co-op: experimental, two players, freeroam. The game itself
@@ -748,6 +761,11 @@ public class GateActivity extends Activity {
     }
 
     private SliderRow addSlider(LinearLayout root, String label, final int min, final int max, int initial) {
+        return addSlider(root, label, min, max, initial, "%");
+    }
+
+    private SliderRow addSlider(LinearLayout root, String label, final int min, final int max,
+                                int initial, final String suffix) {
         final SliderRow row = new SliderRow();
         row.min = min;
         row.max = max;
@@ -770,7 +788,7 @@ public class GateActivity extends Activity {
         row.bar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             @Override
             public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
-                row.value.setText(row.get() + "%");
+                row.value.setText(row.get() + suffix);
             }
 
             @Override
@@ -781,7 +799,7 @@ public class GateActivity extends Activity {
             public void onStopTrackingTouch(SeekBar seekBar) {
             }
         });
-        row.value.setText(row.get() + "%");
+        row.value.setText(row.get() + suffix);
         root.addView(row.bar, matchWrap());
         return row;
     }
@@ -908,6 +926,12 @@ public class GateActivity extends Activity {
                 .putString(LauncherSettings.KEY_SAMP_HOST, sampHostField != null ? sampHostField.getText().toString().trim() : "")
                 .putInt(LauncherSettings.KEY_SAMP_PORT, sampPort())
                 .putString(LauncherSettings.KEY_SAMP_PASS, sampPassField != null ? sampPassField.getText().toString() : "")
+                .putInt(LauncherSettings.KEY_SAMP_CHAT_PAGESIZE,
+                        sampPageSizeRow != null ? sampPageSizeRow.get() : 10)
+                .putInt(LauncherSettings.KEY_SAMP_CHAT_FONTSIZE,
+                        sampFontSizeRow != null ? sampFontSizeRow.get() : 0)
+                .putBoolean(LauncherSettings.KEY_SAMP_CHAT_TIMESTAMP,
+                        sampTimestampSwitch != null && sampTimestampSwitch.isChecked())
                 .apply();
     }
 
