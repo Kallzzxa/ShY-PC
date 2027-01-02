@@ -27,6 +27,8 @@ final class LauncherSettings {
     static final String KEY_SAMP_PORT = "samp_port";
     static final String KEY_SAMP_NICK = "samp_nick";
     static final String KEY_SAMP_PASS = "samp_pass";
+    static final String KEY_SAMP_FAVORITES = "samp_favorites";
+    static final String KEY_SAMP_HISTORY = "samp_history";
 
     static final String DEFAULT_DIR = "/storage/emulated/0/Android/data/com.sampmobile.shy";
     static final String DEFAULT_SHADOWS = "low";

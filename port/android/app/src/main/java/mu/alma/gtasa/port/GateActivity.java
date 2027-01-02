@@ -38,6 +38,9 @@ import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import org.json.JSONArray;
+import org.json.JSONObject;
+
 import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileInputStream;
@@ -47,6 +50,12 @@ import java.io.FileWriter;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.net.DatagramPacket;
+import java.net.DatagramSocket;
+import java.net.HttpURLConnection;
+import java.net.InetAddress;
+import java.net.URL;
+import java.nio.charset.Charset;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
@@ -83,6 +92,47 @@ public class GateActivity extends Activity {
     private EditText coopNameField, coopAddrField, coopPortField, coopRoomField;
     private Switch sampModeSwitch;
     private EditText sampNickField, sampHostField, sampPortField, sampPassField;
+
+    // SA-MP server browser (Favorites / Internet / History), like the PC
+    // client's server list: tap selects and fills the fields above,
+    // double-tap connects. Rows are filled by the SA-MP UDP query
+    // protocol ('i' info); the Internet tab lists the open.mp master
+    // list (the original SA-MP master list is gone) and degrades to an
+    // offline note when it cannot be fetched.
+    private static final class ServerEntry {
+        String host;
+        int port;
+        String pass = "";
+        String name = "";
+        String mode = "";
+        String language = "";
+        int players = -1;
+        int maxPlayers = -1;
+        int ping = -1;
+        boolean locked = false;
+        boolean queried = false;
+
+        ServerEntry(String host, int port) {
+            this.host = host;
+            this.port = port;
+        }
+
+        String key() {
+            return host.toLowerCase(java.util.Locale.US) + ":" + port;
+        }
+    }
+
+    private final List<ServerEntry> sampFavorites = new ArrayList<ServerEntry>();
+    private final List<ServerEntry> sampHistory = new ArrayList<ServerEntry>();
+    private final List<ServerEntry> sampInternet = new ArrayList<ServerEntry>();
+    private int sampBrowserTab = 0; // 0 favorites, 1 internet, 2 history
+    private ServerEntry sampSelected;
+    private LinearLayout sampBrowserList;
+    private TextView sampBrowserInfo;
+    private final Button[] sampTabButtons = new Button[3];
+    private int sampQueryGeneration = 0;
+    private long sampLastRowTapMs = 0;
+    private String sampLastRowTapKey = "";
 
     private final List<int[]> resolutions = new ArrayList<int[]>();
     private final List<String> resolutionLabels = new ArrayList<String>();
@@ -450,6 +500,8 @@ public class GateActivity extends Activity {
                 12, 0xFF7D878D, false);
         sampNote.setPadding(0, dp(2), 0, dp(4));
         root.addView(sampNote);
+
+        buildSampBrowser(root);
 
         // private LAN co-op: experimental, two players, freeroam. The game itself
         // keeps running single-player and the other phone is shown as a second
@@ -821,6 +873,10 @@ public class GateActivity extends Activity {
         }
         if (!writeLauncherConf(dir))
             return;
+        if (sampModeSwitch != null && sampModeSwitch.isChecked()
+                && sampHostField != null && !sampHostField.getText().toString().trim().isEmpty())
+            recordSampHistory(sampHostField.getText().toString().trim(), sampPort(),
+                    sampPassField != null ? sampPassField.getText().toString() : "");
         startActivity(new Intent(this, GameActivity.class));
     }
 
@@ -969,6 +1025,558 @@ public class GateActivity extends Activity {
                     Toast.LENGTH_LONG).show();
             return false;
         }
+    }
+
+    // ---- SA-MP server browser (Favorites / Internet / History) -----------
+
+    private void buildSampBrowser(LinearLayout root) {
+        loadSampServerList(LauncherSettings.KEY_SAMP_FAVORITES, sampFavorites);
+        loadSampServerList(LauncherSettings.KEY_SAMP_HISTORY, sampHistory);
+
+        TextView header = text("SERVER BROWSER", 12, 0xFFF0C15A, true);
+        header.setLetterSpacing(0.22f);
+        header.setPadding(0, dp(14), 0, dp(7));
+        root.addView(header);
+
+        LinearLayout tabs = new LinearLayout(this);
+        tabs.setOrientation(LinearLayout.HORIZONTAL);
+        String[] tabNames = {"Favorites", "Internet", "History"};
+        for (int i = 0; i < tabNames.length; i++) {
+            final int tab = i;
+            Button b = new Button(this);
+            b.setText(tabNames[i]);
+            b.setAllCaps(false);
+            b.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    sampBrowserTab = tab;
+                    sampSelected = null;
+                    renderSampBrowser();
+                    refreshSampBrowser(false);
+                }
+            });
+            sampTabButtons[i] = b;
+            LinearLayout.LayoutParams tp = new LinearLayout.LayoutParams(0,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            if (i > 0)
+                tp.leftMargin = dp(6);
+            tabs.addView(b, tp);
+        }
+        root.addView(tabs, matchWrap());
+
+        // Column header, PC order: Hostname | Players | Ping | Mode
+        root.addView(makeSampRow("Hostname", "Players", "Ping", "Mode", true),
+                matchWrap());
+
+        ScrollView browserScroll = new ScrollView(this);
+        browserScroll.setBackground(card());
+        browserScroll.setOnTouchListener(new View.OnTouchListener() {
+            @Override
+            public boolean onTouch(View v, android.view.MotionEvent event) {
+                // Nested in the launcher ScrollView: keep the gesture here.
+                v.getParent().requestDisallowInterceptTouchEvent(true);
+                return false;
+            }
+        });
+        sampBrowserList = new LinearLayout(this);
+        sampBrowserList.setOrientation(LinearLayout.VERTICAL);
+        browserScroll.addView(sampBrowserList, new ScrollView.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        LinearLayout.LayoutParams scrollParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(220));
+        scrollParams.bottomMargin = dp(6);
+        root.addView(browserScroll, scrollParams);
+
+        sampBrowserInfo = text("", 12, 0xFFA7B0B4, false);
+        sampBrowserInfo.setPadding(dp(4), dp(2), dp(4), dp(6));
+        root.addView(sampBrowserInfo, matchWrap());
+
+        LinearLayout actions = new LinearLayout(this);
+        actions.setOrientation(LinearLayout.HORIZONTAL);
+        String[] actionNames = {"Refresh", "Add favorite", "Remove", "Connect"};
+        for (int i = 0; i < actionNames.length; i++) {
+            final int action = i;
+            Button b = new Button(this);
+            b.setText(actionNames[i]);
+            b.setAllCaps(false);
+            b.setTextSize(13);
+            b.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    if (action == 0)
+                        refreshSampBrowser(true);
+                    else if (action == 1)
+                        addSampFavoriteFromFields();
+                    else if (action == 2)
+                        removeSampSelected();
+                    else
+                        connectSampSelected();
+                }
+            });
+            LinearLayout.LayoutParams ap = new LinearLayout.LayoutParams(0,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            if (i > 0)
+                ap.leftMargin = dp(6);
+            actions.addView(b, ap);
+        }
+        root.addView(actions, matchWrap());
+
+        renderSampBrowser();
+        // Only ping favorites on open when SA-MP is actually enabled;
+        // tapping a tab or Refresh queries on demand either way.
+        if (sampModeSwitch != null && sampModeSwitch.isChecked())
+            refreshSampBrowser(false);
+    }
+
+    private List<ServerEntry> sampBrowserEntries() {
+        if (sampBrowserTab == 1)
+            return sampInternet;
+        if (sampBrowserTab == 2)
+            return sampHistory;
+        return sampFavorites;
+    }
+
+    private LinearLayout makeSampRow(String name, String players, String ping,
+                                     String mode, boolean headerRow) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setPadding(dp(8), dp(5), dp(8), dp(5));
+        int color = headerRow ? 0xFF8CAAD6 : 0xFFE8ECEE;
+        row.addView(sampCell(name, color, headerRow, 3f, Gravity.LEFT));
+        row.addView(sampCell(players, color, headerRow, 0.9f, Gravity.RIGHT));
+        row.addView(sampCell(ping, color, headerRow, 0.7f, Gravity.RIGHT));
+        row.addView(sampCell(mode, color, headerRow, 1.6f, Gravity.LEFT));
+        return row;
+    }
+
+    private TextView sampCell(String value, int color, boolean bold, float weight, int gravity) {
+        TextView tv = text(value, 12.5f, color, bold);
+        tv.setSingleLine(true);
+        tv.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        tv.setGravity(gravity);
+        tv.setPadding(dp(3), 0, dp(3), 0);
+        tv.setLayoutParams(new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, weight));
+        return tv;
+    }
+
+    private void renderSampBrowser() {
+        if (sampBrowserList == null)
+            return;
+        for (int i = 0; i < sampTabButtons.length; i++) {
+            if (sampTabButtons[i] != null)
+                sampTabButtons[i].setTextColor(i == sampBrowserTab ? 0xFFF0C15A : 0xFFE8ECEE);
+        }
+        sampBrowserList.removeAllViews();
+        List<ServerEntry> entries = sampBrowserEntries();
+        if (entries.isEmpty()) {
+            TextView empty = text(sampBrowserTab == 1
+                    ? "Internet list not loaded yet. Tap Refresh."
+                    : sampBrowserTab == 2
+                    ? "No servers yet. Connect once and it appears here."
+                    : "No favorites yet. Fill host/port above and tap Add favorite.",
+                    12.5f, 0xFF7D878D, false);
+            empty.setPadding(dp(10), dp(10), dp(10), dp(10));
+            sampBrowserList.addView(empty);
+        }
+        for (final ServerEntry e : entries) {
+            String displayName = e.name.isEmpty() ? e.host + ":" + e.port : e.name;
+            String players = e.players >= 0
+                    ? e.players + "/" + Math.max(e.players, e.maxPlayers) : "-";
+            String ping = e.ping >= 0 ? String.valueOf(e.ping) : "-";
+            LinearLayout row = makeSampRow(displayName, players, ping,
+                    e.mode.isEmpty() ? "-" : e.mode, false);
+            if (e == sampSelected)
+                row.setBackgroundColor(0xCC8A0C12);
+            row.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    long now = System.currentTimeMillis();
+                    boolean doubleTap = e.key().equals(sampLastRowTapKey)
+                            && now - sampLastRowTapMs < 450;
+                    sampLastRowTapKey = e.key();
+                    sampLastRowTapMs = now;
+                    selectSampServer(e);
+                    if (doubleTap)
+                        startGame();
+                }
+            });
+            sampBrowserList.addView(row, matchWrap());
+        }
+        updateSampBrowserInfo();
+    }
+
+    private void updateSampBrowserInfo() {
+        if (sampBrowserInfo == null)
+            return;
+        if (sampSelected == null) {
+            sampBrowserInfo.setText(sampBrowserTab == 1
+                    ? "Internet: open.mp master list. Tap a server, double-tap to connect."
+                    : "Tap a server to fill the fields, double-tap to connect.");
+            return;
+        }
+        ServerEntry e = sampSelected;
+        StringBuilder sb = new StringBuilder();
+        sb.append(e.name.isEmpty() ? e.host + ":" + e.port : e.name);
+        sb.append("\n").append(e.host).append(':').append(e.port);
+        if (e.players >= 0)
+            sb.append("  ·  ").append(e.players).append('/').append(e.maxPlayers)
+                    .append(" players");
+        if (e.ping >= 0)
+            sb.append("  ·  ping ").append(e.ping).append(" ms");
+        if (!e.mode.isEmpty())
+            sb.append("\nMode: ").append(e.mode);
+        if (!e.language.isEmpty())
+            sb.append("  ·  Language: ").append(e.language);
+        sb.append("\nPassword: ").append(e.locked ? "yes (locked)" : "no");
+        if (!e.queried)
+            sb.append("  ·  not answering query (may still be joinable)");
+        sampBrowserInfo.setText(sb.toString());
+    }
+
+    private void selectSampServer(ServerEntry e) {
+        sampSelected = e;
+        if (sampHostField != null)
+            sampHostField.setText(e.host);
+        if (sampPortField != null)
+            sampPortField.setText(String.valueOf(e.port));
+        if (sampPassField != null && !e.pass.isEmpty())
+            sampPassField.setText(e.pass);
+        if (sampModeSwitch != null)
+            sampModeSwitch.setChecked(true);
+        renderSampBrowser();
+        // Refresh ping/info for the tapped row, like the PC client does.
+        querySampServers(java.util.Collections.singletonList(e));
+    }
+
+    private void connectSampSelected() {
+        if (sampSelected != null)
+            selectSampServer(sampSelected);
+        startGame();
+    }
+
+    private void addSampFavoriteFromFields() {
+        String host = sampHostField != null ? sampHostField.getText().toString().trim() : "";
+        if (host.isEmpty()) {
+            Toast.makeText(this, "Fill the server host first.", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        ServerEntry e = findSampEntry(sampFavorites, host, sampPort());
+        if (e == null) {
+            e = new ServerEntry(host, sampPort());
+            sampFavorites.add(e);
+        }
+        e.pass = sampPassField != null ? sampPassField.getText().toString() : "";
+        saveSampServerList(LauncherSettings.KEY_SAMP_FAVORITES, sampFavorites);
+        sampBrowserTab = 0;
+        sampSelected = e;
+        renderSampBrowser();
+        querySampServers(java.util.Collections.singletonList(e));
+        Toast.makeText(this, "Added to favorites: " + host + ":" + e.port,
+                Toast.LENGTH_SHORT).show();
+    }
+
+    private void removeSampSelected() {
+        if (sampSelected == null || sampBrowserTab == 1) {
+            Toast.makeText(this, sampBrowserTab == 1
+                    ? "Internet servers cannot be removed."
+                    : "Select a server first.", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        List<ServerEntry> list = sampBrowserEntries();
+        list.remove(sampSelected);
+        saveSampServerList(sampBrowserTab == 2
+                ? LauncherSettings.KEY_SAMP_HISTORY
+                : LauncherSettings.KEY_SAMP_FAVORITES, list);
+        sampSelected = null;
+        renderSampBrowser();
+    }
+
+    private void recordSampHistory(String host, int port, String pass) {
+        ServerEntry e = findSampEntry(sampHistory, host, port);
+        if (e != null)
+            sampHistory.remove(e);
+        else
+            e = new ServerEntry(host, port);
+        e.pass = pass;
+        sampHistory.add(0, e);
+        while (sampHistory.size() > 50)
+            sampHistory.remove(sampHistory.size() - 1);
+        saveSampServerList(LauncherSettings.KEY_SAMP_HISTORY, sampHistory);
+    }
+
+    private static ServerEntry findSampEntry(List<ServerEntry> list, String host, int port) {
+        for (ServerEntry e : list) {
+            if (e.host.equalsIgnoreCase(host) && e.port == port)
+                return e;
+        }
+        return null;
+    }
+
+    // Persistence: one "host\tport\tpass\tname" line per server.
+    private void loadSampServerList(String key, List<ServerEntry> out) {
+        out.clear();
+        String raw = prefs.getString(key, "");
+        if (raw == null || raw.isEmpty())
+            return;
+        for (String line : raw.split("\n")) {
+            String[] p = line.split("\t", -1);
+            if (p.length < 2 || p[0].trim().isEmpty())
+                continue;
+            try {
+                ServerEntry e = new ServerEntry(p[0].trim(), Integer.parseInt(p[1].trim()));
+                if (p.length > 2)
+                    e.pass = p[2];
+                if (p.length > 3)
+                    e.name = p[3];
+                out.add(e);
+            } catch (NumberFormatException ignored) {
+            }
+        }
+    }
+
+    private void saveSampServerList(String key, List<ServerEntry> list) {
+        StringBuilder sb = new StringBuilder();
+        for (ServerEntry e : list) {
+            if (sb.length() > 0)
+                sb.append('\n');
+            sb.append(cleanSampField(e.host)).append('\t').append(e.port)
+                    .append('\t').append(cleanSampField(e.pass))
+                    .append('\t').append(cleanSampField(e.name));
+        }
+        prefs.edit().putString(key, sb.toString()).apply();
+    }
+
+    private static String cleanSampField(String v) {
+        return v == null ? "" : v.replace('\t', ' ').replace('\n', ' ').replace('\r', ' ');
+    }
+
+    private void refreshSampBrowser(boolean force) {
+        if (sampBrowserTab == 1) {
+            if (force || sampInternet.isEmpty())
+                fetchSampInternetList();
+            else
+                renderSampBrowser();
+        } else {
+            renderSampBrowser();
+            querySampServers(new ArrayList<ServerEntry>(sampBrowserEntries()));
+        }
+    }
+
+    /**
+     * SA-MP UDP query, opcode 'i': "SAMP" + IPv4 + port(LE) + 'i' ->
+     * header, password flag, players, max players, hostname, gamemode,
+     * language. Runs off the UI thread; stale generations are dropped.
+     */
+    private void querySampServers(final List<ServerEntry> entries) {
+        if (entries.isEmpty())
+            return;
+        final int generation = ++sampQueryGeneration;
+        final java.util.concurrent.atomic.AtomicInteger next =
+                new java.util.concurrent.atomic.AtomicInteger(0);
+        final java.util.concurrent.atomic.AtomicInteger done =
+                new java.util.concurrent.atomic.AtomicInteger(0);
+        int workers = Math.min(8, entries.size());
+        for (int w = 0; w < workers; w++) {
+            new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    int i;
+                    while ((i = next.getAndIncrement()) < entries.size()) {
+                        querySampServer(entries.get(i));
+                        runOnUiThread(new Runnable() {
+                            @Override
+                            public void run() {
+                                if (generation == sampQueryGeneration && !isFinishing())
+                                    renderSampBrowser();
+                            }
+                        });
+                    }
+                    if (done.incrementAndGet() == Math.min(8, entries.size())) {
+                        // Persist learned hostnames for favorites/history.
+                        runOnUiThread(new Runnable() {
+                            @Override
+                            public void run() {
+                                saveSampServerList(LauncherSettings.KEY_SAMP_FAVORITES, sampFavorites);
+                                saveSampServerList(LauncherSettings.KEY_SAMP_HISTORY, sampHistory);
+                            }
+                        });
+                    }
+                }
+            }, "samp-query").start();
+        }
+    }
+
+    private void querySampServer(ServerEntry e) {
+        DatagramSocket socket = null;
+        try {
+            InetAddress addr = InetAddress.getByName(e.host);
+            byte[] ip = addr.getAddress();
+            if (ip.length != 4)
+                return;
+            byte[] request = new byte[11];
+            request[0] = 'S';
+            request[1] = 'A';
+            request[2] = 'M';
+            request[3] = 'P';
+            System.arraycopy(ip, 0, request, 4, 4);
+            request[8] = (byte) (e.port & 0xFF);
+            request[9] = (byte) ((e.port >> 8) & 0xFF);
+            request[10] = 'i';
+            socket = new DatagramSocket();
+            socket.setSoTimeout(1500);
+            long started = System.currentTimeMillis();
+            socket.send(new DatagramPacket(request, request.length, addr, e.port));
+            byte[] buf = new byte[2048];
+            DatagramPacket reply = new DatagramPacket(buf, buf.length);
+            socket.receive(reply);
+            e.ping = (int) Math.max(0, System.currentTimeMillis() - started);
+            parseSampQueryReply(e, buf, reply.getLength());
+        } catch (Exception ignored) {
+            e.queried = false;
+            e.ping = -1;
+        } finally {
+            if (socket != null)
+                socket.close();
+        }
+    }
+
+    private void parseSampQueryReply(ServerEntry e, byte[] buf, int len) {
+        // 11-byte header, then: locked(1), players(2 LE), max(2 LE),
+        // hostname(len32+bytes), gamemode, language.
+        int pos = 11;
+        if (len < pos + 5)
+            return;
+        e.locked = buf[pos++] != 0;
+        e.players = (buf[pos] & 0xFF) | ((buf[pos + 1] & 0xFF) << 8);
+        pos += 2;
+        e.maxPlayers = (buf[pos] & 0xFF) | ((buf[pos + 1] & 0xFF) << 8);
+        pos += 2;
+        String[] fields = new String[3];
+        for (int i = 0; i < 3; i++) {
+            if (pos + 4 > len)
+                return;
+            int fieldLen = (buf[pos] & 0xFF) | ((buf[pos + 1] & 0xFF) << 8)
+                    | ((buf[pos + 2] & 0xFF) << 16) | ((buf[pos + 3] & 0xFF) << 24);
+            pos += 4;
+            if (fieldLen < 0 || pos + fieldLen > len)
+                return;
+            fields[i] = new String(buf, pos, fieldLen, Charset.forName("ISO-8859-1")).trim();
+            pos += fieldLen;
+        }
+        if (!fields[0].isEmpty())
+            e.name = fields[0];
+        e.mode = fields[1];
+        e.language = fields[2];
+        e.queried = true;
+    }
+
+    /**
+     * Internet tab from the open.mp master list (api.open.mp/servers).
+     * Field names are read defensively; any failure leaves the tab with
+     * an offline note instead of breaking Favorites/History.
+     */
+    private void fetchSampInternetList() {
+        if (sampBrowserInfo != null)
+            sampBrowserInfo.setText("Loading internet server list...");
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                final List<ServerEntry> fetched = new ArrayList<ServerEntry>();
+                String error = null;
+                HttpURLConnection conn = null;
+                try {
+                    conn = (HttpURLConnection) new URL("https://api.open.mp/servers")
+                            .openConnection();
+                    conn.setConnectTimeout(8000);
+                    conn.setReadTimeout(10000);
+                    conn.setRequestProperty("User-Agent", "ShY-PC SA-MP browser");
+                    InputStream in = conn.getInputStream();
+                    java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+                    byte[] chunk = new byte[16384];
+                    int n;
+                    while ((n = in.read(chunk)) > 0)
+                        out.write(chunk, 0, n);
+                    in.close();
+                    JSONArray array = new JSONArray(out.toString("UTF-8"));
+                    for (int i = 0; i < array.length(); i++) {
+                        JSONObject o = array.optJSONObject(i);
+                        if (o == null)
+                            continue;
+                        String ipPort = firstJsonString(o, "ip", "address", "host");
+                        if (ipPort.isEmpty())
+                            continue;
+                        String host = ipPort;
+                        int port = 7777;
+                        int colon = ipPort.lastIndexOf(':');
+                        if (colon > 0) {
+                            host = ipPort.substring(0, colon);
+                            try {
+                                port = Integer.parseInt(ipPort.substring(colon + 1).trim());
+                            } catch (NumberFormatException ignored) {
+                            }
+                        }
+                        ServerEntry e = new ServerEntry(host, port);
+                        e.name = firstJsonString(o, "hn", "hostname", "name");
+                        e.mode = firstJsonString(o, "gm", "gamemode", "mode");
+                        e.language = firstJsonString(o, "la", "language", "lang");
+                        e.players = firstJsonInt(o, "pc", "players", "playerCount");
+                        e.maxPlayers = firstJsonInt(o, "pm", "maxplayers", "maxPlayers");
+                        e.locked = o.optBoolean("pa", o.optBoolean("password", false));
+                        e.queried = e.players >= 0;
+                        fetched.add(e);
+                    }
+                    Collections.sort(fetched, new Comparator<ServerEntry>() {
+                        @Override
+                        public int compare(ServerEntry a, ServerEntry b) {
+                            return b.players - a.players;
+                        }
+                    });
+                    while (fetched.size() > 100)
+                        fetched.remove(fetched.size() - 1);
+                } catch (Exception ex) {
+                    error = ex.getMessage();
+                } finally {
+                    if (conn != null)
+                        conn.disconnect();
+                }
+                final String fetchError = error;
+                runOnUiThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (isFinishing())
+                            return;
+                        if (!fetched.isEmpty()) {
+                            sampInternet.clear();
+                            sampInternet.addAll(fetched);
+                            renderSampBrowser();
+                        } else if (sampBrowserInfo != null) {
+                            renderSampBrowser();
+                            sampBrowserInfo.setText("Internet list unavailable"
+                                    + (fetchError != null ? " (" + fetchError + ")" : "")
+                                    + ". Favorites and History still work offline.");
+                        }
+                    }
+                });
+            }
+        }, "samp-internet").start();
+    }
+
+    private static String firstJsonString(JSONObject o, String... keys) {
+        for (String k : keys) {
+            String v = o.optString(k, "");
+            if (!v.isEmpty())
+                return v;
+        }
+        return "";
+    }
+
+    private static int firstJsonInt(JSONObject o, String... keys) {
+        for (String k : keys) {
+            if (o.has(k))
+                return o.optInt(k, -1);
+        }
+        return -1;
     }
 
     // ---- the community server ---------------------------------------------
