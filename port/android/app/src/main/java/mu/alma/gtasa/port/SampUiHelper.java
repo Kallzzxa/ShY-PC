@@ -69,6 +69,9 @@ final class SampUiHelper {
     private int lastGameTextSeq = -1;
     private int activeDownloadSeq = -1;
     private int selectedListItem = 0;
+    private int lastClickItem = -1;
+    private long lastClickMs = 0L;
+    private int scoreSortMode = 0; // 0=ID, 1=Name, 2=Score (exact ReSAMP ScoreBoard.cpp)
     private String lastHostName = "SA-MP 0.3.DL-R1";
 
     // Cropped sprites from user's sampgui.png (512x512, exact DXUT rects from ReSAMP DXUTGui.cpp:755-858)
@@ -117,12 +120,12 @@ final class SampUiHelper {
         stParams.topMargin = (int) (28 * d);
         root.addView(statusView, stParams);
 
-        // PC-style transparent chatbox (no heavy box, crisp black shadow)
+        // PC-style transparent chatbox (exact ReSAMP ChatWindow.cpp crisp spacing & shadow)
         chatView = new TextView(activity);
-        chatView.setTextSize(11.5f);
-        chatView.setTypeface(Typeface.SANS_SERIF, Typeface.BOLD);
-        chatView.setShadowLayer(3f, 1f, 1f, Color.BLACK);
-        chatView.setLineSpacing(0f, 1.08f);
+        chatView.setTextSize(10.8f);
+        chatView.setTypeface(Typeface.SANS_SERIF, Typeface.NORMAL);
+        chatView.setShadowLayer(2.2f, 1f, 1f, Color.BLACK);
+        chatView.setLineSpacing(0f, 1.06f);
         chatView.setMaxWidth((int) (activity.getResources().getDisplayMetrics().widthPixels * 0.56f));
         RelativeLayout.LayoutParams chParams = new RelativeLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -402,7 +405,7 @@ final class SampUiHelper {
         int maxListH = (int) (screenH * 0.52f);
 
         if (style == 2 || style == 4 || style == 5) {
-            // LIST / TABLIST / TABLIST_HEADERS using sampgui.png listbox + scrollbar + crimson highlight
+            // LIST / TABLIST / TABLIST_HEADERS using exact ReSAMP Dialog.cpp colors & double-tap submit
             String[] rows = info.split("\n");
             int startRow = (style == 5 && rows.length > 0) ? 1 : 0;
             if (style == 5 && rows.length > 0) {
@@ -412,7 +415,7 @@ final class SampUiHelper {
             LinearLayout listOuter = new LinearLayout(activity);
             listOuter.setOrientation(LinearLayout.HORIZONTAL);
             GradientDrawable lb = new GradientDrawable();
-            lb.setColor(0x99000000);
+            lb.setColor(0xDC050608);
             lb.setCornerRadius(0f);
             lb.setStroke((int) Math.max(1, d), 0xFFB0B0B0);
             listOuter.setBackground(lb);
@@ -420,12 +423,12 @@ final class SampUiHelper {
             listOuter.setPadding(p, p, p, p);
 
             FrameLayout listFrame = new FrameLayout(activity);
-            listFrame.setBackgroundColor(0xC8080A0E);
+            listFrame.setBackgroundColor(0xDC050608);
             if (sgListBg != null) {
                 ImageView bgImg = new ImageView(activity);
                 bgImg.setImageBitmap(sgListBg);
                 bgImg.setScaleType(ImageView.ScaleType.FIT_XY);
-                bgImg.setAlpha(0.45f);
+                bgImg.setAlpha(0.28f);
                 listFrame.addView(bgImg, new FrameLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
             }
@@ -435,14 +438,25 @@ final class SampUiHelper {
             listBox.setOrientation(LinearLayout.VERTICAL);
 
             final LinearLayout[] rowViews = new LinearLayout[Math.max(0, rows.length - startRow)];
+            lastClickItem = -1;
+            lastClickMs = 0L;
             for (int r = startRow; r < rows.length; r++) {
                 final int itemIndex = r - startRow;
                 final LinearLayout rv = makeTabRow(rows[r], false, itemIndex == 0, 0xFFFFFFFF, d);
                 rv.setOnClickListener(v -> {
+                    long nowMs = android.os.SystemClock.uptimeMillis();
+                    if (lastClickItem == itemIndex && (nowMs - lastClickMs) < 380L) {
+                        selectedListItem = itemIndex;
+                        dismissDialogOnly();
+                        host.onSendDialogResponse(dialogId, 1, selectedListItem, "");
+                        return;
+                    }
+                    lastClickItem = itemIndex;
+                    lastClickMs = nowMs;
                     selectedListItem = itemIndex;
                     for (int k = 0; k < rowViews.length; k++) {
                         if (rowViews[k] != null)
-                            rowViews[k].setBackgroundColor(k == itemIndex ? 0xCC8A0C12 : 0x00000000);
+                            rowViews[k].setBackgroundColor(k == itemIndex ? 0xDD8A0C12 : 0x00000000);
                     }
                 });
                 rowViews[itemIndex] = rv;
@@ -456,22 +470,22 @@ final class SampUiHelper {
             listOuter.addView(makeSampScrollbar(sc, listBox, scrollW, maxListH, d),
                     new LinearLayout.LayoutParams(scrollW, ViewGroup.LayoutParams.MATCH_PARENT));
 
-            int estH = Math.min(maxListH, Math.max((int) (110 * d), rowViews.length * (int) (24 * d)));
+            int estH = Math.min(maxListH, Math.max((int) (110 * d), rowViews.length * (int) (22 * d)));
             bodyWrap.addView(listOuter, new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, estH));
         } else {
-            // MSGBOX / INPUT / PASSWORD
+            // MSGBOX / INPUT / PASSWORD — exact ReSAMP Dialog.cpp #A9C4E4 text & tab expansion
             ScrollView bodyScroll = new ScrollView(activity);
             LinearLayout content = new LinearLayout(activity);
             content.setOrientation(LinearLayout.VERTICAL);
 
             TextView body = new TextView(activity);
             SpannableStringBuilder bsp = new SpannableStringBuilder();
-            appendColored(bsp, info, 0xFFBEBEBE);
+            appendColored(bsp, info.replace("\t", "    "), 0xFFA9C4E4);
             body.setText(bsp);
-            body.setTextSize(11.5f);
-            body.setTypeface(Typeface.SANS_SERIF, Typeface.BOLD);
-            body.setShadowLayer(1.5f, 1f, 1f, Color.BLACK);
+            body.setTextSize(11f);
+            body.setTypeface(Typeface.SANS_SERIF, Typeface.NORMAL);
+            body.setShadowLayer(1.5f, 0.8f, 0.8f, Color.BLACK);
             body.setLineSpacing(0f, 1.12f);
             content.addView(body);
             bodyScroll.addView(content);
@@ -481,26 +495,21 @@ final class SampUiHelper {
             if (style == 1 || style == 3) {
                 EditText et = new EditText(activity);
                 et.setSingleLine(true);
-                et.setTextColor(Color.WHITE);
-                et.setHintTextColor(0xFF777777);
-                et.setTextSize(12f);
+                et.setTextColor(0xFFFFFFFF);
+                et.setHintTextColor(0xFF888888);
+                et.setHighlightColor(0xFFB92228);
+                et.setTextSize(11.5f);
                 et.setInputType(style == 3
                         ? (InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD)
                         : InputType.TYPE_CLASS_TEXT);
-                if (sgEditBg != null) {
-                    BitmapDrawable eb = new BitmapDrawable(activity.getResources(), sgEditBg);
-                    eb.setAlpha(185);
-                    et.setBackground(eb);
-                } else {
-                    GradientDrawable inBg = new GradientDrawable();
-                    inBg.setColor(0xDD080A0E);
-                    inBg.setCornerRadius(0f);
-                    inBg.setStroke((int) Math.max(1, d), 0xFFB0B0B0);
-                    et.setBackground(inBg);
-                }
-                et.setPadding((int) (8 * d), (int) (5 * d), (int) (8 * d), (int) (5 * d));
+                GradientDrawable inBg = new GradientDrawable();
+                inBg.setColor(0xF0050505);
+                inBg.setCornerRadius(0f);
+                inBg.setStroke((int) Math.max(1, d), 0xC8808080);
+                et.setBackground(inBg);
+                et.setPadding((int) (8 * d), (int) (4 * d), (int) (8 * d), (int) (4 * d));
                 LinearLayout.LayoutParams etParams = new LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT, (int) (32 * d));
+                        ViewGroup.LayoutParams.MATCH_PARENT, (int) (30 * d));
                 etParams.topMargin = (int) (8 * d);
                 bodyWrap.addView(et, etParams);
                 inputHolder[0] = et;
@@ -556,7 +565,7 @@ final class SampUiHelper {
             w.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
             w.setDimAmount(0f);
             int targetW = (style == 2 || style == 4 || style == 5)
-                    ? (int) (screenW * 0.56f) : Math.min((int) (screenW * 0.52f), (int) (460 * d));
+                    ? (int) (screenW * 0.68f) : Math.min((int) (screenW * 0.58f), (int) (520 * d));
             w.setLayout(targetW, ViewGroup.LayoutParams.WRAP_CONTENT);
             if (inputHolder[0] != null)
                 w.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE);
@@ -790,10 +799,10 @@ final class SampUiHelper {
 
         TextView hostTv = new TextView(activity);
         hostTv.setText(hostTitle);
-        hostTv.setTextColor(0xFFEAEAEA);
+        hostTv.setTextColor(0xFFBEBEBE);
         hostTv.setTextSize(10.5f);
-        hostTv.setTypeface(Typeface.SANS_SERIF, Typeface.BOLD);
-        hostTv.setShadowLayer(2f, 1f, 1f, Color.BLACK);
+        hostTv.setTypeface(Typeface.SANS_SERIF, Typeface.NORMAL);
+        hostTv.setShadowLayer(1.8f, 1f, 1f, Color.BLACK);
         hostTv.setSingleLine(true);
         hostTv.setEllipsize(TextUtils.TruncateAt.END);
         hostTv.setPadding(0, 0, (int) (16 * d), 0);
@@ -801,28 +810,30 @@ final class SampUiHelper {
 
         TextView countTv = new TextView(activity);
         countTv.setText("Players: " + shownPlayers);
-        countTv.setTextColor(0xFFEAEAEA);
+        countTv.setTextColor(0xFFBEBEBE);
         countTv.setTextSize(10.5f);
-        countTv.setTypeface(Typeface.SANS_SERIF, Typeface.BOLD);
-        countTv.setShadowLayer(2f, 1f, 1f, Color.BLACK);
+        countTv.setTypeface(Typeface.SANS_SERIF, Typeface.NORMAL);
+        countTv.setShadowLayer(1.8f, 1f, 1f, Color.BLACK);
         titleRow.addView(countTv);
         panel.addView(titleRow);
 
-        // Blue-gray lowercase column headers matching PC ScoreBoard.cpp (id | name | score | ping)
+        // Exact ReSAMP ScoreBoard.cpp column proportions (id 0.085, name 0.4375, score 0.265625, ping 0.211875)
+        // Tapping id/name/score sorts the list just like PC!
         LinearLayout colHdr = new LinearLayout(activity);
         colHdr.setOrientation(LinearLayout.HORIZONTAL);
         colHdr.setPadding((int) (6 * d), (int) (1 * d), scrollW + (int) (4 * d), (int) (3 * d));
-        colHdr.addView(makeScoreCell("id", 0xFF8CAAD6, true, 0.085f));
-        colHdr.addView(makeScoreCell("name", 0xFF8CAAD6, true, 0.4375f));
-        colHdr.addView(makeScoreCell("score", 0xFF8CAAD6, true, 0.2656f));
-        colHdr.addView(makeScoreCell("ping", 0xFF8CAAD6, true, 0.2119f));
+        TextView hId = makeScoreCell("id", 0xFF8CAAD6, true, 0.085f);
+        TextView hName = makeScoreCell("name", 0xFF8CAAD6, true, 0.4375f);
+        TextView hScore = makeScoreCell("score", 0xFF8CAAD6, true, 0.265625f);
+        TextView hPing = makeScoreCell("ping", 0xFF8CAAD6, true, 0.211875f);
+        colHdr.addView(hId); colHdr.addView(hName); colHdr.addView(hScore); colHdr.addView(hPing);
         panel.addView(colHdr);
 
-        // List area backed directly by sampgui.png Rect(7,123,241,265) + PC scrollbar strip on right
+        // List area backed directly by sampgui.png Rect(7,123,241,265) + dark backing for crisp readability
         LinearLayout listOuter = new LinearLayout(activity);
         listOuter.setOrientation(LinearLayout.HORIZONTAL);
         GradientDrawable listBorder = new GradientDrawable();
-        listBorder.setColor(0x99000000);
+        listBorder.setColor(0xD8050608);
         listBorder.setCornerRadius(0f);
         listBorder.setStroke((int) Math.max(1, d), 0xFFB0B0B0);
         listOuter.setBackground(listBorder);
@@ -830,51 +841,70 @@ final class SampUiHelper {
         listOuter.setPadding(padB, padB, padB, padB);
 
         FrameLayout listFrame = new FrameLayout(activity);
-        listFrame.setBackgroundColor(0xC8080A0E);
+        listFrame.setBackgroundColor(0xD8050608);
         if (sgListBg != null) {
             ImageView bgImg = new ImageView(activity);
             bgImg.setImageBitmap(sgListBg);
             bgImg.setScaleType(ImageView.ScaleType.FIT_XY);
-            bgImg.setAlpha(0.45f);
+            bgImg.setAlpha(0.36f);
             listFrame.addView(bgImg, new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         }
 
         ScrollView sc = new ScrollView(activity);
-        sc.setVerticalScrollBarEnabled(false); // PC scrollbar is rendered explicitly on right from sampgui.png
+        sc.setVerticalScrollBarEnabled(false);
         LinearLayout list = new LinearLayout(activity);
         list.setOrientation(LinearLayout.VERTICAL);
 
-        final LinearLayout[] rowRefs = new LinearLayout[Math.max(1, rowCount)];
-        int rIdx = 0;
+        final java.util.List<String[]> parsedRows = new java.util.ArrayList<>();
         for (String line : lines) {
             if (line.isEmpty()) continue;
             String[] cols = line.split("\t", 5);
-            if (cols.length < 3) continue;
-            int col = Color.WHITE;
-            try { col = 0xFF000000 | Integer.parseInt(cols[1], 16); } catch (NumberFormatException ignored) {}
-            String score = cols.length >= 4 ? cols[3] : "0";
-            String ping = cols.length >= 5 ? cols[4] : "0";
-
-            final int myIdx = rIdx;
-            final LinearLayout row = new LinearLayout(activity);
-            row.setOrientation(LinearLayout.HORIZONTAL);
-            row.setPadding((int) (5 * d), (int) (2 * d), (int) (4 * d), (int) (2 * d));
-            // Classic SA-MP crimson-red selected row highlight (exact match to PC screenshot)
-            row.setBackgroundColor(myIdx == 0 ? 0xCC8A0C12 : 0x00000000);
-            row.addView(makeScoreCell(cols[0], myIdx == 0 ? Color.WHITE : col, myIdx == 0, 0.085f));
-            row.addView(makeScoreCell(cols[2], myIdx == 0 ? Color.WHITE : col, myIdx == 0, 0.4375f));
-            row.addView(makeScoreCell(score, myIdx == 0 ? Color.WHITE : col, myIdx == 0, 0.2656f));
-            row.addView(makeScoreCell(ping, myIdx == 0 ? Color.WHITE : col, myIdx == 0, 0.2119f));
-            row.setOnClickListener(v -> {
-                for (int k = 0; k < rowRefs.length; k++) {
-                    if (rowRefs[k] != null)
-                        rowRefs[k].setBackgroundColor(k == myIdx ? 0xCC8A0C12 : 0x00000000);
-                }
-            });
-            rowRefs[rIdx++] = row;
-            list.addView(row);
+            if (cols.length >= 3) parsedRows.add(cols);
         }
+        final Runnable rebuildRows = () -> {
+            list.removeAllViews();
+            java.util.List<String[]> sorted = new java.util.ArrayList<>(parsedRows);
+            if (scoreSortMode == 1) {
+                java.util.Collections.sort(sorted, (a, b) -> a[2].compareToIgnoreCase(b[2]));
+            } else if (scoreSortMode == 2) {
+                java.util.Collections.sort(sorted, (a, b) -> {
+                    int sa = 0, sb = 0;
+                    try { sa = Integer.parseInt(a.length >= 4 ? a[3] : "0"); } catch (Exception ignored) {}
+                    try { sb = Integer.parseInt(b.length >= 4 ? b[3] : "0"); } catch (Exception ignored) {}
+                    return Integer.compare(sb, sa);
+                });
+            }
+            final LinearLayout[] rowRefs = new LinearLayout[Math.max(1, sorted.size())];
+            for (int rIdx = 0; rIdx < sorted.size(); rIdx++) {
+                String[] cols = sorted.get(rIdx);
+                int col = Color.WHITE;
+                try { col = 0xFF000000 | Integer.parseInt(cols[1], 16); } catch (NumberFormatException ignored) {}
+                String score = cols.length >= 4 ? cols[3] : "0";
+                String ping = cols.length >= 5 ? cols[4] : "0";
+                final int myIdx = rIdx;
+                final LinearLayout row = new LinearLayout(activity);
+                row.setOrientation(LinearLayout.HORIZONTAL);
+                row.setPadding((int) (5 * d), (int) (1.8f * d), (int) (4 * d), (int) (1.8f * d));
+                row.setBackgroundColor(myIdx == 0 ? 0xDD8A0C12 : 0x00000000);
+                row.addView(makeScoreCell(cols[0], myIdx == 0 ? Color.WHITE : col, false, 0.085f));
+                row.addView(makeScoreCell(cols[2], myIdx == 0 ? Color.WHITE : col, false, 0.4375f));
+                row.addView(makeScoreCell(score, myIdx == 0 ? Color.WHITE : col, false, 0.265625f));
+                row.addView(makeScoreCell(ping, myIdx == 0 ? Color.WHITE : col, false, 0.211875f));
+                row.setOnClickListener(v -> {
+                    for (int k = 0; k < rowRefs.length; k++) {
+                        if (rowRefs[k] != null)
+                            rowRefs[k].setBackgroundColor(k == myIdx ? 0xDD8A0C12 : 0x00000000);
+                    }
+                });
+                rowRefs[rIdx] = row;
+                list.addView(row);
+            }
+        };
+        hId.setOnClickListener(v -> { scoreSortMode = 0; rebuildRows.run(); });
+        hName.setOnClickListener(v -> { scoreSortMode = 1; rebuildRows.run(); });
+        hScore.setOnClickListener(v -> { scoreSortMode = 2; rebuildRows.run(); });
+        rebuildRows.run();
         sc.addView(list);
         listFrame.addView(sc, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));

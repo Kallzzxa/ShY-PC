@@ -2154,8 +2154,11 @@ void CAEPedSpeechAudioEntity::PlayLoadedSound()
 
     if (m_LastUsedGlobalSpeechContext != CONTEXT_GLOBAL_BREATHING &&
         m_LastUsedGlobalSpeechContext != CONTEXT_GLOBAL_STOMACH_RUMBLE)
-        ((CTaskComplexFacial *)((CPed *)m_pGameEntity)->GetPedIntelligence()->GetTaskSecondaryFacialComplex())
-            ->SetRequest(CTaskSimpleFacial::FACIAL_TALKING, 2800, -1, 0);
+    {
+        CTaskComplexFacial *pFacial = (CTaskComplexFacial *)((CPed *)m_pGameEntity)->GetPedIntelligence()->GetTaskSecondaryFacialComplex();
+        if (pFacial)
+            pFacial->SetRequest(CTaskSimpleFacial::FACIAL_TALKING, 2800, -1, 0);
+    }
 }
 
 Int16 CAEPedSpeechAudioEntity::CanWePlayGlobalSpeechContext(Int16 GlobalSpeechContext)

@@ -298,7 +298,7 @@ final class SampOverlayView extends View {
     }
 
     private void drawNametag(Canvas canvas, String line, float w, float h, float d, float out) {
-        String[] c = line.split("\t", 9);
+        String[] c = line.split("\t", 10);
         if (c.length < 8) return;
         try {
             float sx = Float.parseFloat(c[1]) * w;
@@ -307,7 +307,8 @@ final class SampOverlayView extends View {
             int hp = Math.max(0, Math.min(100, Integer.parseInt(c[4])));
             int ar = Math.max(0, Math.min(100, Integer.parseInt(c[5])));
             String label = c[6] + " (" + c[7] + ")";
-            String bubble = c.length >= 9 ? c[8] : "";
+            boolean paused = c.length >= 9 && "1".equals(c[8]);
+            String bubble = c.length >= 10 ? c[9] : "";
 
             float sz = 9.0f * d;
             tagTextPaint.setTextSize(sz);
@@ -348,6 +349,29 @@ final class SampOverlayView extends View {
             canvas.drawText(label, sx, textBottom - tOff, tagOutlinePaint);
             canvas.drawText(label, sx, textBottom + tOff, tagOutlinePaint);
             canvas.drawText(label, sx, textBottom, tagTextPaint);
+
+            // Exact ReSAMP PlayerTags.cpp paused hourglass badge from sampaux3.ttf
+            if (paused) {
+                float bx = barLeft - 9f * sc;
+                float by = barTop + innerH + 2f * sc;
+                if (auxFont != null) {
+                    Typeface prev = weapPaint.getTypeface();
+                    weapPaint.setTypeface(auxFont);
+                    weapBgPaint.setTypeface(auxFont);
+                    weapBgPaint.setTextSize(12f * sc);
+                    weapPaint.setTextSize(12f * sc);
+                    weapBgPaint.setTextAlign(Paint.Align.CENTER);
+                    weapPaint.setTextAlign(Paint.Align.CENTER);
+                    canvas.drawText("C", bx + 0.5f * sc, by + 1f * sc, weapBgPaint);
+                    weapPaint.setColor(0xFFE3E1E3);
+                    canvas.drawText("E", bx, by, weapPaint);
+                    weapPaint.setTypeface(prev);
+                    weapBgPaint.setTypeface(prev);
+                } else {
+                    tagTextPaint.setColor(0xFFE3E1E3);
+                    canvas.drawText("||", bx, by, tagTextPaint);
+                }
+            }
 
             // Optional floating chat bubble
             if (!bubble.isEmpty()) {

@@ -39,8 +39,13 @@ static const uint16_t INVALID_VEH_ID = 0xFFFF;
 
 enum {
     ID_NET_AUTH_KEY = 12,
+    ID_NET_TIMESTAMP = 40,
     ID_NET_VEHICLE_SYNC = 200,
+    ID_NET_AIM_SYNC = 203,
+    ID_NET_BULLET_SYNC = 206,
     ID_NET_PLAYER_SYNC = 207,
+    ID_NET_UNOCCUPIED_SYNC = 209,
+    ID_NET_TRAILER_SYNC = 210,
     ID_NET_PASSENGER_SYNC = 211,
 };
 
@@ -181,6 +186,24 @@ struct InCarSyncWire {
     uint8_t byteLandingGearState;
     uint16_t trailerId;
     uint32_t fTrainSpeed;
+};
+struct AimSyncWire {
+    uint8_t byteCamMode;
+    Vec3Packed vecAimf1;
+    Vec3Packed vecAimPos;
+    float fAimZ;
+    uint8_t byteZoomWeaponState;
+    uint8_t aspectRatio;
+};
+struct UnoccupiedSyncWire {
+    uint16_t vehicleId;
+    uint8_t seatId;
+    Vec3Packed vecRoll;
+    Vec3Packed vecDirection;
+    Vec3Packed vecPos;
+    Vec3Packed vecMoveSpeed;
+    Vec3Packed vecTurnSpeed;
+    float fHealth;
 };
 struct NewVehicleWire {
     uint16_t vehicleId;
@@ -520,7 +543,7 @@ struct OutMsg {
     enum Kind {
         CHAT, COMMAND, SPAWN, REQUEST_CLASS, DIALOG_RESPONSE,
         CLIENT_CHECK, REQUEST_MODEL_FILE, MODELS_COMPLETE, REQUEST_SCORES,
-        ONFOOT, INCAR
+        ONFOOT, INCAR, AIM
     } kind;
     std::string text;
     int classId = 0;
@@ -534,6 +557,7 @@ struct OutMsg {
     uint32_t reqCrc = 0;
     OnFootSyncWire onfoot;
     InCarSyncWire incar;
+    AimSyncWire aim;
 };
 
 struct PlayerMeta {
@@ -1978,6 +2002,51 @@ static void OnPacketVehicleSync(RakNet::BitStream &bs)
     }
 }
 
+static void OnPacketAimSync(RakNet::BitStream &bs)
+{
+    uint16_t pid = 0;
+    AimSyncWire a;
+    std::memset(&a, 0, sizeof(a));
+    if (!bs.Read(pid) || !bs.Read(reinterpret_cast<char *>(&a), sizeof(a))) return;
+    if (!std::isfinite(a.vecAimf1.x) || !std::isfinite(a.vecAimf1.y) || !std::isfinite(a.vecAimf1.z) ||
+        !std::isfinite(a.vecAimPos.x) || !std::isfinite(a.vecAimPos.y) || !std::isfinite(a.vecAimPos.z) ||
+        !std::isfinite(a.fAimZ)) return;
+    std::lock_guard<std::mutex> lock(g_lock);
+    auto it = g_players.find(pid);
+    if (it != g_players.end()) {
+        SampDlRemotePlayer &pl = it->second.net;
+        pl.aimActive = 1;
+        pl.aimCamMode = a.byteCamMode;
+        pl.aimFront[0] = a.vecAimf1.x; pl.aimFront[1] = a.vecAimf1.y; pl.aimFront[2] = a.vecAimf1.z;
+        pl.aimPos[0] = a.vecAimPos.x; pl.aimPos[1] = a.vecAimPos.y; pl.aimPos[2] = a.vecAimPos.z;
+        pl.aimZ = a.fAimZ;
+        pl.aimWeaponState = (a.byteZoomWeaponState >> 6) & 3;
+    }
+}
+
+static void OnPacketUnoccupiedSync(RakNet::BitStream &bs)
+{
+    uint16_t pid = 0;
+    UnoccupiedSyncWire u;
+    std::memset(&u, 0, sizeof(u));
+    if (!bs.Read(pid) || !bs.Read(reinterpret_cast<char *>(&u), sizeof(u))) return;
+    if (!std::isfinite(u.vecPos.x) || !std::isfinite(u.vecPos.y) || !std::isfinite(u.vecPos.z) ||
+        !std::isfinite(u.vecMoveSpeed.x) || !std::isfinite(u.vecMoveSpeed.y) || !std::isfinite(u.vecMoveSpeed.z))
+        return;
+    uint32_t now = NowMs();
+    std::lock_guard<std::mutex> lock(g_lock);
+    auto it = g_vehicles.find(u.vehicleId);
+    if (it != g_vehicles.end() && it->second.driverId < 0) {
+        SampDlRemoteVehicle &rv = it->second;
+        rv.pos[0] = u.vecPos.x; rv.pos[1] = u.vecPos.y; rv.pos[2] = u.vecPos.z;
+        rv.vel[0] = u.vecMoveSpeed.x; rv.vel[1] = u.vecMoveSpeed.y; rv.vel[2] = u.vecMoveSpeed.z;
+        if (std::isfinite(u.fHealth) && u.fHealth > 0.0f) rv.health = u.fHealth;
+        rv.lastRecvTickMs = now;
+        rv.syncSeq++;
+        rv.dirtyPos = 1;
+    }
+}
+
 static void OnPacketPassengerSync(RakNet::BitStream &bs)
 {
     uint16_t pid = 0, vid = 0, lr = 0, ud = 0, keys = 0;
@@ -2101,6 +2170,11 @@ static void ProcessOutgoing()
             bs.Write(static_cast<uint8_t>(ID_NET_VEHICLE_SYNC));
             bs.Write(reinterpret_cast<const char *>(&m.incar), sizeof(m.incar));
             g_client->Send(&bs, HIGH_PRIORITY, UNRELIABLE_SEQUENCED, 0);
+        } else if (m.kind == OutMsg::AIM) {
+            RakNet::BitStream bs;
+            bs.Write(static_cast<uint8_t>(ID_NET_AIM_SYNC));
+            bs.Write(reinterpret_cast<const char *>(&m.aim), sizeof(m.aim));
+            g_client->Send(&bs, HIGH_PRIORITY, UNRELIABLE_SEQUENCED, 0);
         }
     }
 }
@@ -2219,6 +2293,14 @@ static void NetThreadMain()
                 uint8_t id = pkt->data[0];
                 RakNet::BitStream bs(pkt->data, pkt->length, false);
                 bs.IgnoreBits(8);
+                // Handle SA-MP timestamp prefix (ID_NET_TIMESTAMP = 40)
+                if (id == ID_NET_TIMESTAMP) {
+                    uint32_t ts = 0;
+                    if (!bs.Read(ts) || !bs.Read(id)) {
+                        g_client->DeallocatePacket(pkt);
+                        continue;
+                    }
+                }
 
                 if (id == ID_NET_AUTH_KEY) {
                     std::string challenge;
@@ -2239,6 +2321,10 @@ static void NetThreadMain()
                     OnPacketPlayerSync(bs);
                 } else if (id == ID_NET_VEHICLE_SYNC) {
                     OnPacketVehicleSync(bs);
+                } else if (id == ID_NET_AIM_SYNC) {
+                    OnPacketAimSync(bs);
+                } else if (id == ID_NET_UNOCCUPIED_SYNC) {
+                    OnPacketUnoccupiedSync(bs);
                 } else if (id == ID_NET_PASSENGER_SYNC) {
                     OnPacketPassengerSync(bs);
                 } else if (id == ID_CONNECTION_ATTEMPT_FAILED) {
@@ -2585,6 +2671,22 @@ extern "C" void SampDlSendLocalInCar(int vehicleId, const float pos[3], const fl
     m.incar.bytePlayerArmour = static_cast<uint8_t>(std::max(0.0f, std::min(100.0f, playerArmour)));
     m.incar.byteCurrentWeapon = static_cast<uint8_t>(weaponId & 0x3F);
     m.incar.trailerId = INVALID_VEH_ID;
+    std::lock_guard<std::mutex> lock(g_lock);
+    if (g_outQueue.size() < 64) g_outQueue.push_back(std::move(m));
+}
+
+extern "C" void SampDlSendLocalAim(uint8_t camMode, const float front[3], const float pos[3], float aimZ,
+                                   uint8_t zoom, uint8_t weaponState, uint8_t aspect)
+{
+    OutMsg m;
+    m.kind = OutMsg::AIM;
+    std::memset(&m.aim, 0, sizeof(m.aim));
+    m.aim.byteCamMode = camMode;
+    m.aim.vecAimf1 = {front[0], front[1], front[2]};
+    m.aim.vecAimPos = {pos[0], pos[1], pos[2]};
+    m.aim.fAimZ = aimZ;
+    m.aim.byteZoomWeaponState = static_cast<uint8_t>((zoom & 0x3F) | ((weaponState & 3) << 6));
+    m.aim.aspectRatio = aspect;
     std::lock_guard<std::mutex> lock(g_lock);
     if (g_outQueue.size() < 64) g_outQueue.push_back(std::move(m));
 }

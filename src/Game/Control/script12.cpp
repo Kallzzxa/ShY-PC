@@ -2011,13 +2011,14 @@ Int8 CRunningScript::ProcessCommands2400To2499(Int32 CurrCommand)
     case COMMAND_START_CHAR_FACIAL_TALK:
         CollectParameters(2);
         pPed = CPools::GetPedPool().GetAt(ScriptParams[0]);
-        ((CTaskComplexFacial *)pPed->GetPedIntelligence()->GetTaskSecondaryFacialComplex())
-            ->SetRequest(CTaskSimpleFacial::FACIAL_TALKING, ScriptParams[1], -1, 0);
+        if (CTaskComplexFacial *pFacial = (CTaskComplexFacial *)pPed->GetPedIntelligence()->GetTaskSecondaryFacialComplex())
+            pFacial->SetRequest(CTaskSimpleFacial::FACIAL_TALKING, ScriptParams[1], -1, 0);
         return 0;
     case COMMAND_STOP_CHAR_FACIAL_TALK:
         CollectParameters(1);
         pPed = CPools::GetPedPool().GetAt(ScriptParams[0]);
-        ((CTaskComplexFacial *)pPed->GetPedIntelligence()->GetTaskSecondaryFacialComplex())->StopAll();
+        if (CTaskComplexFacial *pFacial = (CTaskComplexFacial *)pPed->GetPedIntelligence()->GetTaskSecondaryFacialComplex())
+            pFacial->StopAll();
         return 0;
     case COMMAND_IS_BIG_VEHICLE:
         CollectParameters(1);

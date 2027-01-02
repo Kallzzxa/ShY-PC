@@ -60,6 +60,12 @@ typedef struct SampDlRemotePlayer {
     uint32_t lastRecvTickMs;
     float lateMs;
     float usualLateMs;
+    int aimActive;
+    uint8_t aimCamMode;
+    float aimFront[3];
+    float aimPos[3];
+    float aimZ;
+    uint8_t aimWeaponState;
     int animSeq;
     char animLib[20];
     char animName[28];
@@ -330,6 +336,8 @@ void SampDlSendLocalOnFoot(const float pos[3], const float quat[4], float headin
                            uint16_t lrAnalog, uint16_t udAnalog, uint16_t wKeys);
 void SampDlSendLocalInCar(int vehicleId, const float pos[3], const float quat[4], float headingRad, float carHealth,
                           float playerHealth, float playerArmour, const float vel[3], int weaponId);
+void SampDlSendLocalAim(uint8_t camMode, const float front[3], const float pos[3], float aimZ,
+                        uint8_t zoom, uint8_t weaponState, uint8_t aspect);
 void SampDlSendChat(const char *text);
 void SampDlSendSpawn(void);
 void SampDlRequestClass(int classId);

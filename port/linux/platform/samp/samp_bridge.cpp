@@ -86,6 +86,7 @@ static CVector s_scriptCamLook(384.0f, -1557.0f, 20.0f);
 static CVector s_scriptCamLoadedPos(0.0f, 0.0f, -9999.0f);
 static float s_nameTagDist = 70.0f;
 static unsigned int s_lastSyncMs = 0;
+static unsigned int s_lastAimSyncMs = 0;
 static char s_host[128];
 static int s_port = 7777;
 static char s_nick[32];
@@ -130,6 +131,7 @@ struct RemotePedSlot {
     char bubble[148];
     uint32_t bubbleColor;
     int bubbleActive;
+    int paused;
     CVector curPos;
     CVector targetPos;
     CVector vel;
@@ -822,7 +824,9 @@ static void SyncRemotePlayers(float dt)
             ped->GetPedIntelligence()->SetPedDecisionMakerType(CDecisionMakerTypes::PLAYER_DECISION_MAKER);
             ped->GetPedIntelligence()->GetTaskManager().FlushImmediately();
             ped->GetPedIntelligence()->GetTaskManager().ClearTaskEventResponse();
-            // 1:1 SA-MP PC: KEEP gravity & collision ON so remote peds stand firmly on ground & obey real physics!
+            // 1:1 SA-MP PC PlayerSlots.cpp flags (keeps gravity/collision ON, no critical hits, explosion proof)
+            ped->m_nPedFlags.bNoCriticalHits = true;
+            ped->m_nPhysicalFlags.bIgnoresExplosions = true;
             ped->m_nPhysicalFlags.bDoGravity = true;
             ped->m_nPhysicalFlags.bNotDamagedByCollisions = true;
             ped->AllocateMatrix();
@@ -896,9 +900,11 @@ static void SyncRemotePlayers(float dt)
             }
         }
         if (!bSurfing) {
-            ped->SetUsesCollision(rp.specialAction != 6); // SPECIAL_ACTION_ENTER_VEHICLE
+            // Exact Synchronization.h: SPECIAL_ACTION_ENTER_VEHICLE = 3 (not 6!)
+            ped->SetUsesCollision(rp.specialAction != 3);
             ped->m_nPhysicalFlags.bDoGravity = true;
         }
+        slot->paused = (rp.lastRecvTickMs != 0 && (nowMs - rp.lastRecvTickMs) >= 3000u) ? 1 : 0;
 
         // Clamp short packet prediction to 120ms (prevents 278ms ping rubber-band teleport!)
         int32_t elapsedSigned = (int32_t)(nowMs - rp.lastRecvTickMs);
@@ -1116,17 +1122,22 @@ static void SyncRemotePlayers(float dt)
                     }
                 }
             } else {
-                // Strictly use PC's actual synced velocity + analog stick!
-                // Never use convergence visSpd (fixes "tap D once -> keeps walking forever like NPC"!)
+                // Strictly follow PC's actual synced velocity + KEY_WALK (0x400 / ALT)!
+                // Fixes the fake ALT+W slow-walk tail when releasing W!
                 float netSpd = sqrtf(slot->vel.x * slot->vel.x + slot->vel.y * slot->vel.y) * 50.0f;
+                bool walkKeyHeld = (rp.keys & 0x400) != 0;
+                bool sprintKeyHeld = (rp.keys & 0x8) != 0;
                 int16_t lr = (int16_t)rp.lrAnalog;
                 int16_t ud = (int16_t)rp.udAnalog;
                 bool stickActive = (abs((int)lr) > 16 || abs((int)ud) > 16);
-                if (!stickActive && netSpd < 0.25f) {
-                    slot->animSpeed = 0.0f; // Instant clean stop matching PC!
+
+                if (walkKeyHeld && (netSpd > 0.20f || stickActive)) {
+                    slot->animSpeed = (netSpd > 0.20f) ? netSpd : 1.2f;
+                } else if (netSpd >= 1.2f) {
+                    slot->animSpeed = slot->animSpeed * 0.25f + netSpd * 0.75f;
                 } else {
-                    float targetSpd = (netSpd > 0.25f) ? netSpd : 1.5f;
-                    slot->animSpeed = slot->animSpeed * 0.35f + targetSpd * 0.65f;
+                    // Deceleration tail without ALT held -> snap straight to IDLE (no slow-walk tail!)
+                    slot->animSpeed = 0.0f;
                 }
 
                 AssocGroupId walkGrp = s_useCJWalk ? ANIM_STD_PED : ped->m_motionAnimGroup;
@@ -1144,12 +1155,12 @@ static void SyncRemotePlayers(float dt)
                 } else if (ped->m_nPedFlags.bIsDucking) {
                     animState = (slot->animSpeed > 0.25f) ? PEDMOVE_WALK : PEDMOVE_STILL;
                     animId = (slot->animSpeed > 0.25f) ? ANIM_STD_WEAPON_CROUCH_FWD : ANIM_STD_WEAPON_CROUCH;
-                } else if (slot->animSpeed > 5.2f) {
-                    animState = PEDMOVE_SPRINT; animId = ANIM_STD_RUNFAST;
-                } else if (slot->animSpeed > 2.0f) {
-                    animState = PEDMOVE_RUN; animId = ANIM_STD_RUN;
-                } else if (slot->animSpeed > 0.25f) {
+                } else if (walkKeyHeld && slot->animSpeed > 0.20f) {
                     animState = PEDMOVE_WALK; animId = ANIM_STD_WALK;
+                } else if (slot->animSpeed > 5.0f || (sprintKeyHeld && slot->animSpeed > 3.2f)) {
+                    animState = PEDMOVE_SPRINT; animId = ANIM_STD_RUNFAST;
+                } else if (slot->animSpeed >= 1.2f) {
+                    animState = PEDMOVE_RUN; animId = ANIM_STD_RUN;
                 } else {
                     animState = PEDMOVE_STILL; animId = ANIM_STD_IDLE;
                 }
@@ -1164,8 +1175,10 @@ static void SyncRemotePlayers(float dt)
                 ForceAnimation(ped, walkGrp, animId, rate);
             }
 
-            // Safe bounds-checked partial upper-body weapon aim/fire overlay
-            bool isAiming = (rp.weapon > 0 && ((rp.keys & 0x80) || (rp.keys & 0x4)));
+            // Safe bounds-checked partial upper-body weapon aim/fire overlay (keys OR GTA SA aim cam modes)
+            bool aimCam = rp.aimActive && (rp.aimCamMode == 53 || rp.aimCamMode == 7 || rp.aimCamMode == 8 ||
+                                           rp.aimCamMode == 51 || rp.aimCamMode == 55 || rp.aimCamMode == 46);
+            bool isAiming = (rp.weapon > 0 && ((rp.keys & 0x80) || (rp.keys & 0x4) || aimCam));
             if (isAiming) {
                 CWeaponInfo *wi = CWeaponInfo::GetWeaponInfo((eWeaponType)rp.weapon, 1);
                 AssocGroupId atkGrp = wi ? wi->GetAnimGroup() : ANIM_STD_PED;
@@ -1468,9 +1481,9 @@ static void UpdateProjectedOverlays(CPlayerPed *localPed)
                 float ny = scr.y / sh;
                 if (nx >= -0.05f && nx <= 1.05f && ny >= -0.05f && ny <= 1.05f) {
                     unsigned int rgb = (slot.color >> 8) & 0xFFFFFFu;
-                    n += snprintf(buf + n, sizeof(buf) - n, "N\t%.4f\t%.4f\t%06X\t%d\t%d\t%s\t%d\t%s\n",
+                    n += snprintf(buf + n, sizeof(buf) - n, "N\t%.4f\t%.4f\t%06X\t%d\t%d\t%s\t%d\t%d\t%s\n",
                                   nx, ny, rgb, slot.health, slot.armour, slot.name, slot.playerId,
-                                  slot.bubbleActive ? slot.bubble : "");
+                                  slot.paused, slot.bubbleActive ? slot.bubble : "");
                 }
             }
         }
@@ -1968,6 +1981,16 @@ extern "C" void PortSampTick(void)
             if (ped->m_pMat) SampQuatFromMatrix(*ped->m_pMat, q);
             SampDlSendLocalOnFoot(p, ped->m_pMat ? q : NULL, ped->GetHeading(), ped->GetHealth(), ped->m_nArmour, vel, wep,
                                   spAction, lr, ud, keys);
+        }
+        // Send local AimSync (ID 203) every ~120ms so PC players see where we aim
+        if (now - s_lastAimSyncMs >= 120) {
+            s_lastAimSyncMs = now;
+            CCam &cam = TheCamera.Cams[TheCamera.ActiveCam];
+            float fr[3] = {cam.Front.x, cam.Front.y, cam.Front.z};
+            float cp[3] = {cam.Source.x, cam.Source.y, cam.Source.z};
+            uint8_t ws = 2;
+            if (ped->GetWeapon() && ped->GetWeapon()->m_nAmmoInClip <= 1) ws = (uint8_t)ped->GetWeapon()->m_nAmmoInClip;
+            SampDlSendLocalAim((uint8_t)cam.Mode, fr, cp, 0.0f, 63, ws, 0x55);
         }
     }
 }
