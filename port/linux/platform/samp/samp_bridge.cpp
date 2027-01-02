@@ -168,6 +168,7 @@ struct ServerPickupSlot {
     int pickupId;
     int model;
     int gtaIndex;
+    CVector pos;
 };
 static ServerPickupSlot s_pickups[SAMP_DL_MAX_PICKUPS];
 
@@ -475,7 +476,7 @@ static ServerObjSlot *FindOrAllocObjSlot(int objectId)
 
 static void SyncRemoteVehicles(float dt)
 {
-    SampDlRemoteVehicle list[SAMP_DL_MAX_REMOTE_VEHICLES];
+    static SampDlRemoteVehicle list[SAMP_DL_MAX_REMOTE_VEHICLES];
     int count = 0;
     SampDlPollRemoteVehicles(list, SAMP_DL_MAX_REMOTE_VEHICLES, &count);
 
@@ -510,7 +511,23 @@ static void SyncRemoteVehicles(float dt)
         slot->vel = CVector(rv.vel[0], rv.vel[1], rv.vel[2]);
         slot->targetHeading = rv.headingRad;
 
+        float vehDistSq = 0.0f;
+        if (local) {
+            CVector lp = local->GetPosition();
+            float dx = rv.pos[0] - lp.x, dy = rv.pos[1] - lp.y;
+            vehDistSq = dx * dx + dy * dy;
+        }
+        if (slot->veh && vehDistSq > 450.0f * 450.0f &&
+            (!local || local->m_pMyVehicle != slot->veh)) {
+            // Beyond stream range: drop the GTA entity, keep the network slot
+            CWorld::Remove(slot->veh);
+            delete slot->veh;
+            slot->veh = NULL;
+            slot->model = 0;
+            slot->requested = 0;
+        }
         if (!slot->veh) {
+            if (vehDistSq > 400.0f * 400.0f) continue;
             if (!CStreaming::HasModelLoaded(rv.model)) {
                 if (!slot->requested) {
                     CStreaming::RequestModel(rv.model, STRFLAG_FORCE_LOAD);
@@ -909,13 +926,29 @@ static void SyncPickups()
         }
     }
 
+    CPed *localPed = CWorld::Players[0].pPed;
+    CVector localPos = localPed ? localPed->GetPosition() : CVector(0.0f, 0.0f, 0.0f);
     for (int j = 0; j < count; j++) {
         const SampDlPickup &pk = list[j];
-        int exists = 0;
+        float pdx = pk.pos[0] - localPos.x, pdy = pk.pos[1] - localPos.y;
+        float pdistSq = pdx * pdx + pdy * pdy;
+        int slotIdx = -1;
         for (int i = 0; i < SAMP_DL_MAX_PICKUPS; i++) {
-            if (s_pickups[i].used && s_pickups[i].pickupId == pk.pickupId) { exists = 1; break; }
+            if (s_pickups[i].used && s_pickups[i].pickupId == pk.pickupId) { slotIdx = i; break; }
         }
-        if (exists) continue;
+        if (slotIdx >= 0) {
+            if (pdistSq > 250.0f * 250.0f && s_pickups[slotIdx].gtaIndex > 0) {
+                CPickups::RemovePickUp(s_pickups[slotIdx].gtaIndex);
+                s_pickups[slotIdx].gtaIndex = 0;
+            } else if (pdistSq <= 200.0f * 200.0f && s_pickups[slotIdx].gtaIndex <= 0 &&
+                       CStreaming::HasModelLoaded(s_pickups[slotIdx].model)) {
+                s_pickups[slotIdx].gtaIndex = CPickups::GenerateNewOne(
+                    CVector(pk.pos[0], pk.pos[1], pk.pos[2]),
+                    (uint32)s_pickups[slotIdx].model, PICKUP_ON_STREET, 0, 0, false, NULL);
+            }
+            continue;
+        }
+        if (pdistSq > 200.0f * 200.0f) continue;
         int gtaModel = ResolveObjectModel(pk.model);
         if (gtaModel <= 0 || !CStreaming::HasModelLoaded(gtaModel)) {
             if (gtaModel > 0 && gtaModel < NUM_STOCK_MODEL_INFOS)
@@ -930,6 +963,7 @@ static void SyncPickups()
                 s_pickups[i].pickupId = pk.pickupId;
                 s_pickups[i].model = gtaModel;
                 s_pickups[i].gtaIndex = idx;
+                s_pickups[i].pos = CVector(pk.pos[0], pk.pos[1], pk.pos[2]);
                 break;
             }
         }
