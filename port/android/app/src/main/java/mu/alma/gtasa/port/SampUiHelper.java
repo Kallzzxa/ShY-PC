@@ -12,6 +12,8 @@ import android.text.InputType;
 import android.text.Spannable;
 import android.text.SpannableStringBuilder;
 import android.text.style.ForegroundColorSpan;
+import android.text.TextUtils;
+import android.util.Log;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
@@ -192,32 +194,44 @@ final class SampUiHelper {
             HttpURLConnection conn = null;
             InputStream in = null;
             FileOutputStream out = null;
+            File tmpFile = null;
             try {
                 File outFile = new File(destPath);
                 if (outFile.getParentFile() != null)
                     outFile.getParentFile().mkdirs();
+                tmpFile = new File(destPath + ".temp");
                 URL url = new URL(urlStr);
                 conn = (HttpURLConnection) url.openConnection();
                 conn.setInstanceFollowRedirects(true);
                 conn.setConnectTimeout(10000);
                 conn.setReadTimeout(15000);
-                conn.setRequestProperty("User-Agent", "SA-MP/0.3.DL-R1");
+                conn.setRequestProperty("User-Agent", "SAMP/0.3");
                 int code = conn.getResponseCode();
                 if (code >= 200 && code < 300) {
                     in = conn.getInputStream();
-                    out = new FileOutputStream(outFile);
+                    out = new FileOutputStream(tmpFile);
                     byte[] buf = new byte[16384];
                     int n;
                     while ((n = in.read(buf)) > 0)
                         out.write(buf, 0, n);
-                    ok = outFile.length() > 0;
+                    out.flush();
+                    out.close();
+                    out = null;
+                    if (tmpFile.length() > 0) {
+                        if (outFile.exists()) outFile.delete();
+                        ok = tmpFile.renameTo(outFile) || outFile.exists();
+                    }
+                } else {
+                    Log.w("SampDL", "HTTP " + code + " for " + urlStr);
                 }
-            } catch (Exception ignored) {
+            } catch (Exception e) {
+                Log.w("SampDL", "Download failed " + urlStr + " -> " + destPath + ": " + e.getMessage());
                 ok = false;
             } finally {
                 try { if (in != null) in.close(); } catch (Exception ignored) {}
                 try { if (out != null) out.close(); } catch (Exception ignored) {}
                 if (conn != null) conn.disconnect();
+                if (!ok && tmpFile != null && tmpFile.exists()) tmpFile.delete();
             }
             final boolean result = ok;
             handler.post(() -> host.onDownloadDone(seq, result));
@@ -526,57 +540,139 @@ final class SampUiHelper {
         if (scoreDialog != null || activity.isFinishing() || activity.isDestroyed())
             return;
         float d = activity.getResources().getDisplayMetrics().density;
+        int screenW = activity.getResources().getDisplayMetrics().widthPixels;
+        int screenH = activity.getResources().getDisplayMetrics().heightPixels;
+        int panelW = (int) (screenW * 0.72f);
+        int listH = Math.max((int) (180 * d), (int) (screenH * 0.62f));
+
+        // Parse hostname + online count from HUD status line ("SA-MP 0.3.DL | Host (ID X) | 75ms | 443 online")
+        String hostTitle = "SA-MP 0.3.DL-R1";
+        int onlineCount = 0;
+        if (statusView != null) {
+            String st = statusView.getText().toString();
+            String[] sp = st.split("\\|");
+            if (sp.length >= 2) {
+                hostTitle = sp[1].trim();
+                int idx = hostTitle.lastIndexOf(" (ID ");
+                if (idx > 0) hostTitle = hostTitle.substring(0, idx).trim();
+            }
+            for (String seg : sp) {
+                String t = seg.trim();
+                if (t.endsWith(" online")) {
+                    try { onlineCount = Integer.parseInt(t.replace(" online", "").trim()); }
+                    catch (NumberFormatException ignored) {}
+                }
+            }
+        }
+
+        // Sharp-corner translucent dark panel matching SA-MP 0.3.DL-R1 PC ScoreBoard.cpp
         LinearLayout panel = new LinearLayout(activity);
         panel.setOrientation(LinearLayout.VERTICAL);
         GradientDrawable bg = new GradientDrawable();
-        bg.setColor(0xDD0B0E12);
-        bg.setCornerRadius(6 * d);
-        bg.setStroke((int) Math.max(1, d), 0x88A9C4E4);
+        bg.setColor(0xD9050608);
+        bg.setCornerRadius(0f);
+        bg.setStroke((int) Math.max(1, d), 0x7790A8C0);
         panel.setBackground(bg);
-        panel.setPadding((int) (14 * d), (int) (10 * d), (int) (14 * d), (int) (12 * d));
 
-        TextView hdr = new TextView(activity);
-        hdr.setText("ID     Name                      Score   Ping");
-        hdr.setTextColor(0xFFA9C4E4);
-        hdr.setTextSize(12.5f);
-        hdr.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
-        panel.addView(hdr);
+        // Title bar: left = server hostname, right = "Players: N"
+        LinearLayout titleRow = new LinearLayout(activity);
+        titleRow.setOrientation(LinearLayout.HORIZONTAL);
+        titleRow.setGravity(Gravity.CENTER_VERTICAL);
+        titleRow.setBackgroundColor(0xE60B0E12);
+        titleRow.setPadding((int) (12 * d), (int) (8 * d), (int) (12 * d), (int) (6 * d));
+
+        TextView hostTv = new TextView(activity);
+        hostTv.setText(hostTitle);
+        hostTv.setTextColor(0xFFDDE6F0);
+        hostTv.setTextSize(13f);
+        hostTv.setTypeface(Typeface.SANS_SERIF, Typeface.BOLD);
+        hostTv.setShadowLayer(2f, 1f, 1f, Color.BLACK);
+        hostTv.setSingleLine(true);
+        hostTv.setEllipsize(TextUtils.TruncateAt.END);
+        titleRow.addView(hostTv, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        String[] lines = (raw != null && !raw.isEmpty()) ? raw.split("\n") : new String[0];
+        int rowCount = 0;
+        for (String ln : lines) if (!ln.isEmpty()) rowCount++;
+        int shownPlayers = Math.max(onlineCount, rowCount);
+
+        TextView countTv = new TextView(activity);
+        countTv.setText("Players: " + shownPlayers);
+        countTv.setTextColor(0xFFC8D4E0);
+        countTv.setTextSize(12f);
+        countTv.setTypeface(Typeface.SANS_SERIF, Typeface.NORMAL);
+        countTv.setShadowLayer(2f, 1f, 1f, Color.BLACK);
+        titleRow.addView(countTv);
+        panel.addView(titleRow);
+
+        // Column header strip with exact PC proportions (id 8.5% | name 44% | score 26.5% | ping 21%)
+        LinearLayout colHdr = new LinearLayout(activity);
+        colHdr.setOrientation(LinearLayout.HORIZONTAL);
+        colHdr.setBackgroundColor(0xDD11151B);
+        colHdr.setPadding((int) (12 * d), (int) (4 * d), (int) (12 * d), (int) (4 * d));
+        colHdr.addView(makeScoreCell("id", 0xFFA9C4E4, true, 0.085f));
+        colHdr.addView(makeScoreCell("name", 0xFFA9C4E4, true, 0.4375f));
+        colHdr.addView(makeScoreCell("score", 0xFFA9C4E4, true, 0.2656f));
+        colHdr.addView(makeScoreCell("ping", 0xFFA9C4E4, true, 0.2119f));
+        panel.addView(colHdr);
+
+        View sep = new View(activity);
+        sep.setBackgroundColor(0x558FA8C2);
+        panel.addView(sep, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, (int) Math.max(1, d)));
 
         ScrollView sc = new ScrollView(activity);
+        sc.setVerticalScrollBarEnabled(true);
+        sc.setScrollbarFadingEnabled(false);
         LinearLayout list = new LinearLayout(activity);
         list.setOrientation(LinearLayout.VERTICAL);
-        if (raw != null && !raw.isEmpty()) {
-            for (String line : raw.split("\n")) {
-                if (line.isEmpty()) continue;
-                String[] cols = line.split("\t", 5);
-                if (cols.length < 3) continue;
-                int col = Color.WHITE;
-                try { col = 0xFF000000 | Integer.parseInt(cols[1], 16); } catch (NumberFormatException ignored) {}
-                String score = cols.length >= 4 ? cols[3] : "0";
-                String ping = cols.length >= 5 ? cols[4] : "0";
-                TextView tv = new TextView(activity);
-                tv.setText(String.format("%-5s  %-24s  %-6s  %s", cols[0], cols[2], score, ping));
-                tv.setTextColor(col);
-                tv.setTextSize(12f);
-                tv.setTypeface(Typeface.MONOSPACE, Typeface.NORMAL);
-                tv.setPadding(0, (int) (3 * d), 0, (int) (3 * d));
-                list.addView(tv);
-            }
+
+        final LinearLayout[] rowRefs = new LinearLayout[Math.max(1, rowCount)];
+        int rIdx = 0;
+        for (String line : lines) {
+            if (line.isEmpty()) continue;
+            String[] cols = line.split("\t", 5);
+            if (cols.length < 3) continue;
+            int col = Color.WHITE;
+            try { col = 0xFF000000 | Integer.parseInt(cols[1], 16); } catch (NumberFormatException ignored) {}
+            String score = cols.length >= 4 ? cols[3] : "0";
+            String ping = cols.length >= 5 ? cols[4] : "0";
+
+            final int myIdx = rIdx;
+            final LinearLayout row = new LinearLayout(activity);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setPadding((int) (12 * d), (int) (4 * d), (int) (12 * d), (int) (4 * d));
+            final int baseBg = (myIdx % 2 == 1) ? 0x16FFFFFF : 0x00000000;
+            row.setBackgroundColor(myIdx == 0 ? 0x663B5978 : baseBg);
+            row.addView(makeScoreCell(cols[0], col, false, 0.085f));
+            row.addView(makeScoreCell(cols[2], col, false, 0.4375f));
+            row.addView(makeScoreCell(score, col, false, 0.2656f));
+            row.addView(makeScoreCell(ping, col, false, 0.2119f));
+            row.setOnClickListener(v -> {
+                for (int k = 0; k < rowRefs.length; k++) {
+                    if (rowRefs[k] != null)
+                        rowRefs[k].setBackgroundColor(k == myIdx ? 0x663B5978 : ((k % 2 == 1) ? 0x16FFFFFF : 0x00000000));
+                }
+            });
+            rowRefs[rIdx++] = row;
+            list.addView(row);
         }
         sc.addView(list);
         panel.addView(sc, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, (int) (220 * d)));
+                ViewGroup.LayoutParams.MATCH_PARENT, listH));
 
+        // Subtle footer Close button
+        LinearLayout footer = new LinearLayout(activity);
+        footer.setGravity(Gravity.CENTER);
+        footer.setBackgroundColor(0xE60B0E12);
+        footer.setPadding((int) (8 * d), (int) (5 * d), (int) (8 * d), (int) (5 * d));
         Button close = makeDialogButton("Close", d);
         close.setOnClickListener(v -> {
             if (scoreDialog != null)
                 scoreDialog.dismiss();
         });
-        LinearLayout.LayoutParams cp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, (int) (34 * d));
-        cp.gravity = Gravity.CENTER_HORIZONTAL;
-        cp.topMargin = (int) (8 * d);
-        panel.addView(close, cp);
+        footer.addView(close);
+        panel.addView(footer);
 
         host.onTypingChanged(true);
         scoreDialog = new AlertDialog.Builder(activity).setView(panel).create();
@@ -584,9 +680,25 @@ final class SampUiHelper {
             scoreDialog = null;
             host.onTypingChanged(false);
         });
-        if (scoreDialog.getWindow() != null)
-            scoreDialog.getWindow().setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+        Window sw = scoreDialog.getWindow();
+        if (sw != null) {
+            sw.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+            sw.setLayout(panelW, ViewGroup.LayoutParams.WRAP_CONTENT);
+        }
         scoreDialog.show();
+    }
+
+    private TextView makeScoreCell(String text, int color, boolean header, float weight) {
+        TextView tv = new TextView(activity);
+        tv.setText(text);
+        tv.setTextColor(color);
+        tv.setTextSize(header ? 11.5f : 11.5f);
+        tv.setTypeface(Typeface.SANS_SERIF, header ? Typeface.BOLD : Typeface.NORMAL);
+        tv.setShadowLayer(1.5f, 0.5f, 0.5f, Color.BLACK);
+        tv.setSingleLine(true);
+        tv.setEllipsize(TextUtils.TruncateAt.END);
+        tv.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, weight));
+        return tv;
     }
 
     private void showScoreboard() {

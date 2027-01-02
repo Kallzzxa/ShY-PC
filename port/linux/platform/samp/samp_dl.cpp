@@ -566,7 +566,9 @@ static void FinishAllDownloadsLocked()
         m.kind = OutMsg::MODELS_COMPLETE;
         g_outQueue.push_back(std::move(m));
     }
-    if (!g_sentInitialClassReq) {
+    // Note: Do NOT send uninvited RequestClass(0) for 0.3.DL custom-model servers (matches ReSAMP/SampSourceClone);
+    // the server opens login dialogs / class selection itself after receiving RPC_RequestsComplete.
+    if (!g_sawModelsInfo && !g_sentInitialClassReq) {
         g_sentInitialClassReq = true;
         OutMsg rc;
         rc.kind = OutMsg::REQUEST_CLASS;
@@ -1085,7 +1087,8 @@ static void OnRpcShowDialog(RPCParameters *p)
     std::snprintf(g_dialog.button1, sizeof(g_dialog.button1), "%s", btn1.c_str());
     std::snprintf(g_dialog.button2, sizeof(g_dialog.button2), "%s", btn2.c_str());
     std::snprintf(g_dialog.info, sizeof(g_dialog.info), "%s", CleanText(info).c_str());
-    fprintf(stderr, "samp-dl: ShowDialog id=%d style=%d caption=%s\n", id, style, caption.c_str());
+    fprintf(stderr, "samp-dl: ShowDialog id=%d style=%d caption=%s infoLen=%zu isDl=%d\n",
+            id, style, caption.c_str(), info.size(), g_state.isDownloading);
 }
 
 static void OnRpcServerJoin(RPCParameters *p)

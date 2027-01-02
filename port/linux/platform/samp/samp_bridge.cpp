@@ -55,6 +55,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 static const float SAMP_PI = 3.14159265f;
 static const float SAMP_TWO_PI = 6.28318530f;
@@ -996,14 +997,21 @@ static void UpdateUiBuffers(const SampDlState &st)
                        kc, st.kills[i].killer, st.kills[i].weapon, vc, st.kills[i].victim);
     }
 
+    static int s_lastLoggedDlgSeq = -1;
     SampDlDialog dlg;
     int dlgActive = (!st.isDownloading) && SampDlPollDialog(&dlg);
     char dlgBuf[5120];
-    if (dlgActive)
+    if (dlgActive) {
+        if (dlg.seq != s_lastLoggedDlgSeq) {
+            s_lastLoggedDlgSeq = dlg.seq;
+            fprintf(stderr, "samp-bridge: exposing dialog seq=%d id=%d style=%d caption=%s\n",
+                    dlg.seq, dlg.dialogId, dlg.style, dlg.caption);
+        }
         snprintf(dlgBuf, sizeof(dlgBuf), "%d\n%d\n%d\n%s\n%s\n%s\n%s",
                  dlg.seq, dlg.dialogId, dlg.style, dlg.caption, dlg.button1, dlg.button2, dlg.info);
-    else
+    } else {
         dlgBuf[0] = '\0';
+    }
 
     SampDlDownloadTask task;
     int hasTask = SampDlPollDownloadTask(&task);
@@ -1086,9 +1094,20 @@ extern "C" void PortSampInitialise(void)
     memset(s_objects, 0, sizeof(s_objects));
     memset(s_pickups, 0, sizeof(s_pickups));
 
-    mkdir(".samp_cache", 0770);
-    mkdir(".samp_cache/models", 0770);
-    SampDlSetCacheDir(".samp_cache/models");
+    char cacheRoot[512];
+    char modelsDir[540];
+    char cwdBuf[460];
+    if (getcwd(cwdBuf, sizeof(cwdBuf))) {
+        snprintf(cacheRoot, sizeof(cacheRoot), "%s/.samp_cache", cwdBuf);
+        snprintf(modelsDir, sizeof(modelsDir), "%s/.samp_cache/models", cwdBuf);
+    } else {
+        snprintf(cacheRoot, sizeof(cacheRoot), ".samp_cache");
+        snprintf(modelsDir, sizeof(modelsDir), ".samp_cache/models");
+    }
+    mkdir(cacheRoot, 0770);
+    mkdir(modelsDir, 0770);
+    SampDlSetCacheDir(modelsDir);
+    fprintf(stderr, "samp-bridge: model cache dir = %s\n", modelsDir);
 
     if (SampArchiveLoad("samp.saa"))
         SampArchiveExtractFile("script.img", ".samp_cache/script.img");
