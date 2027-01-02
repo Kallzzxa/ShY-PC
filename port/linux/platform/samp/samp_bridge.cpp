@@ -44,6 +44,7 @@
 #include "Peds/population.h"
 #include "Renderer/Draw.h"
 #include "Renderer/Sprite.h"
+#include "Renderer/sprite2d.h"
 #include "Renderer/Streaming.h"
 #include "Renderer/specialfx.h"
 #include "Renderer/weather.h"
@@ -1373,6 +1374,362 @@ static void UpdateProjectedOverlays(CPlayerPed *localPed)
     pthread_mutex_unlock(&s_uiLock);
 }
 
+// ---- Textdraw sprites (font 4) and model previews (font 5) ----
+// SA-MP PC draws a font 4 textdraw as the texture named "txd:texture" from the
+// game data (models/txd/<txd>.txd, plus the loose dictionaries in models/),
+// tinted by the letter colour, sized by TextDrawTextSize; a font 5 textdraw
+// is a render of its preview model over the background colour. We do the same
+// natively: sprite textures load through CTxdStore and are cached, previews
+// render once into a camera texture (again when model/rotation/zoom/colours
+// change), and both draw in Render2dStuff through PortSampDraw2D(). The Java
+// overlay only draws its tinted-box fallback while the nativeReady field of a
+// textdraw line is 0.
+static SampDlTextDraw s_tdSnapshot[SAMP_DL_MAX_TEXTDRAWS];
+static int s_tdSnapshotCount = 0;
+static unsigned s_tdFrame = 0;
+
+static int TdNameValid(const char *s, int len)
+{
+    if (len <= 0 || len > 48)
+        return 0;
+    for (int i = 0; i < len; i++) {
+        char c = s[i];
+        int ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                 (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.';
+        if (!ok)
+            return 0;
+        if (c == '.' && i + 1 < len && s[i + 1] == '.')
+            return 0; // never let a server string walk the file system
+    }
+    return s[0] != '.';
+}
+
+// "txd:texture" (any case, stray spaces) -> lower-case txd / texture names.
+static int ParseTdSpriteName(const char *text, char *txd, char *tex)
+{
+    const char *colon = strchr(text, ':');
+    if (!colon)
+        return 0;
+    const char *b = text;
+    while (*b == ' ')
+        b++;
+    const char *e = colon;
+    while (e > b && e[-1] == ' ')
+        e--;
+    int txdLen = (int)(e - b);
+    const char *tb = colon + 1;
+    while (*tb == ' ')
+        tb++;
+    const char *te = tb + strlen(tb);
+    while (te > tb && te[-1] == ' ')
+        te--;
+    int texLen = (int)(te - tb);
+    if (!TdNameValid(b, txdLen) || !TdNameValid(tb, texLen))
+        return 0;
+    for (int i = 0; i < txdLen; i++) {
+        char c = b[i];
+        txd[i] = (c >= 'A' && c <= 'Z') ? (char)(c - 'A' + 'a') : c;
+    }
+    txd[txdLen] = '\0';
+    for (int i = 0; i < texLen; i++) {
+        char c = tb[i];
+        tex[i] = (c >= 'A' && c <= 'Z') ? (char)(c - 'A' + 'a') : c;
+    }
+    tex[texLen] = '\0';
+    return 1;
+}
+
+#define SAMP_TD_SPRITE_CACHE 128
+enum { TD_SPRITE_EMPTY = 0, TD_SPRITE_READY = 1, TD_SPRITE_FAILED = 2, TD_SPRITE_WAITING = 3 };
+struct TdSpriteEntry {
+    char key[104]; // "txd:texture", lower case
+    char txd[52];
+    char tex[52];
+    int state;
+    int streamSlot; // CTxdStore slot being streamed in, while WAITING
+    unsigned lastUse;
+    unsigned waitSince;
+    CSprite2d sprite;
+};
+static TdSpriteEntry s_tdSprites[SAMP_TD_SPRITE_CACHE];
+
+// Dictionaries we loaded ourselves, kept for the session (bounded, AddRef'd so
+// streaming never frees them under a cached sprite).
+#define SAMP_TD_TXD_CACHE 64
+struct TdTxdEntry {
+    char name[52];
+    int slot;
+};
+static TdTxdEntry s_tdTxds[SAMP_TD_TXD_CACHE];
+static int s_tdTxdCount = 0;
+
+static int TdTxdSlotCached(const char *txd)
+{
+    for (int i = 0; i < s_tdTxdCount; i++)
+        if (strcmp(s_tdTxds[i].name, txd) == 0)
+            return s_tdTxds[i].slot;
+    return -1;
+}
+
+static void TdTxdSlotRemember(const char *txd, int slot)
+{
+    if (s_tdTxdCount >= SAMP_TD_TXD_CACHE || TdTxdSlotCached(txd) >= 0)
+        return;
+    snprintf(s_tdTxds[s_tdTxdCount].name, sizeof(s_tdTxds[0].name), "%s", txd);
+    s_tdTxds[s_tdTxdCount].slot = slot;
+    s_tdTxdCount++;
+}
+
+// A loose .txd from the game folder, the way SA-MP PC finds sprite
+// dictionaries. CTxdStore::LoadTxd(index, path) retries the open forever, so
+// the file must be proven to exist first (fopen here resolves the game's
+// Windows paths, backslashes and case included).
+static int LoadTdTxdFile(const char *txd, char *usedPath, int usedPathSize)
+{
+    static const char *dirs[] = { "MODELS\\TXD\\", "MODELS\\", "MODELS\\GENERIC\\", "SAMP\\", "" };
+    for (int d = 0; d < 5; d++) {
+        char path[160];
+        snprintf(path, sizeof(path), "%s%s.TXD", dirs[d], txd);
+        FILE *f = fopen(path, "rb");
+        if (!f)
+            continue;
+        fclose(f);
+        char slotName[64];
+        snprintf(slotName, sizeof(slotName), "samp_td_%s", txd);
+        int32 slot = CTxdStore::FindTxdSlot(slotName);
+        if (slot == -1)
+            slot = CTxdStore::AddTxdSlot(slotName);
+        if (slot == -1)
+            return -1;
+        if (!CTxdStore::GetTxd(slot) && !CTxdStore::LoadTxd(slot, path))
+            return -1;
+        if (!CTxdStore::GetTxd(slot))
+            return -1;
+        CTxdStore::AddRef(slot);
+        snprintf(usedPath, usedPathSize, "%s", path);
+        return slot;
+    }
+    return -1;
+}
+
+static int TdSpriteFinish(TdSpriteEntry *e, int slot, const char *how)
+{
+    CTxdStore::PushCurrentTxd();
+    CTxdStore::SetCurrentTxd(slot);
+    e->sprite.SetTexture(e->tex);
+    CTxdStore::PopCurrentTxd();
+    if (!e->sprite.mpTexture) {
+        e->state = TD_SPRITE_FAILED;
+        fprintf(stderr, "samp-td: sprite %s: texture not in dictionary (%s)\n", e->key, how);
+        return 0;
+    }
+    e->sprite.SetAddressing(rwTEXTUREADDRESSCLAMP);
+    e->state = TD_SPRITE_READY;
+    fprintf(stderr, "samp-td: sprite %s ready (%s)\n", e->key, how);
+    return 1;
+}
+
+// Resolve (loading if needed) the sprite for a font 4 textdraw. Returns the
+// cache entry, or NULL when the string is not a sprite name at all. didWork
+// is set when a dictionary was loaded or a stream was started, so the caller
+// can budget first-frame hitches.
+static TdSpriteEntry *ResolveTdSprite(const char *text, int *didWork)
+{
+    char txd[52], tex[52];
+    if (!ParseTdSpriteName(text, txd, tex))
+        return NULL;
+    char key[104];
+    snprintf(key, sizeof(key), "%s:%s", txd, tex);
+
+    TdSpriteEntry *entry = NULL;
+    TdSpriteEntry *lru = NULL;
+    for (int i = 0; i < SAMP_TD_SPRITE_CACHE; i++) {
+        TdSpriteEntry *e = &s_tdSprites[i];
+        if (e->state != TD_SPRITE_EMPTY && strcmp(e->key, key) == 0) {
+            entry = e;
+            break;
+        }
+        if (!lru || e->lastUse < lru->lastUse)
+            lru = e;
+    }
+    if (!entry) {
+        entry = lru;
+        entry->sprite.Delete();
+        memset(entry->key, 0, sizeof(entry->key));
+        snprintf(entry->key, sizeof(entry->key), "%s", key);
+        snprintf(entry->txd, sizeof(entry->txd), "%s", txd);
+        snprintf(entry->tex, sizeof(entry->tex), "%s", tex);
+        entry->state = TD_SPRITE_WAITING;
+        entry->streamSlot = -1;
+        entry->waitSince = s_tdFrame;
+
+        int slot = TdTxdSlotCached(txd);
+        if (slot >= 0 && CTxdStore::GetTxd(slot)) {
+            TdSpriteFinish(entry, slot, "cached dictionary");
+        } else {
+            char usedPath[160];
+            slot = LoadTdTxdFile(txd, usedPath, sizeof(usedPath));
+            if (didWork)
+                *didWork = 1;
+            if (slot >= 0) {
+                TdTxdSlotRemember(txd, slot);
+                TdSpriteFinish(entry, slot, usedPath);
+            } else {
+                // Not a loose file: it may live in an .img (a model dictionary
+                // of the same name). Stream that slot in and finish later.
+                int32 streamSlot = CTxdStore::FindTxdSlot(txd);
+                if (streamSlot >= 0 && CTxdStore::GetTxd(streamSlot)) {
+                    CTxdStore::AddRef(streamSlot);
+                    TdTxdSlotRemember(txd, streamSlot);
+                    TdSpriteFinish(entry, streamSlot, "streamed dictionary");
+                } else if (streamSlot >= 0) {
+                    entry->streamSlot = streamSlot;
+                    CStreaming::RequestModel(streamSlot + RESOURCE_ID_TXD, STRFLAG_FORCE_LOAD);
+                    fprintf(stderr, "samp-td: sprite %s: streaming dictionary slot %d\n",
+                            entry->key, streamSlot);
+                } else {
+                    entry->state = TD_SPRITE_FAILED;
+                    fprintf(stderr, "samp-td: sprite %s: no %s.txd in game data\n",
+                            entry->key, txd);
+                }
+            }
+        }
+    } else if (entry->state == TD_SPRITE_WAITING && entry->streamSlot >= 0) {
+        if (CTxdStore::GetTxd(entry->streamSlot)) {
+            CTxdStore::AddRef(entry->streamSlot);
+            TdTxdSlotRemember(entry->txd, entry->streamSlot);
+            TdSpriteFinish(entry, entry->streamSlot, "streamed dictionary");
+            entry->streamSlot = -1;
+            if (didWork)
+                *didWork = 1;
+        } else if (s_tdFrame - entry->waitSince > 900) {
+            entry->state = TD_SPRITE_FAILED;
+            fprintf(stderr, "samp-td: sprite %s: dictionary never streamed in\n", entry->key);
+        } else if ((s_tdFrame & 63) == 0) {
+            CStreaming::RequestModel(entry->streamSlot + RESOURCE_ID_TXD, STRFLAG_FORCE_LOAD);
+        }
+    }
+    entry->lastUse = s_tdFrame;
+    return entry;
+}
+
+static TdSpriteEntry *FindTdSpriteAny(const char *text)
+{
+    char txd[52], tex[52];
+    if (!ParseTdSpriteName(text, txd, tex))
+        return NULL;
+    char key[104];
+    snprintf(key, sizeof(key), "%s:%s", txd, tex);
+    for (int i = 0; i < SAMP_TD_SPRITE_CACHE; i++) {
+        TdSpriteEntry *e = &s_tdSprites[i];
+        if (e->state != TD_SPRITE_EMPTY && strcmp(e->key, key) == 0)
+            return e;
+    }
+    return NULL;
+}
+
+static TdSpriteEntry *FindTdSprite(const char *text)
+{
+    char txd[52], tex[52];
+    if (!ParseTdSpriteName(text, txd, tex))
+        return NULL;
+    char key[104];
+    snprintf(key, sizeof(key), "%s:%s", txd, tex);
+    for (int i = 0; i < SAMP_TD_SPRITE_CACHE; i++) {
+        TdSpriteEntry *e = &s_tdSprites[i];
+        if (e->state == TD_SPRITE_READY && strcmp(e->key, key) == 0)
+            return e;
+    }
+    return NULL;
+}
+
+// Textdraw rect in screen pixels: position on the 640x480 canvas, size from
+// TextDrawTextSize (lineWidth x lineHeight), alignment flags like the Java
+// overlay (4 = centre, 8 = right).
+static int TdRectPx(const SampDlTextDraw &td, float sw, float sh,
+                    float *outX, float *outY, float *outW, float *outH)
+{
+    float w = td.lineWidth / 640.0f * sw;
+    float h = td.lineHeight / 480.0f * sh;
+    if (w <= 1.0f || h <= 1.0f)
+        return 0;
+    float x = td.x / 640.0f * sw;
+    float y = td.y / 480.0f * sh;
+    if (td.flags & 4)
+        x -= w * 0.5f;
+    else if (td.flags & 8)
+        x -= w;
+    *outX = x;
+    *outY = y;
+    *outW = w;
+    *outH = h;
+    return 1;
+}
+
+static CRGBA TdColour(uint32_t rgba)
+{
+    unsigned int a = rgba & 0xFFu;
+    if (a == 0)
+        a = 255; // servers that never set alpha mean opaque, as in the overlay
+    return CRGBA((UInt8)(rgba >> 24), (UInt8)(rgba >> 16), (UInt8)(rgba >> 8), (UInt8)a);
+}
+
+// Load/render whatever font 4/5 textdraws need, a few per tick so a screen
+// full of new sprites or previews does not hitch one frame.
+static void SyncTextDrawNative(SampDlTextDraw *tds, int count)
+{
+    s_tdFrame++;
+    int budget = 8;
+    for (int i = 0; i < count; i++) {
+        if (tds[i].style != 4)
+            continue;
+        if (!FindTdSpriteAny(tds[i].text) && budget <= 0)
+            continue; // first loads are budgeted; cached sprites are free
+        int didWork = 0;
+        ResolveTdSprite(tds[i].text, &didWork);
+        if (didWork)
+            budget--;
+    }
+}
+
+static int TdNativeReady(const SampDlTextDraw &td)
+{
+    if (td.style == 4)
+        return FindTdSprite(td.text) != NULL;
+    return 0;
+}
+
+// Drawn from Render2dStuff (Main.cpp), above the HUD, under the fade/menu.
+extern "C" void PortSampDraw2D(void)
+{
+    if (!s_sampEnabled || s_tdSnapshotCount <= 0)
+        return;
+    float sw = (float)RsGlobal.screenWidth;
+    float sh = (float)RsGlobal.screenHeight;
+    if (sw <= 0.0f || sh <= 0.0f)
+        return;
+    RwRenderStateSet(rwRENDERSTATEZTESTENABLE, (void *)FALSE);
+    RwRenderStateSet(rwRENDERSTATEZWRITEENABLE, (void *)FALSE);
+    RwRenderStateSet(rwRENDERSTATEVERTEXALPHAENABLE, (void *)TRUE);
+    RwRenderStateSet(rwRENDERSTATESRCBLEND, (void *)rwBLENDSRCALPHA);
+    RwRenderStateSet(rwRENDERSTATEDESTBLEND, (void *)rwBLENDINVSRCALPHA);
+    RwRenderStateSet(rwRENDERSTATEFOGENABLE, (void *)FALSE);
+    RwRenderStateSet(rwRENDERSTATECULLMODE, (void *)rwCULLMODECULLNONE);
+    for (int i = 0; i < s_tdSnapshotCount; i++) {
+        const SampDlTextDraw &td = s_tdSnapshot[i];
+        if (td.style != 4)
+            continue;
+        TdSpriteEntry *e = FindTdSprite(td.text);
+        if (!e)
+            continue;
+        float x, y, w, h;
+        if (!TdRectPx(td, sw, sh, &x, &y, &w, &h))
+            continue;
+        e->sprite.Draw(CRect(x, y, x + w, y + h), TdColour(td.letterColor));
+    }
+    RwRenderStateSet(rwRENDERSTATETEXTURERASTER, (void *)NULL);
+}
+
 static void UpdateUiBuffers(const SampDlState &st)
 {
     char hud[512];
@@ -1433,9 +1790,11 @@ static void UpdateUiBuffers(const SampDlState &st)
                        scores[i].playerId, rgb, scores[i].name, scores[i].score, scores[i].ping);
     }
 
-    static SampDlTextDraw tds[SAMP_DL_MAX_TEXTDRAWS];
+    SampDlTextDraw *tds = s_tdSnapshot;
     int tdCount = 0;
     SampDlPollTextDraws(tds, SAMP_DL_MAX_TEXTDRAWS, &tdCount);
+    s_tdSnapshotCount = tdCount;
+    SyncTextDrawNative(tds, tdCount);
     static char tdBuf[262144];
     int tn = 0; tdBuf[0] = '\0';
     for (int i = 0; i < tdCount && tn < (int)sizeof(tdBuf) - 256; i++) {
@@ -1450,12 +1809,18 @@ static void UpdateUiBuffers(const SampDlState &st)
             boxAlpha = tds[i].letterColor & 0xFFu;
             if (boxAlpha == 0) boxAlpha = 255;
         }
+        // Trailing fields: nativeReady (font 4/5 drawn natively, Java skips
+        // its fallback), background colour (font 5 backdrop), letter alpha.
+        unsigned int bgRgb = (tds[i].bgColor >> 8) & 0xFFFFFFu;
+        unsigned int bgAlpha = tds[i].bgColor & 0xFFu;
+        unsigned int letterAlpha = tds[i].letterColor & 0xFFu;
         tn += snprintf(tdBuf + tn, sizeof(tdBuf) - tn,
-                       "%.2f\t%.2f\t%06X\t%.2f\t%s\t%d\t%d\t%.2f\t%.2f\t%06X\t%u\t%d\t%d\t%d\n",
+                       "%.2f\t%.2f\t%06X\t%.2f\t%s\t%d\t%d\t%.2f\t%.2f\t%06X\t%u\t%d\t%d\t%d\t%d\t%06X\t%u\t%u\n",
                        tds[i].x / 640.0f, tds[i].y / 480.0f, rgb, tds[i].letterH, single,
                        (int)tds[i].style, (int)tds[i].flags,
                        tds[i].lineWidth / 640.0f, tds[i].lineHeight / 480.0f,
-                       boxRgb, boxAlpha, tds[i].id, (int)tds[i].selectable, tds[i].modelId);
+                       boxRgb, boxAlpha, tds[i].id, (int)tds[i].selectable, tds[i].modelId,
+                       TdNativeReady(tds[i]), bgRgb, bgAlpha, letterAlpha);
     }
 
     char gtBuf[320];

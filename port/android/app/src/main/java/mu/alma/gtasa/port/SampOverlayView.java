@@ -195,8 +195,44 @@ final class SampOverlayView extends View {
                     float lhh = c.length > 8 ? Float.parseFloat(c[8]) * h : 0f;
                     int boxCol = c.length > 9 ? Integer.parseInt(c[9], 16) : 0;
                     int boxAlpha = c.length > 10 ? Integer.parseInt(c[10]) : 0;
+                    int modelId = c.length > 13 ? Integer.parseInt(c[13]) : 0;
+                    // Native side draws font 4 sprites (real TXD texture) and
+                    // font 5 model previews itself; nativeReady says it has
+                    // this one, so the fallbacks below stay out of the way.
+                    boolean nativeReady = c.length > 14 && Integer.parseInt(c[14]) != 0;
+                    int bgCol = c.length > 15 ? Integer.parseInt(c[15], 16) : 0;
+                    int bgAlpha = c.length > 16 ? Integer.parseInt(c[16]) : 0;
+                    int letterAlpha = c.length > 17 ? Integer.parseInt(c[17]) : 255;
+                    if (letterAlpha > 0 && letterAlpha < 255)
+                        col = (letterAlpha << 24) | (col & 0xFFFFFF);
+                    if ((style == 4 || style == 5) && nativeReady) continue;
+                    if (style == 5) {
+                        // Preview not rendered natively (yet): background rect
+                        // in the preview backdrop colour + the model id, so the
+                        // slot is visible and clickable instead of blank.
+                        if (lw > 1f && lhh > 1f) {
+                            float bx = tx, by = ty;
+                            if ((flags & 4) != 0) bx = tx - lw / 2f;
+                            else if ((flags & 8) != 0) bx = tx - lw;
+                            int a = bgAlpha == 0 ? 255 : bgAlpha;
+                            panelPaint.setColor((a << 24) | bgCol);
+                            canvas.drawRect(bx, by, bx + lw, by + lhh, panelPaint);
+                            panelPaint.setColor(0xD8050608);
+                            float sz = Math.max(8f * d, Math.min(13f * d, lhh * 0.32f));
+                            textPaint.setTextSize(sz);
+                            outlinePaint.setTextSize(sz);
+                            textPaint.setTextAlign(Paint.Align.CENTER);
+                            outlinePaint.setTextAlign(Paint.Align.CENTER);
+                            drawOutlinedText(canvas, String.valueOf(modelId),
+                                    bx + lw / 2f, by + lhh / 2f + sz * 0.35f, col, out);
+                            textPaint.setTextAlign(Paint.Align.LEFT);
+                            outlinePaint.setTextAlign(Paint.Align.LEFT);
+                        }
+                        continue;
+                    }
                     // Box / sprite textdraws: SA-MP draws a filled rect sized by
-                    // lineWidth x lineHeight (style 4 = sprite "txd:name" in text).
+                    // lineWidth x lineHeight (style 4 = sprite "txd:name" in text,
+                    // tinted box here only until the real texture loads).
                     boolean useBox = (flags & 1) != 0 || style == 4;
                     if (useBox && lw > 1f && lhh > 1f) {
                         float bx = tx, by = ty;

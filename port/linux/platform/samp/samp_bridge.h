@@ -8,6 +8,7 @@ extern "C" {
 void PortSampInitialise(void);
 void PortSampStartConnect(void);
 void PortSampTick(void);
+void PortSampDraw2D(void); // font 4/5 textdraws, from Render2dStuff
 int PortSampIsActive(void);
 void PortSampChat(const char *text);
 void PortSampSpawnNow(void);

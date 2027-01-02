@@ -20,6 +20,9 @@
 #include "../Renderer/Sprite.h"
 #include "../Renderer/sprite2d.h"
 #include "../RwStuff/setup.h"
+#if defined(GTA_PORT)
+extern "C" void PortSampDraw2D(void); // port/linux/platform/samp/samp_bridge.cpp (SA-MP font 4/5 textdraws)
+#endif
 #include "../skeleton/skeleton.h"
 #include "../Control/replay.h"
 #include "../FrontEnd/loadingscreen.h"
@@ -796,6 +799,11 @@ void Render2dStuff()
     CDarkel::DrawMessages();
     CGarages::PrintMessages();
     RenderFontBuffer();
+#if defined(GTA_PORT)
+    // SA-MP sprite (font 4) and model-preview (font 5) textdraws, above the
+    // HUD like the PC client; no-op unless SA-MP mode is on.
+    PortSampDraw2D();
+#endif
 }
 
 void drawMenu()
