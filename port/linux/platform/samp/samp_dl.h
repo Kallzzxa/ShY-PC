@@ -10,9 +10,9 @@ extern "C" {
 #define SAMP_DL_CHAT_LINE_LEN 256
 #define SAMP_DL_HOST_LEN 128
 #define SAMP_DL_STATUS_LEN 160
-#define SAMP_DL_MAX_REMOTE_PLAYERS 64
-#define SAMP_DL_MAX_REMOTE_VEHICLES 128
-#define SAMP_DL_MAX_SCOREBOARD_PLAYERS 64
+#define SAMP_DL_MAX_REMOTE_PLAYERS 128
+#define SAMP_DL_MAX_REMOTE_VEHICLES 256
+#define SAMP_DL_MAX_SCOREBOARD_PLAYERS 1004
 #define SAMP_DL_MAX_OBJECTS 1000
 #define SAMP_DL_MAX_LABELS 256
 #define SAMP_DL_MAX_TEXTDRAWS 256
@@ -49,6 +49,13 @@ typedef struct SampDlRemotePlayer {
     int inVehicleId;   // -1 = on foot
     int seatId;        // 0 = driver, 1+ = passenger
     int dirtyPos;
+    uint16_t keys;
+    int animSeq;
+    char animLib[20];
+    char animName[28];
+    float animDelta;
+    int animLoop;
+    int clearAnimSeq;
     char name[SAMP_DL_NAME_LEN];
     char bubble[148];
     uint32_t bubbleColor;
@@ -75,6 +82,8 @@ typedef struct SampDlObject {
     int model;
     float pos[3];
     float rotDeg[3];
+    float drawDist;
+    int noCameraCol;
     int moving;
     float moveTarget[3];
     float moveRotDeg[3];
@@ -133,10 +142,15 @@ typedef struct SampDlTextDraw {
     int id;
     float x, y;
     float letterW, letterH;
+    float lineW, lineH;
     uint32_t letterColor;
     uint32_t boxColor;
+    uint32_t bgColor;
+    uint8_t shadow;
+    uint8_t outline;
     uint8_t flags;
     uint8_t style;
+    int16_t modelId;
     char text[256];
 } SampDlTextDraw;
 
@@ -182,6 +196,7 @@ typedef struct SampDlState {
     int playerCount;
     int ping;
     int showNameTags;
+    int useCJWalk;
     float nameTagDrawDist;
     char hostName[SAMP_DL_HOST_LEN];
     char statusText[SAMP_DL_STATUS_LEN];
@@ -245,6 +260,12 @@ typedef struct SampDlState {
     int putVehicleId;
     int putVehicleSeat;
     int applyRemoveVehicle;
+    int applyVel;
+    float setVel[3];
+    int applySpecialAction;
+    int setSpecialAction;
+    int applyWanted;
+    int setWanted;
 
     int modelsTotal;
     int modelsDone;

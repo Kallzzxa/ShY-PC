@@ -28,6 +28,7 @@ final class SampOverlayView extends View {
     private final Paint barBorderPaint = new Paint();
     private final Paint barBgPaint = new Paint();
     private final Paint barFillPaint = new Paint();
+    private final Paint tdBoxPaint = new Paint();
     private final Paint panelPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint borderPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final RectF rect = new RectF();
@@ -139,26 +140,83 @@ final class SampOverlayView extends View {
             }
         }
 
-        // 2. 2D TextDraws (scaled from SA-MP 640x480)
+        // 2. 2D TextDraws (11-column format, exact ABGR->ARGB colors, boxes, alignment, ~r~/~g~/~b~/~n~ tags)
         if (!textDrawRaw.isEmpty()) {
-            textPaint.setTextAlign(Paint.Align.LEFT);
-            outlinePaint.setTextAlign(Paint.Align.LEFT);
             String[] lines = textDrawRaw.split("\n");
             for (String line : lines) {
                 if (line.isEmpty()) continue;
-                String[] c = line.split("\t", 5);
-                if (c.length < 5) continue;
+                String[] c = line.split("\t", 11);
+                if (c.length < 11) continue;
                 try {
                     float tx = Float.parseFloat(c[0]) * w;
                     float ty = Float.parseFloat(c[1]) * h;
-                    int col = 0xFF000000 | Integer.parseInt(c[2], 16);
-                    float lh = Float.parseFloat(c[3]);
-                    String txt = stripSampCodes(c[4]);
-                    if (txt.isEmpty()) continue;
-                    float sz = Math.max(9f * d, Math.min(24f * d, lh * 9f * d));
+                    int col = parseArgbHex(c[2], 0xFFE1E1E1);
+                    float lw = Float.parseFloat(c[3]) * w;
+                    float lhBox = Float.parseFloat(c[4]) * h;
+                    int boxCol = parseArgbHex(c[5], 0x80000000);
+                    int flags = Integer.parseInt(c[6]);
+                    int style = Integer.parseInt(c[7]);
+                    float letterH = Float.parseFloat(c[8]);
+                    int tdOutline = Integer.parseInt(c[9]);
+                    String rawTxt = c[10];
+
+                    boolean useBox = (flags & 0x01) != 0;
+                    boolean alignRight = (flags & 0x04) != 0;
+                    boolean alignCenter = (flags & 0x08) != 0;
+
+                    if (style == 4) {
+                        // Sprite TextDraw: lineW/lineH are width & height from (tx, ty)
+                        float sw = Math.max(2f, lw);
+                        float sh = Math.max(2f, lhBox);
+                        tdBoxPaint.setColor((boxCol & 0xFF000000) != 0 ? boxCol : (col & 0x88FFFFFF));
+                        canvas.drawRect(tx, ty, tx + sw, ty + sh, tdBoxPaint);
+                        continue;
+                    }
+
+                    if (rawTxt.isEmpty()) continue;
+                    float sz = Math.max(8f * d, Math.min(26f * d, letterH * 8.5f * d));
                     textPaint.setTextSize(sz);
                     outlinePaint.setTextSize(sz);
-                    drawOutlinedText(canvas, txt, tx, ty + sz, col, out);
+                    float tdOut = tdOutline > 0 ? Math.max(1f, Math.min(2.5f * d, tdOutline * 0.8f * d)) : out;
+
+                    String[] rows = rawTxt.replace("~N~", "~n~").split("~n~", -1);
+                    float lineStep = sz * 1.18f;
+                    float maxRowW = 0f;
+                    for (String r : rows) {
+                        float rw = textPaint.measureText(stripSampCodes(r));
+                        if (rw > maxRowW) maxRowW = rw;
+                    }
+                    float totalH = rows.length * lineStep;
+
+                    if (useBox && (boxCol >>> 24) > 0) {
+                        float padX = 4f * d;
+                        float padY = 2f * d;
+                        float bLeft, bRight;
+                        if (alignCenter) {
+                            float bw = lhBox > 4f ? lhBox : (maxRowW + padX * 2f);
+                            bLeft = tx - bw * 0.5f;
+                            bRight = tx + bw * 0.5f;
+                        } else if (alignRight) {
+                            bRight = tx + padX;
+                            bLeft = Math.min(tx - maxRowW - padX, lw > 0f ? lw : (tx - maxRowW - padX));
+                        } else {
+                            bLeft = tx - padX;
+                            bRight = Math.max(tx + maxRowW + padX, lw > tx ? lw : (tx + maxRowW + padX));
+                        }
+                        tdBoxPaint.setColor(boxCol);
+                        canvas.drawRect(bLeft, ty - padY, bRight, ty + totalH + padY, tdBoxPaint);
+                    }
+
+                    Paint.Align align = alignCenter ? Paint.Align.CENTER
+                            : (alignRight ? Paint.Align.RIGHT : Paint.Align.LEFT);
+                    textPaint.setTextAlign(align);
+                    outlinePaint.setTextAlign(align);
+
+                    float curY = ty + sz;
+                    for (String r : rows) {
+                        drawGameTextColoredLine(canvas, r, tx, curY, col, tdOut, align);
+                        curY += lineStep;
+                    }
                 } catch (NumberFormatException ignored) {
                 }
             }
@@ -355,6 +413,76 @@ final class SampOverlayView extends View {
             case 200: case 201: return "N";
             default: return "J";
         }
+    }
+
+    private static int parseArgbHex(String hex, int fallback) {
+        try {
+            return (int) Long.parseLong(hex, 16);
+        } catch (NumberFormatException e) {
+            return fallback;
+        }
+    }
+
+    private void drawGameTextColoredLine(Canvas canvas, String raw, float x, float y,
+                                         int defaultColor, float off, Paint.Align align) {
+        // Quick path when no color tags exist
+        if (raw.indexOf('~') < 0 && raw.indexOf('{') < 0) {
+            drawOutlinedText(canvas, raw, x, y, defaultColor, off);
+            return;
+        }
+        String clean = stripSampCodes(raw);
+        if (clean.isEmpty()) return;
+        float totalW = textPaint.measureText(clean);
+        float drawX = (align == Paint.Align.CENTER) ? (x - totalW * 0.5f)
+                : (align == Paint.Align.RIGHT ? (x - totalW) : x);
+        textPaint.setTextAlign(Paint.Align.LEFT);
+        outlinePaint.setTextAlign(Paint.Align.LEFT);
+
+        int curCol = defaultColor;
+        int i = 0, len = raw.length();
+        StringBuilder seg = new StringBuilder();
+        while (i < len) {
+            char ch = raw.charAt(i);
+            if (ch == '~' && i + 2 < len && raw.charAt(i + 2) == '~') {
+                if (seg.length() > 0) {
+                    String s = seg.toString();
+                    drawOutlinedText(canvas, s, drawX, y, curCol, off);
+                    drawX += textPaint.measureText(s);
+                    seg.setLength(0);
+                }
+                char tag = Character.toLowerCase(raw.charAt(i + 1));
+                switch (tag) {
+                    case 'r': curCol = 0xFFCC2222; break;
+                    case 'g': curCol = 0xFF33AA33; break;
+                    case 'b': curCol = 0xFF3388EE; break;
+                    case 'y': curCol = 0xFFEEDD33; break;
+                    case 'p': curCol = 0xFFBB44DD; break;
+                    case 'l': curCol = 0xFF111111; break;
+                    case 'w': case 's': curCol = 0xFFFFFFFF; break;
+                    default: break;
+                }
+                i += 3;
+                continue;
+            }
+            if (ch == '{' && i + 7 < len && raw.charAt(i + 7) == '}') {
+                if (seg.length() > 0) {
+                    String s = seg.toString();
+                    drawOutlinedText(canvas, s, drawX, y, curCol, off);
+                    drawX += textPaint.measureText(s);
+                    seg.setLength(0);
+                }
+                curCol = 0xFF000000 | (parseArgbHex(raw.substring(i + 1, i + 7), defaultColor & 0xFFFFFF) & 0xFFFFFF);
+                i += 8;
+                continue;
+            }
+            seg.append(ch);
+            i++;
+        }
+        if (seg.length() > 0) {
+            drawOutlinedText(canvas, seg.toString(), drawX, y, curCol, off);
+        }
+        textPaint.setTextAlign(align);
+        outlinePaint.setTextAlign(align);
     }
 
     private static String stripSampCodes(String s) {

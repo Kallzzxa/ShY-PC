@@ -85,6 +85,13 @@ enum {
     RPC_ScrDisplayGametext = 73,
     RPC_ScrAttachCameraToObject = 81,
     RPC_ScrInterpolateCamera = 82,
+    RPC_ClickTextDraw = 83,
+    RPC_ScrSetObjectMaterial = 84,
+    RPC_ScrApplyAnimation = 86,
+    RPC_ScrClearAnimations = 87,
+    RPC_ScrSetPlayerSpecialAction = 88,
+    RPC_ScrSetPlayerVelocity = 90,
+    RPC_ScrSetVehicleVelocity = 91,
     RPC_ScrClientMessage = 93,
     RPC_ScrSetWorldTime = 94,
     RPC_ScrCreatePickup = 95,
@@ -98,12 +105,14 @@ enum {
     RPC_RequestClass = 128,
     RPC_RequestSpawn = 129,
     RPC_ConnectionRejected = 130,
+    RPC_ScrSetPlayerWantedLevel = 133,
     RPC_ScrShowTextDraw = 134,
     RPC_ScrHideTextDrawForPlayer = 135,
     RPC_ScrServerJoin = 137,
     RPC_ScrServerQuit = 138,
     RPC_ScrInitGame = 139,
     RPC_ScrSetGravity = 146,
+    RPC_ScrSetVehicleHealth = 147,
     RPC_ScrSetWeather = 152,
     RPC_ScrSetPlayerSkin = 153,
     RPC_ExitVehicle = 154,
@@ -111,6 +120,8 @@ enum {
     RPC_ScrSetPlayerInterior = 156,
     RPC_ScrSetPlayerCameraPosition = 157,
     RPC_ScrSetPlayerCameraLookAt = 158,
+    RPC_ScrSetVehiclePosition = 159,
+    RPC_ScrSetVehicleZAngle = 160,
     RPC_ScrSetCameraBehindPlayer = 162,
     RPC_ScrWorldPlayerRemove = 163,
     RPC_ScrWorldVehicleAdd = 164,
@@ -651,6 +662,7 @@ static void OnRpcInitGame(RPCParameters *p)
     std::lock_guard<std::mutex> lock(g_lock);
     g_initGameMs = NowMs();
     g_state.playerId = myId;
+    g_state.useCJWalk = bUseCJWalk ? 1 : 0;
     g_state.showNameTags = bShowTags ? 1 : 0;
     g_state.nameTagDrawDist = (std::isfinite(fNameTagDist) && fNameTagDist > 5.0f) ? fNameTagDist : 70.0f;
     g_state.applyWeather = 1;
@@ -1175,14 +1187,126 @@ static void OnRpcWorldVehicleRemove(RPCParameters *p)
     g_vehicles.erase(vid);
 }
 
+static void OnRpcApplyAnimation(RPCParameters *p)
+{
+    RakNet::BitStream bs(p->input, (p->numberOfBitsOfData + 7) / 8, false);
+    uint16_t pid = 0; std::string lib, name;
+    float delta = 4.1f; uint8_t loop = 0, lockX = 0, lockY = 0, freeze = 0; uint32_t timeMs = 0;
+    if (!bs.Read(pid) || !ReadText8(bs, lib, 24) || !ReadText8(bs, name, 32)) return;
+    if (!bs.Read(delta) || !bs.Read(loop) || !bs.Read(lockX) || !bs.Read(lockY) || !bs.Read(freeze) || !bs.Read(timeMs)) return;
+    if (!std::isfinite(delta) || lib.empty() || name.empty()) return;
+    std::lock_guard<std::mutex> lock(g_lock);
+    auto it = g_players.find(pid);
+    if (it != g_players.end()) {
+        SampDlRemotePlayer &rp = it->second.net;
+        std::snprintf(rp.animLib, sizeof(rp.animLib), "%s", lib.c_str());
+        std::snprintf(rp.animName, sizeof(rp.animName), "%s", name.c_str());
+        rp.animDelta = delta;
+        rp.animLoop = loop ? 1 : 0;
+        rp.animSeq++;
+    }
+}
+
+static void OnRpcClearAnimations(RPCParameters *p)
+{
+    RakNet::BitStream bs(p->input, (p->numberOfBitsOfData + 7) / 8, false);
+    uint16_t pid = 0; if (!bs.Read(pid)) return;
+    std::lock_guard<std::mutex> lock(g_lock);
+    auto it = g_players.find(pid);
+    if (it != g_players.end()) {
+        it->second.net.animLib[0] = '\0';
+        it->second.net.animName[0] = '\0';
+        it->second.net.clearAnimSeq++;
+    }
+}
+
+static void OnRpcSetPlayerSpecialAction(RPCParameters *p)
+{
+    RakNet::BitStream bs(p->input, (p->numberOfBitsOfData + 7) / 8, false);
+    uint8_t act = 0; if (!bs.Read(act)) return;
+    std::lock_guard<std::mutex> lock(g_lock);
+    g_state.applySpecialAction = 1;
+    g_state.setSpecialAction = act;
+}
+
+static void OnRpcSetPlayerVelocity(RPCParameters *p)
+{
+    RakNet::BitStream bs(p->input, (p->numberOfBitsOfData + 7) / 8, false);
+    Vec3Packed v = {0};
+    if (!bs.Read(v.x) || !bs.Read(v.y) || !bs.Read(v.z)) return;
+    if (!std::isfinite(v.x) || !std::isfinite(v.y) || !std::isfinite(v.z)) return;
+    std::lock_guard<std::mutex> lock(g_lock);
+    g_state.applyVel = 1;
+    g_state.setVel[0] = v.x; g_state.setVel[1] = v.y; g_state.setVel[2] = v.z;
+}
+
+static void OnRpcSetVehicleVelocity(RPCParameters *p)
+{
+    RakNet::BitStream bs(p->input, (p->numberOfBitsOfData + 7) / 8, false);
+    uint8_t turn = 0; Vec3Packed v = {0};
+    if (!bs.Read(turn) || !bs.Read(v.x) || !bs.Read(v.y) || !bs.Read(v.z)) return;
+    if (!turn && std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z)) {
+        std::lock_guard<std::mutex> lock(g_lock);
+        g_state.applyVel = 1;
+        g_state.setVel[0] = v.x; g_state.setVel[1] = v.y; g_state.setVel[2] = v.z;
+    }
+}
+
+static void OnRpcSetVehiclePos(RPCParameters *p)
+{
+    RakNet::BitStream bs(p->input, (p->numberOfBitsOfData + 7) / 8, false);
+    uint16_t vid = 0; Vec3Packed pos = {0};
+    if (!bs.Read(vid) || !bs.Read(pos.x) || !bs.Read(pos.y) || !bs.Read(pos.z)) return;
+    if (!std::isfinite(pos.x) || !std::isfinite(pos.y) || !std::isfinite(pos.z)) return;
+    std::lock_guard<std::mutex> lock(g_lock);
+    auto it = g_vehicles.find(vid);
+    if (it != g_vehicles.end()) {
+        it->second.pos[0] = pos.x; it->second.pos[1] = pos.y; it->second.pos[2] = pos.z;
+        it->second.dirtyPos = 1;
+    }
+}
+
+static void OnRpcSetVehicleZAngle(RPCParameters *p)
+{
+    RakNet::BitStream bs(p->input, (p->numberOfBitsOfData + 7) / 8, false);
+    uint16_t vid = 0; float ang = 0;
+    if (!bs.Read(vid) || !bs.Read(ang) || !std::isfinite(ang)) return;
+    std::lock_guard<std::mutex> lock(g_lock);
+    auto it = g_vehicles.find(vid);
+    if (it != g_vehicles.end()) {
+        it->second.headingRad = ang * (3.14159265f / 180.0f);
+        it->second.dirtyPos = 1;
+    }
+}
+
+static void OnRpcSetVehicleHealth(RPCParameters *p)
+{
+    RakNet::BitStream bs(p->input, (p->numberOfBitsOfData + 7) / 8, false);
+    uint16_t vid = 0; float hp = 1000.0f;
+    if (!bs.Read(vid) || !bs.Read(hp) || !std::isfinite(hp)) return;
+    std::lock_guard<std::mutex> lock(g_lock);
+    auto it = g_vehicles.find(vid);
+    if (it != g_vehicles.end()) it->second.health = hp;
+}
+
+static void OnRpcSetPlayerWantedLevel(RPCParameters *p)
+{
+    RakNet::BitStream bs(p->input, (p->numberOfBitsOfData + 7) / 8, false);
+    uint8_t lvl = 0; if (!bs.Read(lvl)) return;
+    std::lock_guard<std::mutex> lock(g_lock);
+    g_state.applyWanted = 1; g_state.setWanted = lvl;
+}
+
 static void OnRpcCreateObject(RPCParameters *p)
 {
     RakNet::BitStream bs(p->input, (p->numberOfBitsOfData + 7) / 8, false);
     uint16_t oid = 0; int32_t model = 0; Vec3Packed pos = {0}, rot = {0}; float drawDist = 0;
+    uint8_t noCamCol = 0;
     if (!bs.Read(oid) || !bs.Read(model) ||
         !bs.Read(pos.x) || !bs.Read(pos.y) || !bs.Read(pos.z) ||
         !bs.Read(rot.x) || !bs.Read(rot.y) || !bs.Read(rot.z) ||
         !bs.Read(drawDist)) return;
+    bs.Read(noCamCol);
     // Accept both stock objects (1..19999) AND 0.3.DL custom objects (-1000..-30000)!
     bool validModel = (model > 0 && model < 20000) || (model <= -1000 && model >= -30000);
     if (!validModel || !std::isfinite(pos.x) || !std::isfinite(pos.y) || !std::isfinite(pos.z)) return;
@@ -1192,6 +1316,8 @@ static void OnRpcCreateObject(RPCParameters *p)
     o.active = 1; o.objectId = oid; o.model = model;
     o.pos[0] = pos.x; o.pos[1] = pos.y; o.pos[2] = pos.z;
     o.rotDeg[0] = rot.x; o.rotDeg[1] = rot.y; o.rotDeg[2] = rot.z;
+    o.drawDist = std::isfinite(drawDist) ? drawDist : 0.0f;
+    o.noCameraCol = noCamCol ? 1 : 0;
     o.dirty = 1;
 }
 
@@ -1408,8 +1534,12 @@ static void OnRpcShowTextDraw(RPCParameters *p)
     td.active = 1; td.id = tid;
     td.x = fmt.fX; td.y = fmt.fY;
     td.letterW = fmt.fLetterWidth; td.letterH = fmt.fLetterHeight;
+    td.lineW = fmt.fLineWidth; td.lineH = fmt.fLineHeight;
     td.letterColor = fmt.dwLetterColor; td.boxColor = fmt.dwBoxColor;
+    td.bgColor = fmt.dwBackgroundColor;
+    td.shadow = fmt.byteShadow; td.outline = fmt.byteOutline;
     td.flags = fmt.byteFlags; td.style = fmt.byteStyle;
+    td.modelId = fmt.wModelID;
     std::snprintf(td.text, sizeof(td.text), "%s", CleanText(buf.data()).c_str());
 }
 
@@ -1694,6 +1824,7 @@ static void OnPacketPlayerSync(RakNet::BitStream &bs)
     pl.health = hp; pl.armour = ar;
     pl.weapon = wep & 0x3F;
     pl.specialAction = action;
+    pl.keys = keys;
     pl.inVehicleId = -1;
     pl.seatId = 0;
     pl.dirtyPos = 1;
@@ -1947,6 +2078,15 @@ static void NetThreadMain()
     RegisterRpc(RPC_ScrSetRaceCheckpoint, OnRpcSetRaceCheckpoint);
     RegisterRpc(RPC_ScrDisableRaceCheckpoint, OnRpcDisableRaceCheckpoint);
     RegisterRpc(RPC_ScrRemoveBuildingForPlayer, OnRpcRemoveBuilding);
+    RegisterRpc(RPC_ScrApplyAnimation, OnRpcApplyAnimation);
+    RegisterRpc(RPC_ScrClearAnimations, OnRpcClearAnimations);
+    RegisterRpc(RPC_ScrSetPlayerSpecialAction, OnRpcSetPlayerSpecialAction);
+    RegisterRpc(RPC_ScrSetPlayerVelocity, OnRpcSetPlayerVelocity);
+    RegisterRpc(RPC_ScrSetVehicleVelocity, OnRpcSetVehicleVelocity);
+    RegisterRpc(RPC_ScrSetVehiclePosition, OnRpcSetVehiclePos);
+    RegisterRpc(RPC_ScrSetVehicleZAngle, OnRpcSetVehicleZAngle);
+    RegisterRpc(RPC_ScrSetVehicleHealth, OnRpcSetVehicleHealth);
+    RegisterRpc(RPC_ScrSetPlayerWantedLevel, OnRpcSetPlayerWantedLevel);
     RegisterRpc(RPC_EnterVehicle, OnRpcEnterVehicle);
     RegisterRpc(RPC_ExitVehicle, OnRpcExitVehicle);
     RegisterRpc(RPC_ScrCreate3DTextLabel, OnRpcCreate3DTextLabel);
@@ -2104,6 +2244,7 @@ extern "C" void SampDlPoll(SampDlState *out)
     g_state.applyMoneySet = 0; g_state.applyMoneyDelta = 0; g_state.moneyDelta = 0;
     g_state.applyResetWeapons = 0; g_state.giveWeaponCount = 0;
     g_state.applyArmedWeapon = 0; g_state.applyPutVehicle = 0; g_state.applyRemoveVehicle = 0;
+    g_state.applyVel = 0; g_state.applySpecialAction = 0; g_state.applyWanted = 0;
 }
 
 extern "C" void SampDlPollRemotePlayers(SampDlRemotePlayer *out, int maxCount, int *outCount)

@@ -420,11 +420,12 @@ final class SampUiHelper {
             listOuter.setPadding(p, p, p, p);
 
             FrameLayout listFrame = new FrameLayout(activity);
+            listFrame.setBackgroundColor(0xC8080A0E);
             if (sgListBg != null) {
                 ImageView bgImg = new ImageView(activity);
                 bgImg.setImageBitmap(sgListBg);
                 bgImg.setScaleType(ImageView.ScaleType.FIT_XY);
-                bgImg.setAlpha(0.85f);
+                bgImg.setAlpha(0.45f);
                 listFrame.addView(bgImg, new FrameLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
             }
@@ -487,12 +488,14 @@ final class SampUiHelper {
                         ? (InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD)
                         : InputType.TYPE_CLASS_TEXT);
                 if (sgEditBg != null) {
-                    et.setBackground(new BitmapDrawable(activity.getResources(), sgEditBg));
+                    BitmapDrawable eb = new BitmapDrawable(activity.getResources(), sgEditBg);
+                    eb.setAlpha(185);
+                    et.setBackground(eb);
                 } else {
                     GradientDrawable inBg = new GradientDrawable();
-                    inBg.setColor(0xDD000000);
+                    inBg.setColor(0xDD080A0E);
                     inBg.setCornerRadius(0f);
-                    inBg.setStroke((int) Math.max(1, d), 0xFFAAAAAA);
+                    inBg.setStroke((int) Math.max(1, d), 0xFFB0B0B0);
                     et.setBackground(inBg);
                 }
                 et.setPadding((int) (8 * d), (int) (5 * d), (int) (8 * d), (int) (5 * d));
@@ -827,11 +830,12 @@ final class SampUiHelper {
         listOuter.setPadding(padB, padB, padB, padB);
 
         FrameLayout listFrame = new FrameLayout(activity);
+        listFrame.setBackgroundColor(0xC8080A0E);
         if (sgListBg != null) {
             ImageView bgImg = new ImageView(activity);
             bgImg.setImageBitmap(sgListBg);
             bgImg.setScaleType(ImageView.ScaleType.FIT_XY);
-            bgImg.setAlpha(0.88f);
+            bgImg.setAlpha(0.45f);
             listFrame.addView(bgImg, new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         }

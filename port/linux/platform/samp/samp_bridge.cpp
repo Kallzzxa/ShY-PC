@@ -26,6 +26,7 @@
 #include "Core/Timer.h"
 #include "Core/World.h"
 #include "Core/player.h"
+#include "Core/zones.h"
 #include "FrontEnd/hud.h"
 #include "ModelInfo/AtomicModelInfo.h"
 #include "ModelInfo/ModelInfo.h"
@@ -48,6 +49,7 @@
 #include "RwStuff/TxdStore.h"
 #include "Vehicles/Vehicle.h"
 #include "Weapons/Weapon.h"
+#include "Weapons/WeaponInfo.h"
 #include "skeleton/skeleton.h"
 
 #include <math.h>
@@ -68,6 +70,8 @@ static int s_clearedInitFade = 0;
 static int s_pendingLocalSkin = -1;
 static int s_isDownloading = 0;
 static int s_showNameTags = 1;
+static int s_useCJWalk = 0;
+static int s_mapRevealed = 0;
 static int s_lastCustomModelsVer = -1;
 static int s_scriptCamActive = 0;
 static int s_scriptCamStyle = 2;
@@ -87,13 +91,13 @@ static pthread_mutex_t s_uiLock = PTHREAD_MUTEX_INITIALIZER;
 static char s_hudText[512];
 static char s_chatText[4096];
 static char s_dialogText[5120];
-static char s_scoreboardText[4096];
+static char s_scoreboardText[49152];
 static char s_gameText[320];
-static char s_overlayText[8192];
+static char s_overlayText[16384];
 static char s_dlStatusText[256];
 static char s_dlTaskText[1200];
 static char s_killfeedText[1024];
-static char s_textDrawText[8192];
+static char s_textDrawText[24576];
 
 struct CustomModelSlot {
     int used;
@@ -128,6 +132,13 @@ struct RemotePedSlot {
     float curHeading;
     float targetHeading;
     float animSpeed;
+    uint32_t lastAnimSeq;
+    uint32_t lastClearAnimSeq;
+    int customAnimActive;
+    int customAnimLoop;
+    float customAnimDelta;
+    char customAnimLib[24];
+    char customAnimName[32];
     CPed *ped;
 };
 static RemotePedSlot s_remotePeds[SAMP_DL_MAX_REMOTE_PLAYERS];
@@ -474,7 +485,7 @@ static ServerObjSlot *FindOrAllocObjSlot(int objectId)
 
 static void SyncRemoteVehicles(float dt)
 {
-    SampDlRemoteVehicle list[SAMP_DL_MAX_REMOTE_VEHICLES];
+    static SampDlRemoteVehicle list[SAMP_DL_MAX_REMOTE_VEHICLES];
     int count = 0;
     SampDlPollRemoteVehicles(list, SAMP_DL_MAX_REMOTE_VEHICLES, &count);
 
@@ -529,10 +540,12 @@ static void SyncRemoteVehicles(float dt)
             slot->curPos = slot->targetPos;
             slot->curHeading = slot->targetHeading;
         } else if (!local || local->m_pMyVehicle != slot->veh) {
-            // Velocity dead-reckoning between network packets so vehicles glide smoothly
-            float velMagSq = slot->vel.x * slot->vel.x + slot->vel.y * slot->vel.y + slot->vel.z * slot->vel.z;
-            if (velMagSq > 0.000001f && velMagSq < 4.0f)
-                slot->targetPos = slot->targetPos + slot->vel * (dt * 50.0f);
+            // Velocity dead-reckoning on X/Y only (prevents Z overshoot / floating vehicles)
+            float velMagSq = slot->vel.x * slot->vel.x + slot->vel.y * slot->vel.y;
+            if (velMagSq > 0.000001f && velMagSq < 2.5f) {
+                slot->targetPos.x += slot->vel.x * (dt * 50.0f);
+                slot->targetPos.y += slot->vel.y * (dt * 50.0f);
+            }
             CVector prevVehPos = slot->curPos;
             CVector diff = slot->targetPos - slot->curPos;
             float distSq = diff.x * diff.x + diff.y * diff.y + diff.z * diff.z;
@@ -553,7 +566,7 @@ static void SyncRemoteVehicles(float dt)
             } else {
                 slot->veh->SetHeading(slot->curHeading);
             }
-            slot->veh->SetMoveSpeed(slot->vel.x, slot->vel.y, slot->vel.z);
+            slot->veh->SetMoveSpeed(0.0f, 0.0f, 0.0f);
             slot->veh->m_nHealth = rv.health > 0.0f ? rv.health : 1000.0f;
             slot->veh->UpdateRwMatrix();
             slot->veh->UpdateRwFrame();
@@ -563,7 +576,7 @@ static void SyncRemoteVehicles(float dt)
 
 static void SyncRemotePlayers(float dt)
 {
-    SampDlRemotePlayer list[SAMP_DL_MAX_REMOTE_PLAYERS];
+    static SampDlRemotePlayer list[SAMP_DL_MAX_REMOTE_PLAYERS];
     int count = 0;
     SampDlPollRemotePlayers(list, SAMP_DL_MAX_REMOTE_PLAYERS, &count);
 
@@ -622,6 +635,8 @@ static void SyncRemotePlayers(float dt)
             if (!ped) continue;
             ped->SetCharCreatedBy(MISSION_CHAR);
             ped->GetPedIntelligence()->SetPedDecisionMakerType(CDecisionMakerTypes::PLAYER_DECISION_MAKER);
+            // Disable GTA gravity/physics fighting remote network sync (prevents flying/sinking/double-move)
+            ped->m_nPhysicalFlags.bDoGravity = false;
             ped->m_nPhysicalFlags.bNotDamagedByCollisions = true;
             slot->ped = ped;
             slot->skin = spawnModel;
@@ -663,10 +678,12 @@ static void SyncRemotePlayers(float dt)
             slot->ped->m_pMyVehicle = NULL;
         }
 
-        // Smooth on-foot position interpolation with velocity dead-reckoning (snap if > 15m)
-        float velMagSq = slot->vel.x * slot->vel.x + slot->vel.y * slot->vel.y + slot->vel.z * slot->vel.z;
-        if (velMagSq > 0.000001f && velMagSq < 1.5f)
-            slot->targetPos = slot->targetPos + slot->vel * (dt * 50.0f);
+        // Smooth on-foot position interpolation with X/Y-only dead-reckoning (never extrapolate Z wildly!)
+        float velMagSq = slot->vel.x * slot->vel.x + slot->vel.y * slot->vel.y;
+        if (velMagSq > 0.000001f && velMagSq < 0.8f) {
+            slot->targetPos.x += slot->vel.x * (dt * 50.0f);
+            slot->targetPos.y += slot->vel.y * (dt * 50.0f);
+        }
         CVector diff = slot->targetPos - slot->curPos;
         float distSq = diff.x * diff.x + diff.y * diff.y + diff.z * diff.z;
         CVector prevPos = slot->curPos;
@@ -686,6 +703,7 @@ static void SyncRemotePlayers(float dt)
         float targetSpd = netSpd > visSpd ? netSpd : visSpd;
         slot->animSpeed = slot->animSpeed * 0.7f + targetSpd * 0.3f;
 
+        slot->ped->m_nPhysicalFlags.bDoGravity = false;
         CVector pedDelta = slot->curPos - prevPos;
         if (pedDelta.x * pedDelta.x + pedDelta.y * pedDelta.y + pedDelta.z * pedDelta.z > 0.000004f) {
             CWorld::Remove(slot->ped);
@@ -697,40 +715,106 @@ static void SyncRemotePlayers(float dt)
         }
         slot->ped->m_fCurrentHeading = slot->curHeading;
         slot->ped->m_fDesiredHeading = slot->curHeading;
-        slot->ped->m_vecMoveSpeed = slot->vel;
+        // Keep engine velocity zero so GTA SA does not double-apply movement on top of network interpolation
+        slot->ped->m_vecMoveSpeed = CVector(0.0f, 0.0f, 0.0f);
         slot->ped->m_nHealth = (float)slot->health;
         slot->ped->m_nArmour = (float)slot->armour;
+        slot->ped->m_nPedFlags.bIsDucking = (rp.specialAction == 1 || (rp.keys & 2)) ? true : false;
 
+        // Visual weapon in hand: MUST ensure weapon model is streamed/loaded before GiveWeapon (matches ReSAMP!)
         if (rp.weapon != slot->weapon && rp.weapon >= 0 && rp.weapon < 47) {
-            slot->weapon = rp.weapon;
-            slot->ped->ClearWeapons();
-            if (rp.weapon > 0) {
-                slot->ped->GiveWeapon((eWeaponType)rp.weapon, 9999, true);
-                slot->ped->SetCurrentWeapon((eWeaponType)rp.weapon);
+            if (rp.weapon == 0) {
+                slot->ped->ClearWeapons();
+                slot->weapon = 0;
+            } else {
+                CWeaponInfo *wi = CWeaponInfo::GetWeaponInfo((eWeaponType)rp.weapon, 0);
+                int wModel = wi ? wi->GetModelId() : -1;
+                int wModel2 = wi ? wi->GetModelId2() : -1;
+                int ready1 = (wModel <= 0) || CStreaming::HasModelLoaded(wModel);
+                int ready2 = (wModel2 <= 0) || CStreaming::HasModelLoaded(wModel2);
+                if (!ready1) CStreaming::RequestModel(wModel, STRFLAG_PRIORITY_LOAD | STRFLAG_FORCE_LOAD);
+                if (!ready2) CStreaming::RequestModel(wModel2, STRFLAG_PRIORITY_LOAD | STRFLAG_FORCE_LOAD);
+                if (ready1 && ready2) {
+                    slot->ped->ClearWeapons();
+                    slot->ped->GiveWeapon((eWeaponType)rp.weapon, 9999, false);
+                    slot->ped->SetCurrentWeapon((eWeaponType)rp.weapon);
+                    slot->weapon = rp.weapon;
+                }
             }
         }
 
-        eMoveState animState;
-        AnimationId animId;
-        float rate = 1.0f;
-        if (slot->animSpeed > 5.5f) {
-            animState = PEDMOVE_SPRINT; animId = ANIM_STD_RUNFAST;
-        } else if (slot->animSpeed > 2.2f) {
-            animState = PEDMOVE_RUN; animId = ANIM_STD_RUN;
-        } else if (slot->animSpeed > 0.35f) {
-            animState = PEDMOVE_WALK; animId = ANIM_STD_WALK;
-        } else {
-            animState = PEDMOVE_STILL; animId = ANIM_STD_IDLE;
+        // Apply/Clear custom animation RPCs (RPC_ScrApplyAnimation / RPC_ScrClearAnimations)
+        if (rp.clearAnimSeq != slot->lastClearAnimSeq) {
+            slot->lastClearAnimSeq = rp.clearAnimSeq;
+            slot->customAnimActive = 0;
+            slot->customAnimLib[0] = '\0';
+            slot->customAnimName[0] = '\0';
         }
-        if (animState != PEDMOVE_STILL) {
-            float nom = (animState == PEDMOVE_WALK) ? 1.2f : (animState == PEDMOVE_RUN ? 4.5f : 7.0f);
-            rate = slot->animSpeed / nom;
-            if (rate < 0.6f) rate = 0.6f;
-            if (rate > 1.6f) rate = 1.6f;
+        if (rp.animSeq != slot->lastAnimSeq) {
+            slot->lastAnimSeq = rp.animSeq;
+            if (rp.animLib[0] && rp.animName[0]) {
+                snprintf(slot->customAnimLib, sizeof(slot->customAnimLib), "%s", rp.animLib);
+                snprintf(slot->customAnimName, sizeof(slot->customAnimName), "%s", rp.animName);
+                slot->customAnimDelta = rp.animDelta > 0.1f ? rp.animDelta : 4.1f;
+                slot->customAnimLoop = rp.animLoop;
+                slot->customAnimActive = 1;
+            }
         }
-        slot->ped->SetMoveState(animState);
-        slot->ped->m_eMoveStateAnim = animState;
-        ForceAnimation(slot->ped, slot->ped->m_motionAnimGroup, animId, rate);
+
+        int playedCustomAnim = 0;
+        if (slot->customAnimActive && slot->ped->m_pRwObject) {
+            int32 blkIdx = CAnimManager::GetAnimationBlockIndex(slot->customAnimLib);
+            if (blkIdx >= 0) {
+                CAnimBlock *blk = CAnimManager::GetAnimationBlock(blkIdx);
+                if (blk && !blk->m_loaded) {
+                    CStreaming::RequestAnimations(blkIdx, STRFLAG_FORCE_LOAD);
+                } else if (blk && blk->m_loaded) {
+                    CAnimBlendHierarchy *hier = CAnimManager::GetAnimation(slot->customAnimName, blk);
+                    if (hier) {
+                        int32 aFlags = ABA_FLAG_ISPLAYING | (slot->customAnimLoop ? ABA_FLAG_ISLOOPED : ABA_FLAG_ISFINISHAUTOREMOVE);
+                        CAnimBlendAssociation *ca = CAnimManager::BlendAnimation((RpClump *)slot->ped->m_pRwObject, hier, aFlags, slot->customAnimDelta);
+                        if (ca) {
+                            ca->SetFlag(ABA_FLAG_ISPLAYING);
+                            if (slot->customAnimLoop) ca->SetFlag(ABA_FLAG_ISLOOPED);
+                            ca->SetBlend(1.0f, 0.0f);
+                            RpAnimBlendClumpUpdateAnimations((RpClump *)slot->ped->m_pRwObject, 0.0f, true);
+                            playedCustomAnim = 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        if (!playedCustomAnim) {
+            // Honor server UseCJWalk setting + crouching / jumping / walk animations
+            AssocGroupId walkGrp = s_useCJWalk ? ANIM_STD_PED : slot->ped->m_motionAnimGroup;
+            eMoveState animState;
+            AnimationId animId;
+            float rate = 1.0f;
+            if (rp.keys & 32) {
+                animState = PEDMOVE_RUN; animId = ANIM_STD_JUMP_LAUNCH;
+            } else if (slot->ped->m_nPedFlags.bIsDucking) {
+                animState = (slot->animSpeed > 0.35f) ? PEDMOVE_WALK : PEDMOVE_STILL;
+                animId = (slot->animSpeed > 0.35f) ? ANIM_STD_WEAPON_CROUCH_FWD : ANIM_STD_WEAPON_CROUCH;
+            } else if (slot->animSpeed > 5.5f) {
+                animState = PEDMOVE_SPRINT; animId = ANIM_STD_RUNFAST;
+            } else if (slot->animSpeed > 2.2f) {
+                animState = PEDMOVE_RUN; animId = ANIM_STD_RUN;
+            } else if (slot->animSpeed > 0.35f) {
+                animState = PEDMOVE_WALK; animId = ANIM_STD_WALK;
+            } else {
+                animState = PEDMOVE_STILL; animId = ANIM_STD_IDLE;
+            }
+            if (animState != PEDMOVE_STILL && animId != ANIM_STD_JUMP_LAUNCH) {
+                float nom = (animState == PEDMOVE_WALK) ? 1.2f : (animState == PEDMOVE_RUN ? 4.5f : 7.0f);
+                rate = slot->animSpeed / nom;
+                if (rate < 0.6f) rate = 0.6f;
+                if (rate > 1.6f) rate = 1.6f;
+            }
+            slot->ped->SetMoveState(animState);
+            slot->ped->m_eMoveStateAnim = animState;
+            ForceAnimation(slot->ped, walkGrp, animId, rate);
+        }
         slot->ped->UpdateRwMatrix();
         slot->ped->UpdateRwFrame();
     }
@@ -774,13 +858,19 @@ static void SyncObjects(float dt)
             }
             CObject *obj = CObject::Create(gtaModel, true);
             if (!obj) continue;
+            if (so.drawDist > 0.0f && CModelInfo::GetModelInfo(gtaModel))
+                CModelInfo::GetModelInfo(gtaModel)->SetLodDistance(so.drawDist);
             slot->curPos = CVector(so.pos[0], so.pos[1], so.pos[2]);
             slot->curRotDeg = CVector(so.rotDeg[0], so.rotDeg[1], so.rotDeg[2]);
+            obj->AllocateMatrix();
             obj->SetPosition(slot->curPos);
             obj->SetOrientation(slot->curRotDeg.x * (SAMP_PI / 180.0f),
                                 slot->curRotDeg.y * (SAMP_PI / 180.0f),
                                 slot->curRotDeg.z * (SAMP_PI / 180.0f));
+            obj->SetUsesCollision(CModelInfo::GetModelInfo(gtaModel) && CModelInfo::GetModelInfo(gtaModel)->HasColModel());
             CWorld::Add(obj);
+            obj->UpdateRwMatrix();
+            obj->UpdateRwFrame();
             slot->obj = obj;
             slot->model = gtaModel;
         } else {
@@ -958,7 +1048,7 @@ static int FindServerVehicleId(CVehicle *veh)
 
 static void UpdateProjectedOverlays(CPlayerPed *localPed)
 {
-    char buf[8192];
+    static char buf[16384];
     int n = 0;
     buf[0] = '\0';
     float sw = (float)(RsGlobal.screenWidth > 0 ? RsGlobal.screenWidth : 1280);
@@ -1070,12 +1160,12 @@ static void UpdateUiBuffers(const SampDlState &st)
     else
         taskBuf[0] = '\0';
 
-    SampDlScoreEntry scores[SAMP_DL_MAX_SCOREBOARD_PLAYERS];
+    static SampDlScoreEntry scores[SAMP_DL_MAX_SCOREBOARD_PLAYERS];
     int scoreCount = 0;
     SampDlPollScoreboard(scores, SAMP_DL_MAX_SCOREBOARD_PLAYERS, &scoreCount);
-    char scoreBuf[4096];
+    static char scoreBuf[49152];
     int sn = 0; scoreBuf[0] = '\0';
-    for (int i = 0; i < scoreCount && sn < (int)sizeof(scoreBuf) - 64; i++) {
+    for (int i = 0; i < scoreCount && sn < (int)sizeof(scoreBuf) - 80; i++) {
         unsigned int rgb = (scores[i].color >> 8) & 0xFFFFFFu;
         sn += snprintf(scoreBuf + sn, sizeof(scoreBuf) - sn, "%d\t%06X\t%s\t%d\t%d\n",
                        scores[i].playerId, rgb, scores[i].name, scores[i].score, scores[i].ping);
@@ -1084,15 +1174,23 @@ static void UpdateUiBuffers(const SampDlState &st)
     static SampDlTextDraw tds[SAMP_DL_MAX_TEXTDRAWS];
     int tdCount = 0;
     SampDlPollTextDraws(tds, SAMP_DL_MAX_TEXTDRAWS, &tdCount);
-    char tdBuf[8192];
+    static char tdBuf[24576];
     int tn = 0; tdBuf[0] = '\0';
-    for (int i = 0; i < tdCount && tn < (int)sizeof(tdBuf) - 256; i++) {
-        unsigned int rgb = (tds[i].letterColor >> 8) & 0xFFFFFFu;
+    for (int i = 0; i < tdCount && tn < (int)sizeof(tdBuf) - 320; i++) {
+        // Convert SA-MP wire ABGR colors to Android ARGB
+        unsigned int lc = tds[i].letterColor;
+        unsigned int lArgb = ((lc >> 24) << 24) | ((lc & 0xFFu) << 16) | (((lc >> 8) & 0xFFu) << 8) | ((lc >> 16) & 0xFFu);
+        unsigned int bc = tds[i].boxColor;
+        unsigned int bArgb = ((bc >> 24) << 24) | ((bc & 0xFFu) << 16) | (((bc >> 8) & 0xFFu) << 8) | ((bc >> 16) & 0xFFu);
         char single[256];
         snprintf(single, sizeof(single), "%s", tds[i].text);
         for (int c = 0; single[c]; c++) if (single[c] == '\n' || single[c] == '\t') single[c] = ' ';
-        tn += snprintf(tdBuf + tn, sizeof(tdBuf) - tn, "%.2f\t%.2f\t%06X\t%.2f\t%s\n",
-                       tds[i].x / 640.0f, tds[i].y / 480.0f, rgb, tds[i].letterH, single);
+        tn += snprintf(tdBuf + tn, sizeof(tdBuf) - tn,
+                       "%.4f\t%.4f\t%08X\t%.4f\t%.4f\t%08X\t%u\t%u\t%.2f\t%u\t%s\n",
+                       tds[i].x / 640.0f, tds[i].y / 480.0f,
+                       lArgb, tds[i].lineW / 640.0f, tds[i].lineH / 480.0f,
+                       bArgb, tds[i].flags, tds[i].style,
+                       tds[i].letterH, tds[i].outline, single);
     }
 
     char gtBuf[320];
@@ -1104,6 +1202,7 @@ static void UpdateUiBuffers(const SampDlState &st)
 
     s_isDownloading = st.isDownloading;
     s_showNameTags = st.showNameTags;
+    s_useCJWalk = st.useCJWalk;
     s_nameTagDist = st.nameTagDrawDist;
 
     pthread_mutex_lock(&s_uiLock);
@@ -1200,6 +1299,13 @@ extern "C" void PortSampTick(void)
         s_scriptCamPos = CVector(1093.0f, -2036.0f, 90.0f);
         s_scriptCamLook = CVector(384.0f, -1557.0f, 20.0f);
         s_scriptCamDirty = 1;
+        // Reveal entire San Andreas map immediately (1:1 SA-MP PC: no blue/fogged zones)
+        memset(CTheZones::ZonesVisited, 1, sizeof(CTheZones::ZonesVisited));
+        CTheZones::ZonesRevealed = 100;
+        s_mapRevealed = 1;
+        // Expand streaming budget in SA-MP mode so high-speed driving (e.g. Spinybed) keeps ground loaded
+        if (CStreaming::ms_memoryAvailable < 256 * 1024 * 1024)
+            CStreaming::ms_memoryAvailable = 256 * 1024 * 1024;
         // Clear any single-player init help popup (e.g. "Respect - Upgraded")
         CHud::SetHelpMessage(NULL, true, false, false);
         CHud::m_HelpMessage[0] = '\0';
@@ -1327,6 +1433,12 @@ extern "C" void PortSampTick(void)
     }
     if (st.applyArmedWeapon && st.armedWeapon >= 0 && st.armedWeapon < 47)
         ped->SetCurrentWeapon((eWeaponType)st.armedWeapon);
+    if (st.applyVel)
+        ped->m_vecMoveSpeed = CVector(st.setVel[0], st.setVel[1], st.setVel[2]);
+    if (st.applySpecialAction)
+        ped->m_nPedFlags.bIsDucking = (st.setSpecialAction == 1);
+    if (st.applyWanted)
+        ped->SetWantedLevel((int32)st.setWanted);
     if (st.applySkin) {
         int resolved = ResolvePedModel(st.setSkin, st.setCustomSkin);
         s_pendingLocalSkin = resolved;
