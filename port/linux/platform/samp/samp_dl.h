@@ -95,6 +95,13 @@ typedef struct SampDlObject {
     float moveSpeed;
     float drawDist;
     int dirty;
+    int materialType;
+    int materialIndex;
+    int materialModel;
+    uint32_t materialColor;
+    char materialTxd[64];
+    char materialTexture[64];
+    char materialText[128];
 } SampDlObject;
 
 typedef struct SampDlPickup {

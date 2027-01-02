@@ -191,6 +191,15 @@ struct ActorSlot {
 };
 static ActorSlot s_actors[256];
 
+struct AttachedSlot {
+    int used;
+    int playerId;
+    int slot;
+    int model;
+    CObject *obj;
+};
+static AttachedSlot s_attached[128];
+
 static int s_normalCpActive = 0;
 static int s_raceCpActive = 0;
 static unsigned int s_lastForceLoadMs = 0;
@@ -1006,6 +1015,96 @@ static void SyncActors()
     }
 }
 
+
+static void SyncAttachedObjects(CPlayerPed *localPed, int localId)
+{
+    static SampDlAttachedObject list[128];
+    int count = 0;
+    SampDlPollAttachedObjects(list, 128, &count);
+    for (int i = 0; i < 128; i++) {
+        if (!s_attached[i].used) continue;
+        int found = 0;
+        for (int j = 0; j < count; j++)
+            if (list[j].playerId == s_attached[i].playerId && list[j].slot == s_attached[i].slot) { found = 1; break; }
+        if (!found) {
+            if (s_attached[i].obj && CPools::GetObjectPool().IsValidPtr(s_attached[i].obj)) {
+                CWorld::Remove(s_attached[i].obj);
+                delete s_attached[i].obj;
+            }
+            memset(&s_attached[i], 0, sizeof(s_attached[i]));
+        }
+    }
+    for (int j = 0; j < count; j++) {
+        const SampDlAttachedObject &ao = list[j];
+        CPed *owner = NULL;
+        float heading = 0.0f;
+        if (ao.playerId == localId) {
+            owner = localPed;
+            heading = localPed->GetHeading();
+        } else {
+            for (int i = 0; i < SAMP_DL_MAX_REMOTE_PLAYERS; i++)
+                if (s_remotePeds[i].used && s_remotePeds[i].playerId == ao.playerId && s_remotePeds[i].ped) {
+                    owner = s_remotePeds[i].ped;
+                    heading = s_remotePeds[i].curHeading;
+                    break;
+                }
+        }
+        if (!owner) continue;
+        AttachedSlot *slot = NULL;
+        for (int i = 0; i < 128; i++)
+            if (s_attached[i].used && s_attached[i].playerId == ao.playerId && s_attached[i].slot == ao.slot) { slot = &s_attached[i]; break; }
+        if (!slot) {
+            for (int i = 0; i < 128; i++)
+                if (!s_attached[i].used) {
+                    memset(&s_attached[i], 0, sizeof(s_attached[i]));
+                    s_attached[i].used = 1;
+                    s_attached[i].playerId = ao.playerId;
+                    s_attached[i].slot = ao.slot;
+                    slot = &s_attached[i];
+                    break;
+                }
+        }
+        if (!slot) continue;
+        int gtaModel = ResolveObjectModel(ao.model);
+        if (gtaModel <= 0) continue;
+        if (slot->obj && slot->model != gtaModel) {
+            CWorld::Remove(slot->obj);
+            delete slot->obj;
+            slot->obj = NULL;
+        }
+        if (!slot->obj) {
+            if (!CStreaming::HasModelLoaded(gtaModel)) {
+                if (gtaModel < NUM_STOCK_MODEL_INFOS)
+                    CStreaming::RequestModel(gtaModel, STRFLAG_FORCE_LOAD);
+                continue;
+            }
+            CObject *obj = CObject::Create(gtaModel, true);
+            if (!obj) continue;
+            obj->ObjectCreatedBy = GAME_OBJECT;
+            obj->SetIsStatic(true);
+            obj->m_nPhysicalFlags.bDoGravity = false;
+            obj->SetUsesCollision(false);
+            CWorld::Add(obj);
+            slot->obj = obj;
+            slot->model = gtaModel;
+        }
+        // Bone approximation: offset rotated by owner heading (exact bone matrices later)
+        float c = cosf(heading), sn = sinf(heading);
+        CVector op = owner->GetPosition();
+        CVector wp(op.x + ao.offset[0] * c - ao.offset[1] * sn,
+                   op.y + ao.offset[0] * sn + ao.offset[1] * c,
+                   op.z + ao.offset[2]);
+        CWorld::Remove(slot->obj);
+        slot->obj->SetPosition(wp);
+        slot->obj->SetOrientation(ao.rot[0] * (SAMP_PI / 180.0f),
+                                  ao.rot[1] * (SAMP_PI / 180.0f),
+                                  heading + ao.rot[2] * (SAMP_PI / 180.0f));
+        CWorld::Add(slot->obj);
+        slot->obj->UpdateRwMatrix();
+        slot->obj->UpdateRwFrame();
+    }
+}
+
 static void SyncPickups()
 {
     static SampDlPickup list[SAMP_DL_MAX_PICKUPS];
@@ -1398,6 +1497,7 @@ extern "C" void PortSampInitialise(void)
     memset(s_objects, 0, sizeof(s_objects));
     memset(s_pickups, 0, sizeof(s_pickups));
     memset(s_actors, 0, sizeof(s_actors));
+    memset(s_attached, 0, sizeof(s_attached));
 
     char cacheRoot[512];
     char modelsDir[540];
@@ -1753,6 +1853,7 @@ extern "C" void PortSampTick(void)
         SyncRemotePlayers(dt);
         SyncObjects(dt);
         SyncActors();
+        SyncAttachedObjects(ped, st.playerId);
         SyncPickups();
         SyncCheckpoints();
         UpdateProjectedOverlays(ped);

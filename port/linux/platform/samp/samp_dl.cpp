@@ -1748,6 +1748,43 @@ static void OnRpcSelectTextDraw(RPCParameters *p)
     g_state.selectTextDrawColor = col;
 }
 
+
+static void OnRpcSetObjectMaterial(RPCParameters *p)
+{
+    RakNet::BitStream bs(p->input, (p->numberOfBitsOfData + 7) / 8, false);
+    uint16_t oid = 0; uint8_t type = 0, matIndex = 0;
+    if (!bs.Read(oid) || !bs.Read(type) || !bs.Read(matIndex)) return;
+    std::lock_guard<std::mutex> lock(g_lock);
+    auto it = g_objects.find(oid);
+    if (type == 1) {
+        uint16_t model = 0; std::string txd, tex; uint32_t col = 0;
+        if (!bs.Read(model) || !ReadText8(bs, txd, 63) || !ReadText8(bs, tex, 63) || !bs.Read(col)) return;
+        if (it != g_objects.end()) {
+            it->second.materialType = 1;
+            it->second.materialIndex = matIndex;
+            it->second.materialModel = model == 0xFFFF ? -1 : model;
+            it->second.materialColor = col;
+            std::snprintf(it->second.materialTxd, sizeof(it->second.materialTxd), "%s", txd.c_str());
+            std::snprintf(it->second.materialTexture, sizeof(it->second.materialTexture), "%s", tex.c_str());
+            it->second.dirty = 1;
+        }
+    } else if (type == 2) {
+        uint8_t size = 0, fontSize = 0, bold = 0, align = 0;
+        std::string font; uint32_t fontCol = 0, bgCol = 0;
+        if (!bs.Read(size) || !ReadText8(bs, font, 63) || !bs.Read(fontSize) || !bs.Read(bold) ||
+            !bs.Read(fontCol) || !bs.Read(bgCol) || !bs.Read(align)) return;
+        std::string text = ReadPackedText(bs, 127);
+        if (it != g_objects.end()) {
+            it->second.materialType = 2;
+            it->second.materialIndex = matIndex;
+            it->second.materialColor = fontCol;
+            std::snprintf(it->second.materialTxd, sizeof(it->second.materialTxd), "%s", font.c_str());
+            std::snprintf(it->second.materialText, sizeof(it->second.materialText), "%s", CleanText(text).c_str());
+            it->second.dirty = 1;
+        }
+    }
+}
+
 static void OnRpcConnectionRejected(RPCParameters *p)
 {
     RakNet::BitStream bs(p->input, (p->numberOfBitsOfData + 7) / 8, false);
@@ -2367,6 +2404,7 @@ static void NetThreadMain()
     RegisterRpc(RPC_ScrSetActorHealth, OnRpcSetActorHealth);
     RegisterRpc(RPC_ScrSetPlayerAttachedObject, OnRpcSetAttachedObject);
     RegisterRpc(RPC_OnPlayerSelectTextDraw, OnRpcSelectTextDraw);
+    RegisterRpc(RPC_ScrSetObjectMaterial, OnRpcSetObjectMaterial);
 
     g_client->SetPassword(g_pass.c_str());
     g_client->StartOccasionalPing();
