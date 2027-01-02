@@ -485,10 +485,10 @@ static void SyncRemoteVehicles(float dt)
         if (!found) RemoveRemoteVeh(s_remoteVehs[i]);
     }
 
-    float posAlpha = dt * 10.0f;
+    // Frame-rate independent exponential smoothing (exact smooth feel at 20..120 FPS)
+    float posAlpha = 1.0f - expf(-12.0f * dt);
     if (posAlpha > 1.0f) posAlpha = 1.0f;
-    if (posAlpha < 0.08f) posAlpha = 0.08f;
-    float rotAlpha = dt * 12.0f;
+    float rotAlpha = 1.0f - expf(-14.0f * dt);
     if (rotAlpha > 1.0f) rotAlpha = 1.0f;
 
     CPed *local = CWorld::Players[0].pPed;
@@ -527,6 +527,11 @@ static void SyncRemoteVehicles(float dt)
             slot->curPos = slot->targetPos;
             slot->curHeading = slot->targetHeading;
         } else if (!local || local->m_pMyVehicle != slot->veh) {
+            // Velocity dead-reckoning between network packets so vehicles glide smoothly
+            float velMagSq = slot->vel.x * slot->vel.x + slot->vel.y * slot->vel.y + slot->vel.z * slot->vel.z;
+            if (velMagSq > 0.000001f && velMagSq < 4.0f)
+                slot->targetPos = slot->targetPos + slot->vel * (dt * 50.0f);
+            CVector prevVehPos = slot->curPos;
             CVector diff = slot->targetPos - slot->curPos;
             float distSq = diff.x * diff.x + diff.y * diff.y + diff.z * diff.z;
             if (distSq > 225.0f) {
@@ -537,10 +542,15 @@ static void SyncRemoteVehicles(float dt)
                 float dAng = NormaliseAngle(slot->targetHeading - slot->curHeading);
                 slot->curHeading = NormaliseAngle(slot->curHeading + dAng * rotAlpha);
             }
-            CWorld::Remove(slot->veh);
-            slot->veh->SetPosition(slot->curPos);
-            slot->veh->SetHeading(slot->curHeading);
-            CWorld::Add(slot->veh);
+            CVector md = slot->curPos - prevVehPos;
+            if (md.x * md.x + md.y * md.y + md.z * md.z > 0.000004f) {
+                CWorld::Remove(slot->veh);
+                slot->veh->SetPosition(slot->curPos);
+                slot->veh->SetHeading(slot->curHeading);
+                CWorld::Add(slot->veh);
+            } else {
+                slot->veh->SetHeading(slot->curHeading);
+            }
             slot->veh->SetMoveSpeed(slot->vel.x, slot->vel.y, slot->vel.z);
             slot->veh->m_nHealth = rv.health > 0.0f ? rv.health : 1000.0f;
             slot->veh->UpdateRwMatrix();
@@ -564,10 +574,10 @@ static void SyncRemotePlayers(float dt)
         if (!found) RemoveRemotePed(s_remotePeds[i]);
     }
 
-    float posAlpha = dt * 12.0f;
+    // Frame-rate independent exponential smoothing for butter-smooth remote players
+    float posAlpha = 1.0f - expf(-14.0f * dt);
     if (posAlpha > 1.0f) posAlpha = 1.0f;
-    if (posAlpha < 0.08f) posAlpha = 0.08f;
-    float rotAlpha = dt * 14.0f;
+    float rotAlpha = 1.0f - expf(-16.0f * dt);
     if (rotAlpha > 1.0f) rotAlpha = 1.0f;
 
     for (int j = 0; j < count; j++) {
@@ -651,7 +661,10 @@ static void SyncRemotePlayers(float dt)
             slot->ped->m_pMyVehicle = NULL;
         }
 
-        // Smooth on-foot position interpolation (snap if distance > 15m)
+        // Smooth on-foot position interpolation with velocity dead-reckoning (snap if > 15m)
+        float velMagSq = slot->vel.x * slot->vel.x + slot->vel.y * slot->vel.y + slot->vel.z * slot->vel.z;
+        if (velMagSq > 0.000001f && velMagSq < 1.5f)
+            slot->targetPos = slot->targetPos + slot->vel * (dt * 50.0f);
         CVector diff = slot->targetPos - slot->curPos;
         float distSq = diff.x * diff.x + diff.y * diff.y + diff.z * diff.z;
         CVector prevPos = slot->curPos;
@@ -671,10 +684,15 @@ static void SyncRemotePlayers(float dt)
         float targetSpd = netSpd > visSpd ? netSpd : visSpd;
         slot->animSpeed = slot->animSpeed * 0.7f + targetSpd * 0.3f;
 
-        CWorld::Remove(slot->ped);
-        slot->ped->SetPosition(slot->curPos);
-        slot->ped->SetHeading(slot->curHeading);
-        CWorld::Add(slot->ped);
+        CVector pedDelta = slot->curPos - prevPos;
+        if (pedDelta.x * pedDelta.x + pedDelta.y * pedDelta.y + pedDelta.z * pedDelta.z > 0.000004f) {
+            CWorld::Remove(slot->ped);
+            slot->ped->SetPosition(slot->curPos);
+            slot->ped->SetHeading(slot->curHeading);
+            CWorld::Add(slot->ped);
+        } else {
+            slot->ped->SetHeading(slot->curHeading);
+        }
         slot->ped->m_fCurrentHeading = slot->curHeading;
         slot->ped->m_fDesiredHeading = slot->curHeading;
         slot->ped->m_vecMoveSpeed = slot->vel;
@@ -925,7 +943,7 @@ static void UpdateProjectedOverlays(CPlayerPed *localPed)
             float dz = slot.curPos.z - localPos.z;
             float dist = sqrtf(dx * dx + dy * dy + dz * dz);
             if (dist > s_nameTagDist) continue;
-            RwV3d worldPos = {slot.curPos.x, slot.curPos.y, slot.curPos.z + 1.15f};
+            RwV3d worldPos = {slot.curPos.x, slot.curPos.y, slot.curPos.z + 1.05f};
             RwV3d scr = {0, 0, 0};
             float sx = 0, sy = 0;
             if (CSprite::CalcScreenCoors(worldPos, &scr, &sx, &sy, true, true) && scr.z > 0.1f) {

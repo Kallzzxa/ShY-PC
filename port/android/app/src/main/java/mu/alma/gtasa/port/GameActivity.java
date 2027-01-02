@@ -65,7 +65,8 @@ public class GameActivity extends SDLActivity {
                 sampUi.updateOverlays(nativeSampOverlays(), nativeSampKillfeed(),
                         nativeSampTextDraws(), nativeSampDownloadStatus(), nativeSampDownloadTask());
                 sampUi.update(nativeSampHud(), nativeSampChatLines(), nativeSampDialog(), nativeSampGameText());
-                coopHandler.postDelayed(this, 66);
+                // Poll at 16ms (~60 FPS VSYNC) so nametags & HP/armour bars glide smoothly like PC
+                coopHandler.postDelayed(this, 16);
                 return;
             }
             if (coopHud != null) {

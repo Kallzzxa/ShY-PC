@@ -8,23 +8,33 @@ import android.graphics.RectF;
 import android.graphics.Typeface;
 import android.view.View;
 
+import java.io.File;
+
 /**
- * Hardware-accelerated 60 FPS overlay for SA-MP 0.3.DL-R1:
- *  - Projected 3D player nametags (Name (ID), player color, HP/Armour bars, ChatBubble)
+ * Hardware-accelerated VSYNC overlay for SA-MP 0.3.DL-R1 (1:1 PC visuals):
+ *  - Smooth 60-120 FPS projected 3D player nametags (sharp 1px black border, PC red HP #B92228 / #4B0B14,
+ *    armour #C8C8C8 / #222222, crisp 4-way outlined Name (ID) & ChatBubble)
  *  - Projected 3D Text Labels ({RRGGBB} colors supported)
  *  - 2D TextDraws (scaled from SA-MP 640x480 virtual canvas)
- *  - PC-style Killfeed (top-right)
- *  - PC-style "Updating models..." download status banner
+ *  - 1:1 PC Killfeed using user's gtaweap3.ttf weapon icon glyphs (exact ReSAMP DeathWindow.cpp map)
+ *  - Loads sampaux3.ttf & gtaweap3.ttf directly from the game folder when present
  */
 final class SampOverlayView extends View {
 
     private final Paint textPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-    private final Paint shadowPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint outlinePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint weapPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint weapBgPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint barBorderPaint = new Paint();
     private final Paint barBgPaint = new Paint();
     private final Paint barFillPaint = new Paint();
     private final Paint panelPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint borderPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final RectF rect = new RectF();
+
+    private Typeface auxFont;
+    private Typeface weaponFont;
+    private boolean fontsLoaded = false;
 
     private String overlayRaw = "";
     private String killfeedRaw = "";
@@ -35,16 +45,51 @@ final class SampOverlayView extends View {
         super(context);
         float d = context.getResources().getDisplayMetrics().density;
         textPaint.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD));
-        textPaint.setTextSize(11.5f * d);
-        shadowPaint.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD));
-        shadowPaint.setTextSize(11.5f * d);
-        shadowPaint.setColor(0xEE000000);
-        barBgPaint.setColor(0xCC000000);
-        panelPaint.setColor(0xDD0B0E12);
+        textPaint.setTextSize(11f * d);
+        outlinePaint.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD));
+        outlinePaint.setTextSize(11f * d);
+        outlinePaint.setColor(Color.BLACK);
+        weapBgPaint.setColor(Color.BLACK);
+        weapPaint.setColor(Color.WHITE);
+        barBorderPaint.setColor(Color.BLACK);
+        barBgPaint.setColor(0xFF4B0B14);
+        panelPaint.setColor(0xD8050608);
         borderPaint.setStyle(Paint.Style.STROKE);
         borderPaint.setStrokeWidth(Math.max(1f, d));
-        borderPaint.setColor(0xAAA9C4E4);
+        borderPaint.setColor(0xFF8C8C8C);
         setWillNotDraw(false);
+        ensureFontsLoaded(context);
+    }
+
+    private void ensureFontsLoaded(Context context) {
+        if (fontsLoaded) return;
+        fontsLoaded = true;
+        File base = context.getExternalFilesDir(null);
+        File root = (base != null && base.getParentFile() != null) ? base.getParentFile() : base;
+        weaponFont = loadGameFont(root, base, "gtaweap3.ttf");
+        auxFont = loadGameFont(root, base, "sampaux3.ttf");
+        if (weaponFont != null) {
+            weapPaint.setTypeface(weaponFont);
+            weapBgPaint.setTypeface(weaponFont);
+        }
+    }
+
+    private static Typeface loadGameFont(File root, File base, String name) {
+        File[] candidates = new File[] {
+                root != null ? new File(root, name) : null,
+                root != null ? new File(root, "SAMP/" + name) : null,
+                base != null ? new File(base, name) : null,
+                new File("/storage/emulated/0/Android/data/com.sampmobile.shy/" + name)
+        };
+        for (File f : candidates) {
+            if (f != null && f.exists() && f.length() > 0) {
+                try {
+                    return Typeface.createFromFile(f);
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+        return null;
     }
 
     void update(String overlays, String killfeed, String textDraws, String downloadStatus) {
@@ -55,12 +100,21 @@ final class SampOverlayView extends View {
             killfeedRaw = killfeed != null ? killfeed : "";
             textDrawRaw = textDraws != null ? textDraws : "";
             dlStatus = downloadStatus != null ? downloadStatus : "";
-            invalidate();
+            postInvalidateOnAnimation();
         }
     }
 
     private static boolean eq(String a, String b) {
         return a.equals(b != null ? b : "");
+    }
+
+    private void drawOutlinedText(Canvas canvas, String text, float x, float y, int color, float off) {
+        textPaint.setColor(color);
+        canvas.drawText(text, x - off, y, outlinePaint);
+        canvas.drawText(text, x + off, y, outlinePaint);
+        canvas.drawText(text, x, y - off, outlinePaint);
+        canvas.drawText(text, x, y + off, outlinePaint);
+        canvas.drawText(text, x, y, textPaint);
     }
 
     @Override
@@ -69,17 +123,18 @@ final class SampOverlayView extends View {
         float w = getWidth();
         float h = getHeight();
         float d = getResources().getDisplayMetrics().density;
+        float out = Math.max(1f, 0.75f * d);
 
-        // 1. Projected 3D Nametags & 3D Text Labels
+        // 1. Projected 3D Nametags & 3D Text Labels (smooth VSYNC updates)
         if (!overlayRaw.isEmpty()) {
             String[] lines = overlayRaw.split("\n");
             for (String line : lines) {
                 if (line.isEmpty()) continue;
                 char kind = line.charAt(0);
                 if (kind == 'N') {
-                    drawNametag(canvas, line, w, h, d);
+                    drawNametag(canvas, line, w, h, d, out);
                 } else if (kind == 'L') {
-                    drawLabel3D(canvas, line, w, h, d);
+                    drawLabel3D(canvas, line, w, h, d, out);
                 }
             }
         }
@@ -87,7 +142,7 @@ final class SampOverlayView extends View {
         // 2. 2D TextDraws (scaled from SA-MP 640x480)
         if (!textDrawRaw.isEmpty()) {
             textPaint.setTextAlign(Paint.Align.LEFT);
-            shadowPaint.setTextAlign(Paint.Align.LEFT);
+            outlinePaint.setTextAlign(Paint.Align.LEFT);
             String[] lines = textDrawRaw.split("\n");
             for (String line : lines) {
                 if (line.isEmpty()) continue;
@@ -102,24 +157,27 @@ final class SampOverlayView extends View {
                     if (txt.isEmpty()) continue;
                     float sz = Math.max(9f * d, Math.min(24f * d, lh * 9f * d));
                     textPaint.setTextSize(sz);
-                    shadowPaint.setTextSize(sz);
-                    textPaint.setColor(col);
-                    canvas.drawText(txt, tx + 1.5f, ty + sz, shadowPaint);
-                    canvas.drawText(txt, tx, ty + sz - 0.5f, textPaint);
+                    outlinePaint.setTextSize(sz);
+                    drawOutlinedText(canvas, txt, tx, ty + sz, col, out);
                 } catch (NumberFormatException ignored) {
                 }
             }
         }
 
-        // 3. Killfeed (top-right, below money HUD)
+        // 3. 1:1 PC Killfeed (top-right, below money HUD, real gtaweap3.ttf weapon glyphs!)
         if (!killfeedRaw.isEmpty()) {
             float sz = 10.5f * d;
+            float iconSz = 16f * d;
             textPaint.setTextSize(sz);
-            shadowPaint.setTextSize(sz);
+            outlinePaint.setTextSize(sz);
+            weapPaint.setTextSize(iconSz);
+            weapBgPaint.setTextSize(iconSz + 3f * d);
             textPaint.setTextAlign(Paint.Align.RIGHT);
-            shadowPaint.setTextAlign(Paint.Align.RIGHT);
-            float y = 92f * d;
-            float x = w - 12f * d;
+            outlinePaint.setTextAlign(Paint.Align.RIGHT);
+            weapPaint.setTextAlign(Paint.Align.CENTER);
+            weapBgPaint.setTextAlign(Paint.Align.CENTER);
+            float y = 94f * d;
+            float rightX = w - 10f * d;
             for (String line : killfeedRaw.split("\n")) {
                 if (line.isEmpty()) continue;
                 String[] c = line.split("\t", 5);
@@ -130,40 +188,52 @@ final class SampOverlayView extends View {
                     int wep = Integer.parseInt(c[2]);
                     int vc = 0xFF000000 | Integer.parseInt(c[3], 16);
                     String victim = c[4];
-                    String entry = killer.isEmpty()
-                            ? (victim + " [" + wep + "]")
-                            : (killer + "  [" + wep + "]  " + victim);
-                    textPaint.setColor(killer.isEmpty() ? vc : kc);
-                    canvas.drawText(entry, x + 1.5f, y + 1.5f, shadowPaint);
-                    canvas.drawText(entry, x, y, textPaint);
-                    y += 14f * d;
+
+                    float vWidth = textPaint.measureText(victim);
+                    drawOutlinedText(canvas, victim, rightX, y, vc, out);
+
+                    float iconCenterX = rightX - vWidth - 13f * d;
+                    if (weaponFont != null) {
+                        String glyph = getWeaponGlyph(wep);
+                        canvas.drawText("G", iconCenterX, y + 3f * d, weapBgPaint);
+                        int wCol = (wep == 200) ? 0xFF1111AA : ((wep == 201) ? 0xFFAA1111 : Color.WHITE);
+                        weapPaint.setColor(wCol);
+                        canvas.drawText(glyph, iconCenterX, y + 2f * d, weapPaint);
+                    } else {
+                        String tag = "[" + wep + "]";
+                        drawOutlinedText(canvas, tag, rightX - vWidth - 4f * d, y, Color.WHITE, out);
+                    }
+
+                    if (!killer.isEmpty()) {
+                        float killerX = rightX - vWidth - 27f * d;
+                        drawOutlinedText(canvas, killer, killerX, y, kc, out);
+                    }
+                    y += 17f * d;
                 } catch (NumberFormatException ignored) {
                 }
             }
         }
 
-        // 4. PC-style 0.3.DL Model Download Banner (centered)
+        // 4. PC-style 0.3.DL Model Download Banner (sharp corners matching sampgui)
         if (!dlStatus.isEmpty()) {
-            float bw = Math.min(w * 0.72f, 380f * d);
-            float bh = 46f * d;
+            float bw = Math.min(w * 0.68f, 360f * d);
+            float bh = 38f * d;
             float left = (w - bw) * 0.5f;
             float top = 42f * d;
             rect.set(left, top, left + bw, top + bh);
-            canvas.drawRoundRect(rect, 6f * d, 6f * d, panelPaint);
-            canvas.drawRoundRect(rect, 6f * d, 6f * d, borderPaint);
+            canvas.drawRect(rect, panelPaint);
+            canvas.drawRect(rect, borderPaint);
 
-            float sz = 12f * d;
+            float sz = 11.5f * d;
             textPaint.setTextSize(sz);
-            shadowPaint.setTextSize(sz);
+            outlinePaint.setTextSize(sz);
             textPaint.setTextAlign(Paint.Align.CENTER);
-            shadowPaint.setTextAlign(Paint.Align.CENTER);
-            textPaint.setColor(0xFFA9C4E4);
-            canvas.drawText(dlStatus, w * 0.5f + 1f, top + 28f * d + 1f, shadowPaint);
-            canvas.drawText(dlStatus, w * 0.5f, top + 28f * d, textPaint);
+            outlinePaint.setTextAlign(Paint.Align.CENTER);
+            drawOutlinedText(canvas, dlStatus, w * 0.5f, top + 23f * d, 0xFFA9C4E4, out);
         }
     }
 
-    private void drawNametag(Canvas canvas, String line, float w, float h, float d) {
+    private void drawNametag(Canvas canvas, String line, float w, float h, float d, float out) {
         String[] c = line.split("\t", 9);
         if (c.length < 8) return;
         try {
@@ -177,44 +247,45 @@ final class SampOverlayView extends View {
 
             float sz = 10.5f * d;
             textPaint.setTextSize(sz);
-            shadowPaint.setTextSize(sz);
+            outlinePaint.setTextSize(sz);
             textPaint.setTextAlign(Paint.Align.CENTER);
-            shadowPaint.setTextAlign(Paint.Align.CENTER);
+            outlinePaint.setTextAlign(Paint.Align.CENTER);
 
-            // Health bar
+            // 1:1 SA-MP PC Health Bar (sharp 1px black border, #B92228 fill over #4B0B14 background)
             float barW = 46f * d;
-            float barH = 4.5f * d;
+            float barH = 5f * d;
+            float border = Math.max(1f, d);
             float barLeft = sx - barW * 0.5f;
-            canvas.drawRect(barLeft - 1f, sy - 1f, barLeft + barW + 1f, sy + barH + 1f, barBgPaint);
-            barFillPaint.setColor(0xFFDD2222);
+            canvas.drawRect(barLeft - border, sy - border, barLeft + barW + border, sy + barH + border, barBorderPaint);
+            barBgPaint.setColor(0xFF4B0B14);
+            canvas.drawRect(barLeft, sy, barLeft + barW, sy + barH, barBgPaint);
+            barFillPaint.setColor(0xFFB92228);
             canvas.drawRect(barLeft, sy, barLeft + barW * (hp / 100f), sy + barH, barFillPaint);
 
-            // Armour bar (if > 0)
+            // 1:1 SA-MP PC Armour Bar (only when armour > 0, #C8C8C8 over #222222)
             float textY = sy - 5f * d;
             if (ar > 0) {
-                float aTop = sy - barH - 3f * d;
-                canvas.drawRect(barLeft - 1f, aTop - 1f, barLeft + barW + 1f, aTop + barH + 1f, barBgPaint);
-                barFillPaint.setColor(0xFFEEEEEE);
+                float aTop = sy - barH - border * 2f - 1.5f * d;
+                canvas.drawRect(barLeft - border, aTop - border, barLeft + barW + border, aTop + barH + border, barBorderPaint);
+                barBgPaint.setColor(0xFF222222);
+                canvas.drawRect(barLeft, aTop, barLeft + barW, aTop + barH, barBgPaint);
+                barFillPaint.setColor(0xFFC8C8C8);
                 canvas.drawRect(barLeft, aTop, barLeft + barW * (ar / 100f), aTop + barH, barFillPaint);
                 textY = aTop - 4f * d;
             }
 
-            // Player name (ID)
-            textPaint.setColor(col);
-            canvas.drawText(label, sx + 1.2f, textY + 1.2f, shadowPaint);
-            canvas.drawText(label, sx, textY, textPaint);
+            // Player name (ID) with crisp 4-way black outline
+            drawOutlinedText(canvas, label, sx, textY, col, out);
 
             // Optional floating chat bubble
             if (!bubble.isEmpty()) {
-                textPaint.setColor(0xFFE8F4FF);
-                canvas.drawText(stripSampCodes(bubble), sx + 1.2f, textY - 13f * d + 1.2f, shadowPaint);
-                canvas.drawText(stripSampCodes(bubble), sx, textY - 13f * d, textPaint);
+                drawOutlinedText(canvas, stripSampCodes(bubble), sx, textY - 13f * d, 0xFFE8F4FF, out);
             }
         } catch (NumberFormatException ignored) {
         }
     }
 
-    private void drawLabel3D(Canvas canvas, String line, float w, float h, float d) {
+    private void drawLabel3D(Canvas canvas, String line, float w, float h, float d, float out) {
         String[] c = line.split("\t", 5);
         if (c.length < 5) return;
         try {
@@ -224,17 +295,65 @@ final class SampOverlayView extends View {
             String[] rows = stripSampCodes(c[4]).split("\\|");
             float sz = 10f * d;
             textPaint.setTextSize(sz);
-            shadowPaint.setTextSize(sz);
+            outlinePaint.setTextSize(sz);
             textPaint.setTextAlign(Paint.Align.CENTER);
-            shadowPaint.setTextAlign(Paint.Align.CENTER);
-            textPaint.setColor(col);
+            outlinePaint.setTextAlign(Paint.Align.CENTER);
             float y = sy - (rows.length - 1) * 6f * d;
             for (String r : rows) {
-                canvas.drawText(r, sx + 1.2f, y + 1.2f, shadowPaint);
-                canvas.drawText(r, sx, y, textPaint);
+                drawOutlinedText(canvas, r, sx, y, col, out);
                 y += 12f * d;
             }
         } catch (NumberFormatException ignored) {
+        }
+    }
+
+    // Exact weapon ID -> gtaweap3.ttf glyph map from ReSAMP DeathWindow.cpp:166-256
+    private static String getWeaponGlyph(int weapon) {
+        switch (weapon) {
+            case 0: return "%";
+            case 1: return "B";
+            case 2: return ">";
+            case 3: return "(";
+            case 4: return "C";
+            case 5: return "?";
+            case 6: return "&";
+            case 7: return "\"";
+            case 8: return "!";
+            case 9: return "1";
+            case 10: case 11: case 12: case 13: return "E";
+            case 14: return "$";
+            case 15: return "#";
+            case 16: return "@";
+            case 17: return "D";
+            case 22: return "6";
+            case 23: return "2";
+            case 24: return "3";
+            case 25: return "=";
+            case 26: return "0";
+            case 27: return "+";
+            case 28: return "I";
+            case 29: return "8";
+            case 30: return "H";
+            case 31: return "5";
+            case 32: return "7";
+            case 33: return ".";
+            case 34: return "A";
+            case 35: return "4";
+            case 36: return ")";
+            case 37: return "P";
+            case 38: return "F";
+            case 39: return "<";
+            case 40: return ";";
+            case 41: return "/";
+            case 42: return ",";
+            case 46: return ":";
+            case 49: return "L";
+            case 50: return "R";
+            case 51: return "Q";
+            case 53: return "J";
+            case 54: return "K";
+            case 200: case 201: return "N";
+            default: return "J";
         }
     }
 
