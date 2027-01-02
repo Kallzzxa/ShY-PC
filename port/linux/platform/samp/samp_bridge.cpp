@@ -25,6 +25,7 @@
 #include "Core/Pools.h"
 #include "Core/Timer.h"
 #include "Core/World.h"
+#include "Core/zones.h"
 #include "Core/player.h"
 #include "FrontEnd/hud.h"
 #include "ModelInfo/AtomicModelInfo.h"
@@ -709,6 +710,17 @@ static void SyncRemotePlayers(float dt)
                 slot->ped->SetCurrentWeapon((eWeaponType)rp.weapon);
             }
         }
+        // Weapon model may not be streamed in yet when GiveWeapon ran, leaving
+        // the ped holding nothing. Request it and re-attach once loaded.
+        if (slot->weapon > 0 && !slot->ped->m_pWeaponClump) {
+            int wmodel = CWeaponInfo::GetWeaponInfo((eWeaponType)slot->weapon, WEAPONSKILL_STD)->GetModelId();
+            if (wmodel > 0) {
+                if (CStreaming::HasModelLoaded(wmodel))
+                    slot->ped->SetCurrentWeapon((eWeaponType)slot->weapon);
+                else
+                    CStreaming::RequestModel(wmodel, STRFLAG_FORCE_LOAD);
+            }
+        }
 
         eMoveState animState;
         AnimationId animId;
@@ -1176,6 +1188,11 @@ extern "C" int PortSampIsActive(void) { return s_sampEnabled; }
 extern "C" void PortSampTick(void)
 {
     if (!s_sampEnabled) return;
+
+    // SA-MP PC: whole map explored from the start (no blue fog on minimap)
+    for (int i = 0; i < ZONES_VISITED_GRID_SIZE; i++)
+        for (int j = 0; j < ZONES_VISITED_GRID_SIZE; j++)
+            CTheZones::ZonesVisited[i][j] = true;
 
     CPopulation::PedDensityMultiplier = 0.0f;
     CCarCtrl::CarDensityMultiplier = 0.0f;
