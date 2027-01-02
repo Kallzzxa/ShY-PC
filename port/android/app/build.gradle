@@ -11,8 +11,8 @@ android {
         applicationId 'com.sampmobile.shy'
         minSdk 24
         targetSdk 34
-        versionCode 52
-        versionName '1.6.6-samp15'
+        versionCode 53
+        versionName '1.6.7-samp16'
 
         ndk {
             abiFilters 'arm64-v8a'

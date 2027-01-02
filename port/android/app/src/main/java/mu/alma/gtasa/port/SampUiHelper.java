@@ -2,6 +2,7 @@ package mu.alma.gtasa.port;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.app.Dialog;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Color;
@@ -60,17 +61,21 @@ final class SampUiHelper {
     private TextView chatView;
     private TextView gameTextView;
     private SampOverlayView overlayView;
-    private AlertDialog sampDialog;
-    private AlertDialog scoreDialog;
+    private Dialog sampDialog;
+    private Dialog scoreDialog;
     private AlertDialog chatInputDialog;
 
     private int lastDialogSeq = -1;
     private int lastGameTextSeq = -1;
     private int activeDownloadSeq = -1;
     private int selectedListItem = 0;
+    private String lastHostName = "SA-MP 0.3.DL-R1";
 
-    // Cropped sprites from user's sampgui.png (512x512, exact DXUT rects from ReSAMP DXUTGui.cpp:821-858)
+    // Cropped sprites from user's sampgui.png (512x512, exact DXUT rects from ReSAMP DXUTGui.cpp:755-858)
     private boolean sampGuiLoaded = false;
+    private Bitmap sgCaption;
+    private Bitmap sgButton;
+    private Bitmap sgEditBg;
     private Bitmap sgListBg;
     private Bitmap sgScrollTrack;
     private Bitmap sgScrollUp;
@@ -255,6 +260,22 @@ final class SampUiHelper {
         if (statusView != null && hud != null) {
             if (!hud.contentEquals(statusView.getText()))
                 statusView.setText(hud);
+            // Remember the real server hostname so TAB doesn't switch to "Server closed the connection"
+            String[] sp = hud.split("\\|");
+            if (sp.length >= 2) {
+                String candidate = sp[1].trim();
+                int idx = candidate.lastIndexOf(" (ID ");
+                if (idx > 0) candidate = candidate.substring(0, idx).trim();
+                if (!candidate.isEmpty()
+                        && !candidate.startsWith("Connecting")
+                        && !candidate.startsWith("Connected")
+                        && !candidate.startsWith("Starting")
+                        && !candidate.startsWith("Server closed")
+                        && !candidate.startsWith("Lost connection")
+                        && !candidate.startsWith("Rejected")) {
+                    lastHostName = candidate;
+                }
+            }
         }
 
         if (chatView != null && chatLinesRaw != null) {
@@ -331,126 +352,166 @@ final class SampUiHelper {
         dismissDialogOnly();
         if (activity.isFinishing() || activity.isDestroyed())
             return;
+        ensureSampGuiLoaded();
 
         float d = activity.getResources().getDisplayMetrics().density;
+        int screenW = activity.getResources().getDisplayMetrics().widthPixels;
+        int screenH = activity.getResources().getDisplayMetrics().heightPixels;
         selectedListItem = 0;
 
         LinearLayout panel = new LinearLayout(activity);
         panel.setOrientation(LinearLayout.VERTICAL);
-        GradientDrawable panelBg = new GradientDrawable();
-        panelBg.setColor(0xDD0B0E12);
-        panelBg.setCornerRadius(6 * d);
-        panelBg.setStroke((int) Math.max(1, d), 0x88A9C4E4);
-        panel.setBackground(panelBg);
-        panel.setPadding((int) (14 * d), (int) (10 * d), (int) (14 * d), (int) (12 * d));
+        GradientDrawable outerBg = new GradientDrawable();
+        outerBg.setColor(0xD8050608);
+        outerBg.setCornerRadius(0f);
+        outerBg.setStroke((int) Math.max(1, d), 0xFF8C8C8C);
+        panel.setBackground(outerBg);
 
-        // Title bar (PC style)
+        // 1:1 PC Caption bar from sampgui.png Rect(17, 269, 241, 287)
+        FrameLayout capFrame = new FrameLayout(activity);
+        if (sgCaption != null) {
+            ImageView capImg = new ImageView(activity);
+            capImg.setImageBitmap(sgCaption);
+            capImg.setScaleType(ImageView.ScaleType.FIT_XY);
+            capImg.setAlpha(0.85f);
+            capFrame.addView(capImg, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        } else {
+            capFrame.setBackgroundColor(0xDD0A0A0A);
+        }
         TextView titleView = new TextView(activity);
         SpannableStringBuilder titleSp = new SpannableStringBuilder();
-        appendColored(titleSp, caption, 0xFFA9C4E4);
+        appendColored(titleSp, caption, 0xFFD2D2D2);
         titleView.setText(titleSp);
-        titleView.setTextSize(14f);
+        titleView.setTextSize(12f);
         titleView.setTypeface(Typeface.SANS_SERIF, Typeface.BOLD);
-        titleView.setShadowLayer(2f, 1f, 1f, Color.BLACK);
-        titleView.setPadding(0, 0, 0, (int) (8 * d));
-        panel.addView(titleView);
+        titleView.setShadowLayer(1.5f, 1f, 1f, Color.BLACK);
+        titleView.setSingleLine(true);
+        titleView.setEllipsize(TextUtils.TruncateAt.END);
+        titleView.setPadding((int) (8 * d), (int) (4 * d), (int) (8 * d), (int) (4 * d));
+        capFrame.addView(titleView);
+        panel.addView(capFrame, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        View divider = new View(activity);
-        divider.setBackgroundColor(0x44FFFFFF);
-        panel.addView(divider, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, (int) Math.max(1, d)));
+        // Body area (sharp PC spacing)
+        LinearLayout bodyWrap = new LinearLayout(activity);
+        bodyWrap.setOrientation(LinearLayout.VERTICAL);
+        bodyWrap.setPadding((int) (10 * d), (int) (8 * d), (int) (10 * d), (int) (8 * d));
 
         final EditText[] inputHolder = new EditText[1];
-        ScrollView bodyScroll = new ScrollView(activity);
-        LinearLayout.LayoutParams scrollParams = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        scrollParams.topMargin = (int) (8 * d);
-        scrollParams.weight = 1f;
+        int maxListH = (int) (screenH * 0.52f);
 
         if (style == 2 || style == 4 || style == 5) {
-            // LIST / TABLIST / TABLIST_HEADERS
-            LinearLayout listBox = new LinearLayout(activity);
-            listBox.setOrientation(LinearLayout.VERTICAL);
+            // LIST / TABLIST / TABLIST_HEADERS using sampgui.png listbox + scrollbar + crimson highlight
             String[] rows = info.split("\n");
             int startRow = (style == 5 && rows.length > 0) ? 1 : 0;
             if (style == 5 && rows.length > 0) {
-                TextView hdr = new TextView(activity);
-                SpannableStringBuilder hsp = new SpannableStringBuilder();
-                appendColored(hsp, rows[0].replace('\t', ' '), 0xFFA9C4E4);
-                hdr.setText(hsp);
-                hdr.setTextSize(12f);
-                hdr.setTypeface(Typeface.SANS_SERIF, Typeface.BOLD);
-                hdr.setPadding((int) (6 * d), (int) (4 * d), (int) (6 * d), (int) (5 * d));
-                listBox.addView(hdr);
+                bodyWrap.addView(makeTabRow(rows[0], true, false, 0xFFA9C4E4, d));
             }
-            final TextView[] rowViews = new TextView[Math.max(0, rows.length - startRow)];
+            int scrollW = (int) (14 * d);
+            LinearLayout listOuter = new LinearLayout(activity);
+            listOuter.setOrientation(LinearLayout.HORIZONTAL);
+            GradientDrawable lb = new GradientDrawable();
+            lb.setColor(0x99000000);
+            lb.setCornerRadius(0f);
+            lb.setStroke((int) Math.max(1, d), 0xFFB0B0B0);
+            listOuter.setBackground(lb);
+            int p = (int) Math.max(1, d);
+            listOuter.setPadding(p, p, p, p);
+
+            FrameLayout listFrame = new FrameLayout(activity);
+            if (sgListBg != null) {
+                ImageView bgImg = new ImageView(activity);
+                bgImg.setImageBitmap(sgListBg);
+                bgImg.setScaleType(ImageView.ScaleType.FIT_XY);
+                bgImg.setAlpha(0.85f);
+                listFrame.addView(bgImg, new FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+            }
+            ScrollView sc = new ScrollView(activity);
+            sc.setVerticalScrollBarEnabled(false);
+            LinearLayout listBox = new LinearLayout(activity);
+            listBox.setOrientation(LinearLayout.VERTICAL);
+
+            final LinearLayout[] rowViews = new LinearLayout[Math.max(0, rows.length - startRow)];
             for (int r = startRow; r < rows.length; r++) {
                 final int itemIndex = r - startRow;
-                final TextView rv = new TextView(activity);
-                SpannableStringBuilder rsp = new SpannableStringBuilder();
-                appendColored(rsp, rows[r].replace("\t", "    "), Color.WHITE);
-                rv.setText(rsp);
-                rv.setTextSize(12.5f);
-                rv.setShadowLayer(1.5f, 0.5f, 0.5f, Color.BLACK);
-                rv.setPadding((int) (8 * d), (int) (6 * d), (int) (8 * d), (int) (6 * d));
-                rv.setBackgroundColor(itemIndex == 0 ? 0x66A02020 : 0x00000000);
+                final LinearLayout rv = makeTabRow(rows[r], false, itemIndex == 0, 0xFFFFFFFF, d);
                 rv.setOnClickListener(v -> {
                     selectedListItem = itemIndex;
                     for (int k = 0; k < rowViews.length; k++) {
                         if (rowViews[k] != null)
-                            rowViews[k].setBackgroundColor(k == itemIndex ? 0x66A02020 : 0x00000000);
+                            rowViews[k].setBackgroundColor(k == itemIndex ? 0xCC8A0C12 : 0x00000000);
                     }
                 });
                 rowViews[itemIndex] = rv;
                 listBox.addView(rv, new LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
             }
-            bodyScroll.addView(listBox);
+            sc.addView(listBox);
+            listFrame.addView(sc, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+            listOuter.addView(listFrame, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
+            listOuter.addView(makeSampScrollbar(sc, listBox, scrollW, maxListH, d),
+                    new LinearLayout.LayoutParams(scrollW, ViewGroup.LayoutParams.MATCH_PARENT));
+
+            int estH = Math.min(maxListH, Math.max((int) (110 * d), rowViews.length * (int) (24 * d)));
+            bodyWrap.addView(listOuter, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, estH));
         } else {
             // MSGBOX / INPUT / PASSWORD
+            ScrollView bodyScroll = new ScrollView(activity);
             LinearLayout content = new LinearLayout(activity);
             content.setOrientation(LinearLayout.VERTICAL);
+
             TextView body = new TextView(activity);
             SpannableStringBuilder bsp = new SpannableStringBuilder();
-            appendColored(bsp, info, 0xFFEAEAEA);
+            appendColored(bsp, info, 0xFFBEBEBE);
             body.setText(bsp);
-            body.setTextSize(12.5f);
-            body.setShadowLayer(1.5f, 0.5f, 0.5f, Color.BLACK);
+            body.setTextSize(11.5f);
+            body.setTypeface(Typeface.SANS_SERIF, Typeface.BOLD);
+            body.setShadowLayer(1.5f, 1f, 1f, Color.BLACK);
             body.setLineSpacing(0f, 1.12f);
             content.addView(body);
+            bodyScroll.addView(content);
+            bodyWrap.addView(bodyScroll, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
             if (style == 1 || style == 3) {
                 EditText et = new EditText(activity);
                 et.setSingleLine(true);
                 et.setTextColor(Color.WHITE);
-                et.setHintTextColor(0xFF8899AA);
-                et.setTextSize(13f);
+                et.setHintTextColor(0xFF777777);
+                et.setTextSize(12f);
                 et.setInputType(style == 3
                         ? (InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD)
                         : InputType.TYPE_CLASS_TEXT);
-                GradientDrawable inBg = new GradientDrawable();
-                inBg.setColor(0xCC000000);
-                inBg.setCornerRadius(4 * d);
-                inBg.setStroke((int) Math.max(1, d), 0xAAFFFFFF);
-                et.setBackground(inBg);
-                et.setPadding((int) (10 * d), (int) (7 * d), (int) (10 * d), (int) (7 * d));
+                if (sgEditBg != null) {
+                    et.setBackground(new BitmapDrawable(activity.getResources(), sgEditBg));
+                } else {
+                    GradientDrawable inBg = new GradientDrawable();
+                    inBg.setColor(0xDD000000);
+                    inBg.setCornerRadius(0f);
+                    inBg.setStroke((int) Math.max(1, d), 0xFFAAAAAA);
+                    et.setBackground(inBg);
+                }
+                et.setPadding((int) (8 * d), (int) (5 * d), (int) (8 * d), (int) (5 * d));
                 LinearLayout.LayoutParams etParams = new LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-                etParams.topMargin = (int) (10 * d);
-                content.addView(et, etParams);
+                        ViewGroup.LayoutParams.MATCH_PARENT, (int) (32 * d));
+                etParams.topMargin = (int) (8 * d);
+                bodyWrap.addView(et, etParams);
                 inputHolder[0] = et;
             }
-            bodyScroll.addView(content);
         }
-        panel.addView(bodyScroll, scrollParams);
+        panel.addView(bodyWrap);
 
-        // PC-style button row
+        // PC-style button row using sampgui.png button sprite Rect(0, 0, 136, 54)
         LinearLayout btnRow = new LinearLayout(activity);
         btnRow.setOrientation(LinearLayout.HORIZONTAL);
         btnRow.setGravity(Gravity.CENTER);
         LinearLayout.LayoutParams rowParams = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        rowParams.topMargin = (int) (12 * d);
+        rowParams.bottomMargin = (int) (8 * d);
 
         Button b1 = makeDialogButton(btn1.isEmpty() ? "OK" : btn1, d);
         b1.setOnClickListener(v -> {
@@ -462,7 +523,7 @@ final class SampUiHelper {
 
         if (btn2 != null && !btn2.isEmpty()) {
             View gap = new View(activity);
-            btnRow.addView(gap, new LinearLayout.LayoutParams((int) (10 * d), 1));
+            btnRow.addView(gap, new LinearLayout.LayoutParams((int) (8 * d), 1));
             Button b2 = makeDialogButton(btn2, d);
             b2.setOnClickListener(v -> {
                 String txt = inputHolder[0] != null ? inputHolder[0].getText().toString() : "";
@@ -474,10 +535,11 @@ final class SampUiHelper {
         panel.addView(btnRow, rowParams);
 
         host.onTypingChanged(true);
-        sampDialog = new AlertDialog.Builder(activity)
-                .setView(panel)
-                .setCancelable(btn2 != null && !btn2.isEmpty())
-                .create();
+        sampDialog = new Dialog(activity);
+        sampDialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        sampDialog.setContentView(panel);
+        sampDialog.setCancelable(btn2 != null && !btn2.isEmpty());
+        sampDialog.setCanceledOnTouchOutside(false);
         sampDialog.setOnCancelListener(dlg -> {
             String txt = inputHolder[0] != null ? inputHolder[0].getText().toString() : "";
             host.onSendDialogResponse(dialogId, 0, selectedListItem, txt);
@@ -489,6 +551,10 @@ final class SampUiHelper {
         Window w = sampDialog.getWindow();
         if (w != null) {
             w.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+            w.setDimAmount(0f);
+            int targetW = (style == 2 || style == 4 || style == 5)
+                    ? (int) (screenW * 0.56f) : Math.min((int) (screenW * 0.52f), (int) (460 * d));
+            w.setLayout(targetW, ViewGroup.LayoutParams.WRAP_CONTENT);
             if (inputHolder[0] != null)
                 w.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE);
         }
@@ -497,23 +563,103 @@ final class SampUiHelper {
             inputHolder[0].requestFocus();
     }
 
+    private LinearLayout makeTabRow(String raw, boolean header, boolean selected, int defColor, float d) {
+        LinearLayout row = new LinearLayout(activity);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setPadding((int) (6 * d), (int) (3 * d), (int) (6 * d), (int) (3 * d));
+        row.setBackgroundColor(selected ? 0xCC8A0C12 : 0x00000000);
+        String[] cols = raw.split("\t", -1);
+        for (int c = 0; c < cols.length; c++) {
+            TextView tv = new TextView(activity);
+            SpannableStringBuilder sp = new SpannableStringBuilder();
+            appendColored(sp, cols[c], defColor);
+            tv.setText(sp);
+            tv.setTextSize(11f);
+            tv.setTypeface(Typeface.SANS_SERIF, (header || selected) ? Typeface.BOLD : Typeface.NORMAL);
+            tv.setShadowLayer(1.5f, 0.8f, 0.8f, Color.BLACK);
+            tv.setSingleLine(true);
+            tv.setEllipsize(TextUtils.TruncateAt.END);
+            float wt = (cols.length == 1) ? 1f : (c == 0 ? 1.5f : 1f);
+            tv.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, wt));
+            row.addView(tv);
+        }
+        return row;
+    }
+
+    private LinearLayout makeSampScrollbar(ScrollView sc, LinearLayout list, int scrollW, int estH, float d) {
+        LinearLayout sbCol = new LinearLayout(activity);
+        sbCol.setOrientation(LinearLayout.VERTICAL);
+        sbCol.setBackgroundColor(0xCC0A0A0A);
+        if (sgScrollUp != null) {
+            ImageView up = new ImageView(activity);
+            up.setImageBitmap(sgScrollUp);
+            up.setScaleType(ImageView.ScaleType.FIT_XY);
+            up.setOnClickListener(v -> sc.smoothScrollBy(0, -(int) (90 * d)));
+            sbCol.addView(up, new LinearLayout.LayoutParams(scrollW, scrollW));
+        }
+        FrameLayout trackBox = new FrameLayout(activity);
+        if (sgScrollTrack != null) {
+            ImageView tr = new ImageView(activity);
+            tr.setImageBitmap(sgScrollTrack);
+            tr.setScaleType(ImageView.ScaleType.FIT_XY);
+            trackBox.addView(tr, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        }
+        final View thumbView;
+        if (sgScrollThumb != null) {
+            ImageView th = new ImageView(activity);
+            th.setImageBitmap(sgScrollThumb);
+            th.setScaleType(ImageView.ScaleType.FIT_XY);
+            thumbView = th;
+        } else {
+            View th = new View(activity);
+            th.setBackgroundColor(0xFFB8B8B8);
+            thumbView = th;
+        }
+        final int thumbH = Math.max((int) (22 * d), (int) (estH * 0.22f));
+        final FrameLayout.LayoutParams thumbLp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, thumbH);
+        trackBox.addView(thumbView, thumbLp);
+        sc.setOnScrollChangeListener((v, scrollX, scrollY, oldScrollX, oldScrollY) -> {
+            int maxScroll = Math.max(1, list.getHeight() - sc.getHeight());
+            int avail = Math.max(0, trackBox.getHeight() - thumbH);
+            thumbLp.topMargin = Math.min(avail, Math.max(0, Math.round(avail * (scrollY / (float) maxScroll))));
+            thumbView.setLayoutParams(thumbLp);
+        });
+        sbCol.addView(trackBox, new LinearLayout.LayoutParams(scrollW, 0, 1f));
+        if (sgScrollDown != null) {
+            ImageView dn = new ImageView(activity);
+            dn.setImageBitmap(sgScrollDown);
+            dn.setScaleType(ImageView.ScaleType.FIT_XY);
+            dn.setOnClickListener(v -> sc.smoothScrollBy(0, (int) (90 * d)));
+            sbCol.addView(dn, new LinearLayout.LayoutParams(scrollW, scrollW));
+        }
+        return sbCol;
+    }
+
     private Button makeDialogButton(String text, float d) {
         Button b = new Button(activity);
         SpannableStringBuilder sp = new SpannableStringBuilder();
-        appendColored(sp, text, Color.WHITE);
+        appendColored(sp, text, 0xFFDCDCDC);
         b.setText(sp);
         b.setAllCaps(false);
-        b.setTextSize(12.5f);
+        b.setTextSize(11f);
         b.setTypeface(Typeface.SANS_SERIF, Typeface.BOLD);
-        b.setMinWidth((int) (96 * d));
+        b.setShadowLayer(1.5f, 1f, 1f, Color.BLACK);
+        b.setMinWidth((int) (88 * d));
+        b.setMinimumHeight(0);
         b.setPadding((int) (14 * d), 0, (int) (14 * d), 0);
-        GradientDrawable bg = new GradientDrawable();
-        bg.setColor(0xDD1A1F26);
-        bg.setCornerRadius(14 * d);
-        bg.setStroke((int) Math.max(1, d), 0xCCFFFFFF);
-        b.setBackground(bg);
+        if (sgButton != null) {
+            b.setBackground(new BitmapDrawable(activity.getResources(), sgButton));
+        } else {
+            GradientDrawable bg = new GradientDrawable();
+            bg.setColor(0xDD1A1A1A);
+            bg.setCornerRadius(0f);
+            bg.setStroke((int) Math.max(1, d), 0xFFBBBBBB);
+            b.setBackground(bg);
+        }
         b.setLayoutParams(new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, (int) (34 * d)));
+                ViewGroup.LayoutParams.WRAP_CONTENT, (int) (28 * d)));
         return b;
     }
 
@@ -573,6 +719,9 @@ final class SampUiHelper {
             if (atlas == null || atlas.getWidth() < 300 || atlas.getHeight() < 300) return;
             float sx = atlas.getWidth() / 512f;
             float sy = atlas.getHeight() / 512f;
+            sgCaption = cropScaled(atlas, 17, 269, 241, 287, sx, sy);
+            sgButton = cropScaled(atlas, 0, 0, 136, 54, sx, sy);
+            sgEditBg = cropScaled(atlas, 7, 81, 247, 123, sx, sy);
             sgListBg = cropScaled(atlas, 7, 123, 241, 265, sx, sy);
             sgScrollUp = cropScaled(atlas, 243, 124, 265, 144, sx, sy);
             sgScrollTrack = cropScaled(atlas, 243, 144, 265, 155, sx, sy);
@@ -599,25 +748,19 @@ final class SampUiHelper {
         float d = activity.getResources().getDisplayMetrics().density;
         int screenW = activity.getResources().getDisplayMetrics().widthPixels;
         int screenH = activity.getResources().getDisplayMetrics().heightPixels;
-        // Exact PC 800x600 aspect ratio inside screen height
+        // Exact PC 800x600 aspect ratio (wide landscape box, using raw Dialog so Android doesn't clamp width)
         int panelH = (int) (screenH * 0.72f);
-        int panelW = Math.min((int) (screenW * 0.76f), Math.round(panelH * (800f / 600f)));
-        int headerH = (int) (42 * d);
+        int panelW = Math.min((int) (screenW * 0.74f), Math.round(panelH * (800f / 600f)));
+        int headerH = (int) (38 * d);
         int listH = Math.max((int) (140 * d), panelH - headerH);
         int scrollW = (int) (14 * d);
 
-        // Parse hostname + online count from HUD status line
-        String hostTitle = "SA-MP 0.3.DL-R1";
+        // Use remembered real hostname so disconnected state doesn't overwrite it
+        String hostTitle = lastHostName;
         int onlineCount = 0;
         if (statusView != null) {
             String st = statusView.getText().toString();
-            String[] sp = st.split("\\|");
-            if (sp.length >= 2) {
-                hostTitle = sp[1].trim();
-                int idx = hostTitle.lastIndexOf(" (ID ");
-                if (idx > 0) hostTitle = hostTitle.substring(0, idx).trim();
-            }
-            for (String seg : sp) {
+            for (String seg : st.split("\\|")) {
                 String t = seg.trim();
                 if (t.endsWith(" online")) {
                     try { onlineCount = Integer.parseInt(t.replace(" online", "").trim()); }
@@ -650,6 +793,7 @@ final class SampUiHelper {
         hostTv.setShadowLayer(2f, 1f, 1f, Color.BLACK);
         hostTv.setSingleLine(true);
         hostTv.setEllipsize(TextUtils.TruncateAt.END);
+        hostTv.setPadding(0, 0, (int) (16 * d), 0);
         titleRow.addView(hostTv, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
         TextView countTv = new TextView(activity);
@@ -733,60 +877,17 @@ final class SampUiHelper {
         listOuter.addView(listFrame, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
 
         // PC scrollbar strip from sampgui.png (up arrow / track + thumb / down arrow)
-        LinearLayout sbCol = new LinearLayout(activity);
-        sbCol.setOrientation(LinearLayout.VERTICAL);
-        sbCol.setBackgroundColor(0xCC0A0A0A);
-        if (sgScrollUp != null) {
-            ImageView up = new ImageView(activity);
-            up.setImageBitmap(sgScrollUp);
-            up.setScaleType(ImageView.ScaleType.FIT_XY);
-            up.setOnClickListener(v -> sc.smoothScrollBy(0, -(int) (90 * d)));
-            sbCol.addView(up, new LinearLayout.LayoutParams(scrollW, scrollW));
-        }
-        FrameLayout trackBox = new FrameLayout(activity);
-        if (sgScrollTrack != null) {
-            ImageView tr = new ImageView(activity);
-            tr.setImageBitmap(sgScrollTrack);
-            tr.setScaleType(ImageView.ScaleType.FIT_XY);
-            trackBox.addView(tr, new FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-        }
-        final View thumbView;
-        if (sgScrollThumb != null) {
-            ImageView th = new ImageView(activity);
-            th.setImageBitmap(sgScrollThumb);
-            th.setScaleType(ImageView.ScaleType.FIT_XY);
-            thumbView = th;
-        } else {
-            View th = new View(activity);
-            th.setBackgroundColor(0xFFB8B8B8);
-            thumbView = th;
-        }
-        final int thumbH = Math.max((int) (24 * d), (int) (listH * 0.22f));
-        final FrameLayout.LayoutParams thumbLp = new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, thumbH);
-        trackBox.addView(thumbView, thumbLp);
-        sc.setOnScrollChangeListener((v, scrollX, scrollY, oldScrollX, oldScrollY) -> {
-            int maxScroll = Math.max(1, list.getHeight() - sc.getHeight());
-            int avail = Math.max(0, trackBox.getHeight() - thumbH);
-            thumbLp.topMargin = Math.min(avail, Math.max(0, Math.round(avail * (scrollY / (float) maxScroll))));
-            thumbView.setLayoutParams(thumbLp);
-        });
-        sbCol.addView(trackBox, new LinearLayout.LayoutParams(scrollW, 0, 1f));
-        if (sgScrollDown != null) {
-            ImageView dn = new ImageView(activity);
-            dn.setImageBitmap(sgScrollDown);
-            dn.setScaleType(ImageView.ScaleType.FIT_XY);
-            dn.setOnClickListener(v -> sc.smoothScrollBy(0, (int) (90 * d)));
-            sbCol.addView(dn, new LinearLayout.LayoutParams(scrollW, scrollW));
-        }
-        listOuter.addView(sbCol, new LinearLayout.LayoutParams(scrollW, ViewGroup.LayoutParams.MATCH_PARENT));
+        listOuter.addView(makeSampScrollbar(sc, list, scrollW, listH, d),
+                new LinearLayout.LayoutParams(scrollW, ViewGroup.LayoutParams.MATCH_PARENT));
 
         panel.addView(listOuter, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, listH));
 
         host.onTypingChanged(true);
-        scoreDialog = new AlertDialog.Builder(activity).setView(panel).setCancelable(true).create();
+        scoreDialog = new Dialog(activity);
+        scoreDialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        scoreDialog.setContentView(panel);
+        scoreDialog.setCancelable(true);
         scoreDialog.setCanceledOnTouchOutside(true);
         scoreDialog.setOnDismissListener(dlg -> {
             scoreDialog = null;

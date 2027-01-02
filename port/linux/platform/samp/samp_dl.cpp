@@ -1655,15 +1655,6 @@ static void OnRpcModelsFinished(RPCParameters *)
     } else {
         PumpDownloadQueueLocked();
     }
-    // After 0.3.DL finishes downloading, request initial class 0 once (matches SampSourceClone localplayer.cpp:1255)
-    if (!g_sentInitialClassReq) {
-        g_sentInitialClassReq = true;
-        fprintf(stderr, "samp-dl: sending initial RequestClass(0) after FinishedDownloading\n");
-        OutMsg rc;
-        rc.kind = OutMsg::REQUEST_CLASS;
-        rc.classId = 0;
-        g_outQueue.push_back(std::move(rc));
-    }
 }
 
 static void OnPacketPlayerSync(RakNet::BitStream &bs)
