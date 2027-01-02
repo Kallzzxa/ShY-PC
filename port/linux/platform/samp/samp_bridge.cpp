@@ -25,6 +25,7 @@
 #include "Core/Pools.h"
 #include "Core/Timer.h"
 #include "Core/World.h"
+#include "Collision/ColPoint.h"
 #include "Core/zones.h"
 #include "Core/player.h"
 #include "FrontEnd/hud.h"
