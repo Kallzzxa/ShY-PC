@@ -64,7 +64,7 @@ public class GameActivity extends SDLActivity {
             if (sampModeActive && sampUi != null) {
                 sampUi.updateOverlays(nativeSampOverlays(), nativeSampKillfeed(),
                         nativeSampTextDraws(), nativeSampDownloadStatus(), nativeSampDownloadTask());
-                sampUi.update(nativeSampHud(), nativeSampChatLines(), nativeSampDialog(), nativeSampGameText());
+                sampUi.update(nativeSampHud(), nativeSampChatLines(), nativeSampDialog(), nativeSampGameText(), nativeSampExtra());
                 // Poll at 16ms (~60 FPS VSYNC) so nametags & HP/armour bars glide smoothly like PC
                 coopHandler.postDelayed(this, 16);
                 return;
@@ -156,6 +156,16 @@ public class GameActivity extends SDLActivity {
                 @Override
                 public void onDownloadDone(int seq, boolean success) {
                     nativeSampDownloadDone(seq, success);
+                }
+
+                @Override
+                public void onClickTextDraw(int textDrawId) {
+                    nativeSampClickTextDraw(textDrawId);
+                }
+
+                @Override
+                public void onClickPlayer(int playerId) {
+                    nativeSampClickPlayer(playerId);
                 }
             });
             sampUi.attach(mLayout);
@@ -421,6 +431,12 @@ public class GameActivity extends SDLActivity {
     private static native void nativeSampDownloadDone(int seq, boolean success);
 
     private static native void nativeSampChat(String text);
+
+    private static native String nativeSampExtra();
+
+    private static native void nativeSampClickTextDraw(int id);
+
+    private static native void nativeSampClickPlayer(int id);
 
     @Override
     public void onWindowFocusChanged(boolean hasFocus) {

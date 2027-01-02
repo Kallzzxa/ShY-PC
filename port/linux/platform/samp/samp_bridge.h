@@ -23,6 +23,9 @@ void PortSampDownloadDone(int seq, int success);
 void PortSampDownloadStatus(char *out, int size);
 void PortSampKillfeed(char *out, int size);
 void PortSampTextDraws(char *out, int size);
+void PortSampExtra(char *out, int size);
+void PortSampClickTextDraw(int textDrawId);
+void PortSampClickPlayer(int playerId);
 
 #ifdef __cplusplus
 }

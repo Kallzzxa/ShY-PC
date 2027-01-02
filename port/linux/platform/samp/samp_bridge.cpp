@@ -103,6 +103,7 @@ static char s_dlStatusText[256];
 static char s_dlTaskText[1200];
 static char s_killfeedText[1024];
 static char s_textDrawText[262144];
+static char s_extraText[1024];
 
 struct CustomModelSlot {
     int used;
@@ -1335,11 +1336,11 @@ static void UpdateUiBuffers(const SampDlState &st)
             if (boxAlpha == 0) boxAlpha = 255;
         }
         tn += snprintf(tdBuf + tn, sizeof(tdBuf) - tn,
-                       "%.2f\t%.2f\t%06X\t%.2f\t%s\t%d\t%d\t%.2f\t%.2f\t%06X\t%u\n",
+                       "%.2f\t%.2f\t%06X\t%.2f\t%s\t%d\t%d\t%.2f\t%.2f\t%06X\t%u\t%d\t%d\t%d\n",
                        tds[i].x / 640.0f, tds[i].y / 480.0f, rgb, tds[i].letterH, single,
                        (int)tds[i].style, (int)tds[i].flags,
                        tds[i].lineWidth / 640.0f, tds[i].lineHeight / 480.0f,
-                       boxRgb, boxAlpha);
+                       boxRgb, boxAlpha, tds[i].id, (int)tds[i].selectable, tds[i].modelId);
     }
 
     char gtBuf[320];
@@ -1353,7 +1354,13 @@ static void UpdateUiBuffers(const SampDlState &st)
     s_showNameTags = st.showNameTags;
     s_nameTagDist = st.nameTagDrawDist;
 
+    char extraBuf[1024];
+    snprintf(extraBuf, sizeof(extraBuf), "%d\n%s\n%d\n%08X\n%d",
+             st.audioSeq, st.audioUrl, st.selectTextDraw,
+             st.selectTextDrawColor, st.wantedLevel);
+
     pthread_mutex_lock(&s_uiLock);
+    snprintf(s_extraText, sizeof(s_extraText), "%s", extraBuf);
     snprintf(s_hudText, sizeof(s_hudText), "%s", hud);
     snprintf(s_chatText, sizeof(s_chatText), "%s", chat);
     snprintf(s_dialogText, sizeof(s_dialogText), "%s", dlgBuf);
@@ -1869,4 +1876,16 @@ extern "C" void PortSampDialogRespond(int dialogId, int button, int listItem, co
     pthread_mutex_lock(&s_uiLock);
     s_dialogText[0] = '\0';
     pthread_mutex_unlock(&s_uiLock);
+}
+
+extern "C" void PortSampExtra(char *out, int size) { CopyUiBuffer(s_extraText, out, size); }
+extern "C" void PortSampClickTextDraw(int textDrawId)
+{
+    if (!s_sampEnabled) return;
+    SampDlSendClickTextDraw(textDrawId);
+}
+extern "C" void PortSampClickPlayer(int playerId)
+{
+    if (!s_sampEnabled) return;
+    SampDlSendClickPlayer(playerId, 0);
 }

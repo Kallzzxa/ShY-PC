@@ -31,6 +31,9 @@ import android.widget.LinearLayout;
 import android.widget.RelativeLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
+import android.media.MediaPlayer;
+import android.view.KeyEvent;
+import java.util.ArrayList;
 
 import java.io.File;
 import java.io.FileOutputStream;
@@ -51,6 +54,8 @@ final class SampUiHelper {
         void onSendDialogResponse(int dialogId, int button, int listItem, String input);
         void onSpawn();
         void onDownloadDone(int seq, boolean success);
+        void onClickTextDraw(int textDrawId);
+        void onClickPlayer(int playerId);
     }
 
     private final Activity activity;
@@ -70,6 +75,12 @@ final class SampUiHelper {
     private int activeDownloadSeq = -1;
     private int selectedListItem = 0;
     private String lastHostName = "SA-MP 0.3.DL-R1";
+    private int lastAudioSeq = -1;
+    private MediaPlayer audioPlayer;
+    private final ArrayList<String> chatHistory = new ArrayList<>();
+    private int chatHistoryIdx = -1;
+    private long lastRowClickMs = 0;
+    private int lastRowClicked = -1;
 
     // Cropped sprites from user's sampgui.png (512x512, exact DXUT rects from ReSAMP DXUTGui.cpp:755-858)
     private boolean sampGuiLoaded = false;
@@ -256,7 +267,38 @@ final class SampUiHelper {
         }, "samp-dl-http").start();
     }
 
-    void update(String hud, String chatLinesRaw, String dialogRaw, String gameTextRaw) {
+    void update(String hud, String chatLinesRaw, String dialogRaw, String gameTextRaw, String extraRaw) {
+        if (extraRaw != null && !extraRaw.isEmpty()) {
+            String[] ep = extraRaw.split("\n", -1);
+            if (ep.length >= 2) {
+                try {
+                    int seq = Integer.parseInt(ep[0].trim());
+                    if (seq != lastAudioSeq) {
+                        lastAudioSeq = seq;
+                        String url = ep[1].trim();
+                        if (audioPlayer != null) {
+                            try { audioPlayer.stop(); } catch (Throwable ignored) {}
+                            audioPlayer.release();
+                            audioPlayer = null;
+                        }
+                        if (!url.isEmpty()) {
+                            try {
+                                audioPlayer = new MediaPlayer();
+                                audioPlayer.setDataSource(url);
+                                audioPlayer.setOnPreparedListener(MediaPlayer::start);
+                                audioPlayer.prepareAsync();
+                            } catch (Throwable t) {
+                                Log.w("SampAudio", "stream failed: " + t.getMessage());
+                            }
+                        }
+                    }
+                } catch (NumberFormatException ignored) {}
+            }
+            if (ep.length >= 3 && overlayView != null) {
+                boolean sel = "1".equals(ep[2].trim());
+                overlayView.setSelectMode(sel, id -> host.onClickTextDraw(id));
+            }
+        }
         if (statusView != null && hud != null) {
             if (!hud.contentEquals(statusView.getText()))
                 statusView.setText(hud);
@@ -438,10 +480,18 @@ final class SampUiHelper {
                 final int itemIndex = r - startRow;
                 final LinearLayout rv = makeTabRow(rows[r], false, itemIndex == 0, 0xFFFFFFFF, d);
                 rv.setOnClickListener(v -> {
+                    long nowMs = System.currentTimeMillis();
+                    boolean doubleClick = itemIndex == lastRowClicked && nowMs - lastRowClickMs < 450;
+                    lastRowClicked = itemIndex;
+                    lastRowClickMs = nowMs;
                     selectedListItem = itemIndex;
                     for (int k = 0; k < rowViews.length; k++) {
                         if (rowViews[k] != null)
                             rowViews[k].setBackgroundColor(k == itemIndex ? 0xCC8A0C12 : 0x00000000);
+                    }
+                    if (doubleClick) {
+                        dismissDialogOnly();
+                        host.onSendDialogResponse(dialogId, 1, itemIndex, "");
                     }
                 });
                 rowViews[itemIndex] = rv;
@@ -501,6 +551,11 @@ final class SampUiHelper {
                 etParams.topMargin = (int) (8 * d);
                 bodyWrap.addView(et, etParams);
                 inputHolder[0] = et;
+                et.setOnEditorActionListener((v, actionId, event) -> {
+                    dismissDialogOnly();
+                    host.onSendDialogResponse(dialogId, 1, selectedListItem, et.getText().toString());
+                    return true;
+                });
             }
         }
         panel.addView(bodyWrap);
@@ -679,14 +734,45 @@ final class SampUiHelper {
                 .setView(input)
                 .setPositiveButton("Send", (d, w) -> {
                     String text = input.getText().toString().trim();
-                    if (!text.isEmpty())
-                        host.onSendChat(text);
+                    if (!text.isEmpty()) {
+                        chatHistory.add(text);
+                        chatHistoryIdx = -1;
+                        if (text.equals("/q") || text.equals("/quit")) {
+                            activity.finish();
+                        } else if (!text.equals("/pagesize") && !text.startsWith("/pagesize ")
+                                && !text.equals("/fontsize") && !text.startsWith("/fontsize ")) {
+                            host.onSendChat(text);
+                        }
+                    }
                 })
                 .setNegativeButton("Cancel", null)
                 .create();
         chatInputDialog.setOnDismissListener(d -> {
             chatInputDialog = null;
             host.onTypingChanged(false);
+        });
+        input.setOnKeyListener((v, keyCode, event) -> {
+            if (event.getAction() != KeyEvent.ACTION_DOWN || chatHistory.isEmpty())
+                return false;
+            if (keyCode == KeyEvent.KEYCODE_DPAD_UP) {
+                chatHistoryIdx = chatHistoryIdx < 0 ? chatHistory.size() - 1
+                        : Math.max(0, chatHistoryIdx - 1);
+                input.setText(chatHistory.get(chatHistoryIdx));
+                input.setSelection(input.getText().length());
+                return true;
+            }
+            if (keyCode == KeyEvent.KEYCODE_DPAD_DOWN && chatHistoryIdx >= 0) {
+                chatHistoryIdx++;
+                if (chatHistoryIdx >= chatHistory.size()) {
+                    chatHistoryIdx = -1;
+                    input.setText("");
+                } else {
+                    input.setText(chatHistory.get(chatHistoryIdx));
+                    input.setSelection(input.getText().length());
+                }
+                return true;
+            }
+            return false;
         });
         chatInputDialog.show();
         input.requestFocus();
@@ -862,11 +948,21 @@ final class SampUiHelper {
             row.addView(makeScoreCell(cols[2], myIdx == 0 ? Color.WHITE : col, myIdx == 0, 0.4375f));
             row.addView(makeScoreCell(score, myIdx == 0 ? Color.WHITE : col, myIdx == 0, 0.2656f));
             row.addView(makeScoreCell(ping, myIdx == 0 ? Color.WHITE : col, myIdx == 0, 0.2119f));
+            final int rowPlayerId;
+            int parsedPid = -1;
+            try { parsedPid = Integer.parseInt(cols[0].trim()); } catch (NumberFormatException ignored) {}
+            rowPlayerId = parsedPid;
             row.setOnClickListener(v -> {
+                long nowMs = System.currentTimeMillis();
+                boolean doubleClick = myIdx == lastRowClicked && nowMs - lastRowClickMs < 450;
+                lastRowClicked = myIdx;
+                lastRowClickMs = nowMs;
                 for (int k = 0; k < rowRefs.length; k++) {
                     if (rowRefs[k] != null)
                         rowRefs[k].setBackgroundColor(k == myIdx ? 0xCC8A0C12 : 0x00000000);
                 }
+                if (doubleClick && rowPlayerId >= 0)
+                    host.onClickPlayer(rowPlayerId);
             });
             rowRefs[rIdx++] = row;
             list.addView(row);

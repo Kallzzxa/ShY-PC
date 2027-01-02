@@ -7,6 +7,7 @@ import android.graphics.Paint;
 import android.graphics.RectF;
 import android.graphics.Typeface;
 import android.view.View;
+import android.view.MotionEvent;
 
 import java.io.File;
 
@@ -40,6 +41,40 @@ final class SampOverlayView extends View {
     private String killfeedRaw = "";
     private String textDrawRaw = "";
     private String dlStatus = "";
+    private boolean selectMode = false;
+    private java.util.function.IntConsumer clickListener;
+    void setSelectMode(boolean on, java.util.function.IntConsumer listener) {
+        selectMode = on;
+        clickListener = listener;
+        setClickable(on);
+    }
+    @Override
+    public boolean onTouchEvent(MotionEvent e) {
+        if (!selectMode || clickListener == null) return false;
+        if (e.getAction() != MotionEvent.ACTION_UP) return true;
+        float w = getWidth(), h = getHeight();
+        int hitId = -1;
+        for (String line : textDrawRaw.split("\n")) {
+            if (line.isEmpty()) continue;
+            String[] c = line.split("\t", -1);
+            if (c.length < 13) continue;
+            try {
+                if (Integer.parseInt(c[12]) == 0) continue;
+                float tx = Float.parseFloat(c[0]) * w;
+                float ty = Float.parseFloat(c[1]) * h;
+                float lw = Math.max(40f, Float.parseFloat(c[7]) * w);
+                float lh = Math.max(24f, Float.parseFloat(c[8]) * h);
+                int flags = Integer.parseInt(c[6]);
+                float bx = tx;
+                if ((flags & 4) != 0) bx = tx - lw / 2f;
+                else if ((flags & 8) != 0) bx = tx - lw;
+                if (e.getX() >= bx && e.getX() <= bx + lw && e.getY() >= ty && e.getY() <= ty + lh)
+                    hitId = Integer.parseInt(c[11]);
+            } catch (NumberFormatException ignored) {}
+        }
+        clickListener.accept(hitId);
+        return true;
+    }
 
     SampOverlayView(Context context) {
         super(context);
@@ -146,7 +181,7 @@ final class SampOverlayView extends View {
             String[] lines = textDrawRaw.split("\n");
             for (String line : lines) {
                 if (line.isEmpty()) continue;
-                String[] c = line.split("\t", 11);
+                String[] c = line.split("\t", -1);
                 if (c.length < 5) continue;
                 try {
                     float tx = Float.parseFloat(c[0]) * w;
