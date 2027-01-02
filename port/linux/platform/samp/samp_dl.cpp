@@ -83,6 +83,8 @@ enum {
     RPC_ScrRemovePlayerFromVehicle = 71,
     RPC_ScrSetPlayerColor = 72,
     RPC_ScrDisplayGametext = 73,
+    RPC_ScrAttachCameraToObject = 81,
+    RPC_ScrInterpolateCamera = 82,
     RPC_ScrClientMessage = 93,
     RPC_ScrSetWorldTime = 94,
     RPC_ScrCreatePickup = 95,
@@ -92,6 +94,7 @@ enum {
     RPC_ScrTextDrawSetString = 105,
     RPC_ScrSetCheckpoint = 107,
     RPC_ScrStopObject = 122,
+    RPC_ScrTogglePlayerSpectating = 124,
     RPC_RequestClass = 128,
     RPC_RequestSpawn = 129,
     RPC_ConnectionRejected = 130,
@@ -523,6 +526,8 @@ static bool g_sentInitialClassReq = false;
 static bool g_sawModelsInfo = false;
 static uint32_t g_initGameMs = 0;
 static uint32_t g_lastScoreReqMs = 0;
+static uint32_t g_dlAnswerMs = 0;
+static int g_dlSilences = 0;
 
 static void SetStatusLocked(int connState, const std::string &text)
 {
@@ -590,6 +595,7 @@ static void PumpDownloadQueueLocked()
         return;
     }
     g_dlInFlight = true;
+    g_dlAnswerMs = NowMs();
     g_state.isDownloading = 1;
     std::snprintf(g_state.dlStatus, sizeof(g_state.dlStatus),
                   "Downloading models... [%d/%d] (0x%08X.%s)",
@@ -898,6 +904,49 @@ static void OnRpcSetCameraBehindPlayer(RPCParameters *)
 {
     std::lock_guard<std::mutex> lock(g_lock);
     g_state.applyCamBehind = 1;
+}
+
+static void OnRpcInterpolateCamera(RPCParameters *p)
+{
+    RakNet::BitStream bs(p->input, (p->numberOfBitsOfData + 7) / 8, false);
+    bool bMove = false;
+    Vec3Packed from = {0}, to = {0};
+    int32_t timeMs = 0;
+    uint8_t mode = 2;
+    if (!bs.Read(bMove) ||
+        !bs.Read(from.x) || !bs.Read(from.y) || !bs.Read(from.z) ||
+        !bs.Read(to.x) || !bs.Read(to.y) || !bs.Read(to.z) ||
+        !bs.Read(timeMs) || !bs.Read(mode)) return;
+    if (!std::isfinite(from.x) || !std::isfinite(from.y) || !std::isfinite(from.z) ||
+        !std::isfinite(to.x) || !std::isfinite(to.y) || !std::isfinite(to.z)) return;
+    std::lock_guard<std::mutex> lock(g_lock);
+    if (bMove) {
+        g_state.applyInterpMove = 1;
+        g_state.interpMoveFrom[0] = from.x; g_state.interpMoveFrom[1] = from.y; g_state.interpMoveFrom[2] = from.z;
+        g_state.interpMoveTo[0] = to.x; g_state.interpMoveTo[1] = to.y; g_state.interpMoveTo[2] = to.z;
+        g_state.interpMoveTime = timeMs > 0 ? timeMs : 1000;
+        g_state.interpMoveMode = mode;
+    } else {
+        g_state.applyInterpTrack = 1;
+        g_state.interpTrackFrom[0] = from.x; g_state.interpTrackFrom[1] = from.y; g_state.interpTrackFrom[2] = from.z;
+        g_state.interpTrackTo[0] = to.x; g_state.interpTrackTo[1] = to.y; g_state.interpTrackTo[2] = to.z;
+        g_state.interpTrackTime = timeMs > 0 ? timeMs : 1000;
+        g_state.interpTrackMode = mode;
+    }
+}
+
+static void OnRpcTogglePlayerSpectating(RPCParameters *p)
+{
+    RakNet::BitStream bs(p->input, (p->numberOfBitsOfData + 7) / 8, false);
+    uint32_t toggle = 0;
+    if (!bs.Read(toggle)) {
+        uint8_t t8 = 0;
+        if (!bs.Read(t8)) return;
+        toggle = t8;
+    }
+    std::lock_guard<std::mutex> lock(g_lock);
+    g_state.spectating = toggle ? 1 : 0;
+    fprintf(stderr, "samp-dl: TogglePlayerSpectating(%d)\n", g_state.spectating);
 }
 
 static void OnRpcGivePlayerMoney(RPCParameters *p)
@@ -1504,6 +1553,8 @@ static void OnRpcModelFile(RPCParameters *p)
     if (!bs.Read(status)) return;
 
     std::lock_guard<std::mutex> lock(g_lock);
+    g_dlAnswerMs = NowMs();
+    g_dlSilences = 0;
     if (status == TRANSFER_URL) {
         uint8_t ftype = 0; uint32_t crc = 0; std::string url;
         if (!bs.Read(ftype) || !bs.Read(crc) || !ReadText8(bs, url, 255)) return;
@@ -1564,6 +1615,7 @@ static void OnRpcModelFile(RPCParameters *p)
         if (g_directDl.active)
             CloseDirectDlLocked(status == TRANSFER_END);
         g_dlInFlight = false;
+        g_dlTask.active = 0;
         g_state.modelsDone++;
         if (g_state.modelsTotal > 0)
             std::snprintf(g_state.dlStatus, sizeof(g_state.dlStatus),
@@ -1701,6 +1753,24 @@ static void ProcessOutgoing()
     {
         std::lock_guard<std::mutex> lock(g_lock);
         uint32_t now = NowMs();
+        // Timeout stuck 0.3.DL model requests so OpenMP silent CRCs or dead URLs never block dialogs forever
+        if (g_dlInFlight && g_dlAnswerMs > 0) {
+            uint32_t limitMs = g_dlTask.active ? 15000u : (g_dlSilences ? 3000u : 8000u);
+            if (now - g_dlAnswerMs >= limitMs) {
+                fprintf(stderr, "samp-dl: model download timeout (task=%d silence=%d), advancing\n",
+                        g_dlTask.active, g_dlSilences + 1);
+                if (g_directDl.active) CloseDirectDlLocked(false);
+                g_dlTask.active = 0;
+                g_dlInFlight = false;
+                g_state.modelsDone++;
+                if (++g_dlSilences >= 3) {
+                    g_dlQueue.clear();
+                    FinishAllDownloadsLocked();
+                } else {
+                    PumpDownloadQueueLocked();
+                }
+            }
+        }
         // Fallback for non-custom-model servers that never send RPC_ScrModelInfo/FinishedDownloading
         if (g_state.connState >= SAMP_STATE_CONNECTED && !g_sentInitialClassReq &&
             !g_sawModelsInfo && g_initGameMs > 0 && now - g_initGameMs >= 2000) {
@@ -1819,6 +1889,8 @@ static void NetThreadMain()
     RegisterRpc(RPC_ScrSetPlayerCameraPosition, OnRpcSetPlayerCameraPos);
     RegisterRpc(RPC_ScrSetPlayerCameraLookAt, OnRpcSetPlayerCameraLookAt);
     RegisterRpc(RPC_ScrSetCameraBehindPlayer, OnRpcSetCameraBehindPlayer);
+    RegisterRpc(RPC_ScrInterpolateCamera, OnRpcInterpolateCamera);
+    RegisterRpc(RPC_ScrTogglePlayerSpectating, OnRpcTogglePlayerSpectating);
     RegisterRpc(RPC_ScrGivePlayerMoney, OnRpcGivePlayerMoney);
     RegisterRpc(RPC_ScrResetPlayerMoney, OnRpcResetPlayerMoney);
     RegisterRpc(RPC_ScrResetPlayerWeapons, OnRpcResetPlayerWeapons);
@@ -1968,6 +2040,7 @@ extern "C" void SampDlStart(const char *host, int port, const char *nick, const 
         g_dlInFlight = false; g_sentModelsComplete = false;
         g_sentInitialClassReq = false; g_sawModelsInfo = false;
         g_initGameMs = 0; g_lastScoreReqMs = 0;
+        g_dlAnswerMs = 0; g_dlSilences = 0;
         g_host = host ? host : "";
         g_port = port > 0 ? port : 7777;
         g_nick = (nick && nick[0]) ? nick : "ShYPlayer";
@@ -2004,6 +2077,7 @@ extern "C" void SampDlPoll(SampDlState *out)
     g_state.applyWeather = 0; g_state.applyTime = 0; g_state.applyGravity = 0;
     g_state.applyInterior = 0; g_state.applyControllable = 0;
     g_state.applyCamPos = 0; g_state.applyCamLook = 0; g_state.applyCamBehind = 0;
+    g_state.applyInterpMove = 0; g_state.applyInterpTrack = 0;
     g_state.applyMoneySet = 0; g_state.applyMoneyDelta = 0; g_state.moneyDelta = 0;
     g_state.applyResetWeapons = 0; g_state.giveWeaponCount = 0;
     g_state.applyArmedWeapon = 0; g_state.applyPutVehicle = 0; g_state.applyRemoveVehicle = 0;
@@ -2166,6 +2240,8 @@ extern "C" void SampDlCompleteDownloadTask(int seq, int success)
     if (g_dlTask.active && g_dlTask.seq == seq) {
         g_dlTask.active = 0;
         g_dlInFlight = false;
+        g_dlSilences = 0;
+        g_dlAnswerMs = NowMs();
         g_state.modelsDone++;
         if (success)
             MarkCustomModelsReadyLocked();

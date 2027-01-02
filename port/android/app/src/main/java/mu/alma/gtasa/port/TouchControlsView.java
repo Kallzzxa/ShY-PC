@@ -543,6 +543,16 @@ public class TouchControlsView extends View implements Runnable {
             c.ny = sp.getFloat(c.key + "_ny", c.defNy);
             c.sizeMult = clamp(sp.getFloat(c.key + "_sz", 1.0f), MIN_SIZE_MULT, MAX_SIZE_MULT);
         }
+        boolean samp = getContext().getSharedPreferences(LauncherSettings.PREFS, Context.MODE_PRIVATE)
+                .getBoolean(LauncherSettings.KEY_SAMP_MODE, false);
+        if (samp) {
+            for (Control c : controls) {
+                if ("shared_cam".equals(c.key) && c.ny < 0.16f && c.nx > 0.36f && c.nx < 0.59f) {
+                    c.nx = 0.625f;
+                    c.ny = 0.082f;
+                }
+            }
+        }
     }
 
     private void saveCustomLayout() {

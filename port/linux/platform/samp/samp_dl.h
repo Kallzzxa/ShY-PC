@@ -221,6 +221,17 @@ typedef struct SampDlState {
     float camLook[3];
     int camLookStyle;
     int applyCamBehind;
+    int spectating;
+    int applyInterpMove;
+    float interpMoveFrom[3];
+    float interpMoveTo[3];
+    int interpMoveTime;
+    int interpMoveMode;
+    int applyInterpTrack;
+    float interpTrackFrom[3];
+    float interpTrackTo[3];
+    int interpTrackTime;
+    int interpTrackMode;
     int applyMoneySet;
     int applyMoneyDelta;
     int moneyDelta;

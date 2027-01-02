@@ -66,6 +66,13 @@ static int s_pendingLocalSkin = -1;
 static int s_isDownloading = 0;
 static int s_showNameTags = 1;
 static int s_lastCustomModelsVer = -1;
+static int s_scriptCamActive = 0;
+static int s_scriptCamStyle = 2;
+static int s_scriptCamDirty = 0;
+static int s_wasPreSpawnFrozen = 0;
+static CVector s_scriptCamPos(1093.0f, -2036.0f, 90.0f);
+static CVector s_scriptCamLook(384.0f, -1557.0f, 20.0f);
+static CVector s_scriptCamLoadedPos(0.0f, 0.0f, -9999.0f);
 static float s_nameTagDist = 70.0f;
 static unsigned int s_lastSyncMs = 0;
 static char s_host[128];
@@ -216,7 +223,7 @@ static void SyncCustomModels(int version)
     SampDlPollCustomModels(list, SAMP_DL_MAX_CUSTOM_MODELS, &count);
 
     int loadedThisTick = 0;
-    for (int i = 0; i < count && loadedThisTick < 8; i++) {
+    for (int i = 0; i < count && loadedThisTick < 2; i++) {
         const SampDlCustomModel &cm = list[i];
         if (!cm.ready) continue;
         int exists = 0;
@@ -315,7 +322,7 @@ static void SyncCustomModels(int version)
         fprintf(stderr, "samp-dl: loaded custom %s %d (base %d) -> slot %d\n",
                 isPed ? "skin" : "object", cm.serverId, cm.baseModel, gtaModel);
     }
-    if (loadedThisTick == 8)
+    if (loadedThisTick == 2)
         s_lastCustomModelsVer = -1; // keep draining next tick without hitching frame
 }
 
@@ -1118,6 +1125,12 @@ extern "C" void PortSampTick(void)
         TheCamera.SetFadeColour(0, 0, 0);
         TheCamera.Fade(0.0f, CCamera::FADE_IN);
         TheCamera.ProcessFade();
+        // Iconic SA-MP sky/beach camera immediately before server sends SetPlayerCameraPos
+        s_scriptCamActive = 1;
+        s_scriptCamStyle = 2;
+        s_scriptCamPos = CVector(1093.0f, -2036.0f, 90.0f);
+        s_scriptCamLook = CVector(384.0f, -1557.0f, 20.0f);
+        s_scriptCamDirty = 1;
     }
 
     float dt = CTimer::GetTimeStep() / 50.0f;
@@ -1142,15 +1155,82 @@ extern "C" void PortSampTick(void)
         if (st.controllable) CPad::GetPad(0)->EnableControlsScript();
         else CPad::GetPad(0)->DisableControlsScript();
     }
-    if (st.applyCamPos)
-        TheCamera.SetCamPositionForFixedMode(CVector(st.camPos[0], st.camPos[1], st.camPos[2]),
-                                             CVector(0.0f, 0.0f, 0.0f));
-    if (st.applyCamLook) {
-        int16 style = (st.camLookStyle == 1) ? CCamera::TRANS_INTERPOLATION : CCamera::TRANS_JUMP_CUT;
-        TheCamera.TakeControlNoEntity(CVector(st.camLook[0], st.camLook[1], st.camLook[2]),
-                                      style, SCRIPT_CAM_CONTROL);
+    if (st.applyCamPos) {
+        s_scriptCamPos = CVector(st.camPos[0], st.camPos[1], st.camPos[2]);
+        s_scriptCamActive = 1;
+        s_scriptCamDirty = 1;
     }
-    if (st.applyCamBehind) TheCamera.RestoreWithJumpCut();
+    if (st.applyCamLook) {
+        s_scriptCamLook = CVector(st.camLook[0], st.camLook[1], st.camLook[2]);
+        s_scriptCamStyle = (st.camLookStyle == 1) ? CCamera::TRANS_INTERPOLATION : CCamera::TRANS_JUMP_CUT;
+        s_scriptCamActive = 1;
+        s_scriptCamDirty = 1;
+    }
+    if (st.applyInterpMove) {
+        CVector from(st.interpMoveFrom[0], st.interpMoveFrom[1], st.interpMoveFrom[2]);
+        CVector to(st.interpMoveTo[0], st.interpMoveTo[1], st.interpMoveTo[2]);
+        TheCamera.VectorMoveLinear(&to, &from, (float)st.interpMoveTime, st.interpMoveMode == 1);
+        TheCamera.WhoIsInControlOfTheCamera = SCRIPT_CAM_CONTROL;
+        s_scriptCamPos = from;
+        s_scriptCamActive = 1;
+    }
+    if (st.applyInterpTrack) {
+        CVector from(st.interpTrackFrom[0], st.interpTrackFrom[1], st.interpTrackFrom[2]);
+        CVector to(st.interpTrackTo[0], st.interpTrackTo[1], st.interpTrackTo[2]);
+        TheCamera.VectorTrackLinear(&to, &from, (float)st.interpTrackTime, st.interpTrackMode == 1);
+        TheCamera.WhoIsInControlOfTheCamera = SCRIPT_CAM_CONTROL;
+        s_scriptCamLook = from;
+        s_scriptCamActive = 1;
+    }
+    if (st.applyCamBehind) {
+        s_scriptCamActive = 0;
+        s_scriptCamDirty = 0;
+        TheCamera.RestoreWithJumpCut();
+        TheCamera.SetCameraDirectlyBehindForFollowPed_CamOnAString();
+    }
+
+    // Freeze & hide local ped while pre-spawn / spectating so CJ never falls through unloaded collision into gray void
+    int preSpawnOrSpec = (st.connState != SAMP_STATE_SPAWNED || st.spectating) ? 1 : 0;
+    if (preSpawnOrSpec) {
+        ped->m_nPhysicalFlags.bDoGravity = false;
+        ped->SetUsesCollision(false);
+        ped->SetIsVisible(false);
+        ped->m_vecMoveSpeed = CVector(0.0f, 0.0f, 0.0f);
+        CVector holdPos(s_scriptCamPos.x, s_scriptCamPos.y, s_scriptCamPos.z + 5.0f);
+        CVector drift = ped->GetPosition() - holdPos;
+        if (drift.x * drift.x + drift.y * drift.y + drift.z * drift.z > 9.0f) {
+            CWorld::Remove(ped);
+            ped->SetPosition(holdPos);
+            CWorld::Add(ped);
+        }
+        s_wasPreSpawnFrozen = 1;
+        if (!s_scriptCamActive) {
+            s_scriptCamActive = 1;
+            s_scriptCamDirty = 1;
+        }
+    } else if (s_wasPreSpawnFrozen) {
+        s_wasPreSpawnFrozen = 0;
+        ped->m_nPhysicalFlags.bDoGravity = true;
+        ped->SetUsesCollision(true);
+        ped->SetIsVisible(true);
+    }
+
+    if (s_scriptCamActive) {
+        if (s_scriptCamDirty) {
+            s_scriptCamDirty = 0;
+            CVector ld = s_scriptCamPos - s_scriptCamLoadedPos;
+            if (ld.x * ld.x + ld.y * ld.y + ld.z * ld.z > 225.0f) {
+                s_scriptCamLoadedPos = s_scriptCamPos;
+                CStreaming::LoadScene(s_scriptCamPos);
+                CStreaming::LoadSceneCollision(s_scriptCamPos);
+            }
+            TheCamera.SetCamPositionForFixedMode(s_scriptCamPos, CVector(0.0f, 0.0f, 0.0f));
+            TheCamera.TakeControlNoEntity(s_scriptCamLook, (int16)s_scriptCamStyle, SCRIPT_CAM_CONTROL);
+        } else if (TheCamera.WhoIsInControlOfTheCamera != SCRIPT_CAM_CONTROL) {
+            TheCamera.SetCamPositionForFixedMode(s_scriptCamPos, CVector(0.0f, 0.0f, 0.0f));
+            TheCamera.TakeControlNoEntity(s_scriptCamLook, CCamera::TRANS_JUMP_CUT, SCRIPT_CAM_CONTROL);
+        }
+    }
     if (st.applyHealth) ped->m_nHealth = st.setHealth;
     if (st.applyArmour) ped->m_nArmour = st.setArmour;
     if (st.applyMoneySet) {
@@ -1182,14 +1262,21 @@ extern "C" void PortSampTick(void)
     }
     if (st.applyPos) {
         float z = st.setPos[2];
-        if (st.applyPosFindZ) {
-            bool found = false;
-            float gz = CWorld::FindGroundZFor3DCoord(st.setPos[0], st.setPos[1], z + 50.0f, &found, NULL);
-            if (found) z = gz + 1.2f;
+        CVector targetPos(st.setPos[0], st.setPos[1], z);
+        if (!preSpawnOrSpec) {
+            CStreaming::LoadScene(targetPos);
+            CStreaming::LoadSceneCollision(targetPos);
+            if (st.applyPosFindZ) {
+                bool found = false;
+                float gz = CWorld::FindGroundZFor3DCoord(st.setPos[0], st.setPos[1], z + 50.0f, &found, NULL);
+                if (found) z = gz + 1.2f;
+            }
+            targetPos.z = z;
+            CWorld::Remove(ped);
+            ped->SetPosition(targetPos);
+            CWorld::Add(ped);
+            ped->m_vecMoveSpeed = CVector(0.0f, 0.0f, 0.0f);
         }
-        CWorld::Remove(ped);
-        ped->SetPosition(CVector(st.setPos[0], st.setPos[1], z));
-        CWorld::Add(ped);
     }
     if (st.applyRot) {
         float rad = st.setRot * (SAMP_PI / 180.0f);
