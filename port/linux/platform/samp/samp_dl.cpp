@@ -2313,7 +2313,7 @@ static void ProcessOutgoing()
             RakNet::BitStream bs;
             bs.Write(m.a != 0);
             bs.Write(static_cast<uint16_t>(m.b));
-            bs.Write(m.f * 0.33f);
+            bs.Write(m.f);
             bs.Write(static_cast<int32_t>(m.c));
             bs.Write(static_cast<int32_t>(m.d));
             char rpc = static_cast<char>(RPC_OnPlayerGiveTakeDamage);
@@ -2623,6 +2623,12 @@ extern "C" void SampDlPoll(SampDlState *out)
     if (!out) return;
     std::lock_guard<std::mutex> lock(g_lock);
     *out = g_state;
+    // Expose bullet-hit age (ms) instead of the network clock timestamp so
+    // the bridge can judge recency against its own frame time.
+    if (g_state.lastBulletMs) {
+        uint32_t age = NowMs() - g_state.lastBulletMs;
+        out->lastBulletMs = age < 10000 ? age : 10000;
+    }
     out->chatCount = static_cast<int>(g_chat.size());
     for (int i = 0; i < out->chatCount; i++) {
         out->chatColors[i] = g_chat[i].color;

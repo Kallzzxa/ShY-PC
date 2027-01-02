@@ -1757,6 +1757,46 @@ static uint16_t ReadPadKeys(uint16_t *lr, uint16_t *ud)
     return keys;
 }
 
+static int MapPedToPlayerId(CPed *ped)
+{
+    if (!ped) return -1;
+    for (int i = 0; i < SAMP_DL_MAX_REMOTE_PLAYERS; i++)
+        if (s_remotePeds[i].used && s_remotePeds[i].ped == ped)
+            return s_remotePeds[i].playerId;
+    return -1;
+}
+
+static int MapEntityToPlayerId(CEntity *ent)
+{
+    if (!ent) return -1;
+    if (ent->GetIsTypePed())
+        return MapPedToPlayerId((CPed *)ent);
+    if (ent->GetIsTypeVehicle()) {
+        int vid = FindServerVehicleId((CVehicle *)ent);
+        RemoteVehSlot *slot = FindVehSlot(vid);
+        return slot ? slot->driverId : -1;
+    }
+    return -1;
+}
+
+static int BodyPartFromPiece(int piece, float offsetX)
+{
+    // ePedPieceTypes -> SA-MP body part ids
+    switch (piece) {
+    case PED_SPHERE_HEAD:
+    case PED_COL_SPHERE_HEAD: return 9;
+    case PED_SPHERE_UPPERARM_L: return 5;
+    case PED_SPHERE_UPPERARM_R: return 6;
+    case PED_SPHERE_LEG_L: return 7;
+    case PED_SPHERE_LEG_R: return 8;
+    case PED_COL_SPHERE_LEG: return offsetX < 0.0f ? 7 : 8;
+    case PED_COL_SPHERE_MID: return 4;
+    case PED_SPHERE_MIDSECTION: return 4;
+    case PED_SPHERE_CHEST:
+    default: return 3;
+    }
+}
+
 extern "C" void PortSampTick(void)
 {
     if (!s_sampEnabled) return;
@@ -2192,31 +2232,74 @@ extern "C" void PortSampTick(void)
         s_lastLocalVehId = srvVehId;
         s_lastLocalSeat = curSeat;
 
-        // Death notification (OnPlayerDeath) once per life
+        // Death notification (OnPlayerDeath) once per life, with the real
+        // killer/reason: a recent inbound bullet hit on us wins, then the
+        // engine's last-damage inflictor/weapon (fall, drowning, explosion,
+        // vehicle), then unknown suicide.
         float localHp = ped->GetHealth();
+        int bulletRecent = (st.lastBulletKillerId >= 0 && st.lastBulletMs < 3000) ? 1 : 0;
+        int engineRecent = (ped->LastDamagedWeaponType >= 0 &&
+                            now - ped->LastDamagedTime < 5000) ? 1 : 0;
         if (!s_localDeadSent && (localHp <= 0.0f || ped->GetPedState() == PED_DEAD ||
                                  ped->GetPedState() == PED_DIE)) {
             s_localDeadSent = 1;
-            SampDlSendDeath(255, -1);
+            int reason = 255, killer = -1;
+            if (bulletRecent) {
+                reason = st.lastBulletWeapon;
+                killer = st.lastBulletKillerId;
+            } else if (engineRecent) {
+                int wt = ped->LastDamagedWeaponType;
+                killer = MapEntityToPlayerId(ped->pLastDamageEntity);
+                if (wt == WEAPONTYPE_RAMMEDBYCAR || wt == WEAPONTYPE_RUNOVERBYCAR)
+                    reason = 49; // SA-MP vehicle death
+                else if (wt == WEAPONTYPE_EXPLOSION)
+                    reason = 51;
+                else if (wt == WEAPONTYPE_DROWNING)
+                    reason = 53;
+                else if (wt == WEAPONTYPE_FALL)
+                    reason = 54;
+                else if (wt >= 0 && wt < 47)
+                    reason = wt;
+                else
+                    killer = -1;
+            }
+            SampDlSendDeath(reason, killer);
         }
-        // Take-damage report when local health drops (issuer = nearest armed remote)
+        // Take-damage report when local health drops, issuer from the same
+        // sources; nearest armed remote only as a last resort.
         if (!s_localDeadSent && localHp > 0.0f && localHp < s_lastLocalHealth - 0.5f) {
-            int issuer = -1, issuerWep = 0;
-            float bestSq = 120.0f * 120.0f;
-            CVector lp = ped->GetPosition();
-            for (int i = 0; i < SAMP_DL_MAX_REMOTE_PLAYERS; i++) {
-                if (!s_remotePeds[i].used || !s_remotePeds[i].ped) continue;
-                float dx = s_remotePeds[i].curPos.x - lp.x;
-                float dy = s_remotePeds[i].curPos.y - lp.y;
-                float dsq = dx * dx + dy * dy;
-                if (dsq < bestSq) { bestSq = dsq; issuer = s_remotePeds[i].playerId; issuerWep = s_remotePeds[i].weapon; }
+            int issuer = -1, issuerWep = 0, bodyPart = 3;
+            if (bulletRecent) {
+                issuer = st.lastBulletKillerId;
+                issuerWep = st.lastBulletWeapon;
+                bodyPart = st.lastBulletBodyPart;
+            } else if (engineRecent) {
+                issuer = MapEntityToPlayerId(ped->pLastDamageEntity);
+                int wt = ped->LastDamagedWeaponType;
+                issuerWep = (wt >= 0 && wt < 47) ? wt :
+                            (wt == WEAPONTYPE_EXPLOSION ? 51 :
+                             wt == WEAPONTYPE_FALL ? 54 :
+                             wt == WEAPONTYPE_DROWNING ? 53 : 49);
+            } else {
+                float bestSq = 120.0f * 120.0f;
+                CVector lp = ped->GetPosition();
+                for (int i = 0; i < SAMP_DL_MAX_REMOTE_PLAYERS; i++) {
+                    if (!s_remotePeds[i].used || !s_remotePeds[i].ped || s_remotePeds[i].weapon <= 0)
+                        continue;
+                    float dx = s_remotePeds[i].curPos.x - lp.x;
+                    float dy = s_remotePeds[i].curPos.y - lp.y;
+                    float dsq = dx * dx + dy * dy;
+                    if (dsq < bestSq) { bestSq = dsq; issuer = s_remotePeds[i].playerId; issuerWep = s_remotePeds[i].weapon; }
+                }
             }
             SampDlSendGiveTakeDamage(1, issuer < 0 ? 0xFFFF : issuer,
-                                     s_lastLocalHealth - localHp, issuerWep, 3);
+                                     s_lastLocalHealth - localHp, issuerWep, bodyPart);
         }
         if (localHp > 0.0f) s_lastLocalHealth = localHp;
 
-        // Aim + bullet sync while armed on foot
+        // Aim + bullet sync while armed on foot, from the real camera:
+        // SA-MP camMode mapped from the engine cam, zoom from FOV, weapon
+        // state from the weapon, aspect from the screen size.
         if (!myVeh && wep > 0) {
             CVector camFront = TheCamera.GetMatrix().GetForward();
             CVector camPos = TheCamera.GetPosition();
@@ -2224,15 +2307,92 @@ extern "C" void PortSampTick(void)
             float cpos[3] = {camPos.x, camPos.y, camPos.z};
             int ammo = ped->GetWeapon() ? ped->GetWeapon()->GetWeaponAmmoTotal() : 0;
             int wepState = ammo > 1 ? 2 : (ammo == 1 ? 1 : 0);
-            SampDlSendAimSync(4, front, cpos, camFront.z, wepState << 6, 0);
+            if (ped->GetWeapon() && ped->GetWeapon()->GetWeaponState() == WEAPONSTATE_RELOADING)
+                wepState = 3;
+            int camMode = 4;
+            switch (TheCamera.Cams[TheCamera.ActiveCam].Mode) {
+            case CCam::MODE_SNIPER:
+            case CCam::MODE_SNIPER_RUNABOUT: camMode = 7; break;
+            case CCam::MODE_ROCKETLAUNCHER:
+            case CCam::MODE_ROCKETLAUNCHER_RUNABOUT:
+            case CCam::MODE_ROCKETLAUNCHER_HS:
+            case CCam::MODE_ROCKETLAUNCHER_RUNABOUT_HS: camMode = 8; break;
+            case CCam::MODE_FIXED:
+            case CCam::MODE_SPECIAL_FIXED_FOR_SYPHON: camMode = 15; break;
+            case CCam::MODE_BEHINDCAR:
+            case CCam::MODE_AIMWEAPON_FROMCAR: camMode = 18; break;
+            case CCam::MODE_BEHINDBOAT: camMode = 22; break;
+            default: camMode = 4; break;
+            }
+            float fov = TheCamera.FindCamFOV();
+            int zoom6 = (int)((70.0f - fov) * 63.0f / 65.0f);
+            if (zoom6 < 0) zoom6 = 0;
+            if (zoom6 > 63) zoom6 = 63;
+            float aspect = (RsGlobal.screenHeight > 0)
+                               ? (float)RsGlobal.screenWidth / (float)RsGlobal.screenHeight
+                               : 1.777f;
+            int aspectByte = (int)(aspect * 127.5f);
+            if (aspectByte < 0) aspectByte = 0;
+            if (aspectByte > 255) aspectByte = 255;
+            SampDlSendAimSync(camMode, front, cpos, camFront.z,
+                              (wepState << 6) | zoom6, aspectByte);
             if (s_lastLocalWeapon == wep && s_lastLocalAmmo > ammo && ammo >= 0) {
+                // Real hit test along the camera ray: player / vehicle /
+                // object / world, with the collision piece as body part.
                 CVector org = ped->GetPosition();
                 org.z += 0.7f;
-                CVector hit = org + camFront * 120.0f;
+                float range = 120.0f;
+                CWeaponInfo *winfo = CWeaponInfo::GetWeaponInfo((eWeaponType)wep, WEAPONSKILL_STD);
+                if (winfo && winfo->GetWeaponRange() > 1.0f)
+                    range = winfo->GetWeaponRange();
+                if (range < 30.0f) range = 30.0f;
+                if (range > 300.0f) range = 300.0f;
+                CVector rayStart = org + camFront * 1.0f;
+                CVector rayEnd = camPos + camFront * range;
+                CColPoint colPoint;
+                CEntity *hitEnt = NULL;
+                int hitType = 0, hitId = -1, bodyPart = 3;
+                CVector hit = rayEnd;
+                CVector offset(0.0f, 0.0f, 0.0f);
+                if (CWorld::ProcessLineOfSight(rayStart, rayEnd, colPoint, hitEnt,
+                                               true, true, true, true, true,
+                                               false, false, false) && hitEnt) {
+                    hit = colPoint.GetPosition();
+                    if (hitEnt->GetIsTypePed() && hitEnt != (CEntity *)ped) {
+                        int pid = MapPedToPlayerId((CPed *)hitEnt);
+                        if (pid >= 0) {
+                            hitType = 1;
+                            hitId = pid;
+                            offset = hit - hitEnt->GetPosition();
+                            bodyPart = BodyPartFromPiece(colPoint.GetPieceTypeB(), offset.x);
+                        }
+                    } else if (hitEnt->GetIsTypeVehicle()) {
+                        int vid = FindServerVehicleId((CVehicle *)hitEnt);
+                        if (vid >= 0) {
+                            hitType = 2;
+                            hitId = vid;
+                            offset = hit - hitEnt->GetPosition();
+                        }
+                    } else if (hitEnt->GetIsTypeObject()) {
+                        for (int i = 0; i < SAMP_DL_MAX_OBJECTS; i++) {
+                            if (s_objects[i].used && s_objects[i].obj == (CObject *)hitEnt) {
+                                hitType = 3;
+                                hitId = s_objects[i].objectId;
+                                offset = hit - hitEnt->GetPosition();
+                                break;
+                            }
+                        }
+                    }
+                }
                 float o[3] = {org.x, org.y, org.z};
                 float h[3] = {hit.x, hit.y, hit.z};
-                float off[3] = {0.0f, 0.0f, 0.0f};
-                SampDlSendBulletSync(0, -1, o, h, off, wep);
+                float off[3] = {offset.x, offset.y, offset.z};
+                SampDlSendBulletSync(hitType, hitId, o, h, off, wep);
+                if (hitType == 1) {
+                    float dmg = winfo ? (float)winfo->GetWeaponDamage() : 10.0f;
+                    if (dmg <= 0.0f) dmg = 10.0f;
+                    SampDlSendGiveTakeDamage(0, hitId, dmg, wep, bodyPart);
+                }
             }
             s_lastLocalAmmo = ammo;
             s_lastLocalWeapon = wep;

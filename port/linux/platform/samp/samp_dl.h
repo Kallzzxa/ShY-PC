@@ -349,7 +349,7 @@ typedef struct SampDlState {
     int lastBulletKillerId; // -1 = none; from inbound bullet sync hitting us
     int lastBulletWeapon;
     int lastBulletBodyPart;
-    uint32_t lastBulletMs;  // monotonic ms of that hit (0 = none)
+    uint32_t lastBulletMs;  // age of that hit in ms (0 = none/just now)
     int applyVelocity;
     float setVelocity[3];
     int applySpecialAction;
