@@ -1133,6 +1133,11 @@ static void UpdateUiBuffers(const SampDlState &st)
         for (int c = 0; single[c]; c++) if (single[c] == '\n' || single[c] == '\t') single[c] = ' ';
         unsigned int boxRgb = (tds[i].boxColor >> 8) & 0xFFFFFFu;
         unsigned int boxAlpha = tds[i].boxColor & 0xFFu;
+        if (tds[i].style == 4 && boxAlpha == 0) {
+            boxRgb = rgb;
+            boxAlpha = tds[i].letterColor & 0xFFu;
+            if (boxAlpha == 0) boxAlpha = 255;
+        }
         tn += snprintf(tdBuf + tn, sizeof(tdBuf) - tn,
                        "%.2f\t%.2f\t%06X\t%.2f\t%s\t%d\t%d\t%.2f\t%.2f\t%06X\t%u\n",
                        tds[i].x / 640.0f, tds[i].y / 480.0f, rgb, tds[i].letterH, single,
@@ -1227,6 +1232,7 @@ extern "C" void PortSampTick(void)
     for (int i = 0; i < ZONES_VISITED_GRID_SIZE; i++)
         for (int j = 0; j < ZONES_VISITED_GRID_SIZE; j++)
             CTheZones::ZonesVisited[i][j] = true;
+    CTheZones::ZonesRevealed = 100;
 
     CPopulation::PedDensityMultiplier = 0.0f;
     CCarCtrl::CarDensityMultiplier = 0.0f;

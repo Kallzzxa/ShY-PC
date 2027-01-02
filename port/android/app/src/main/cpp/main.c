@@ -261,7 +261,7 @@ JNIEXPORT void JNICALL Java_mu_alma_gtasa_port_GameActivity_nativeSampDialogResp
 
 JNIEXPORT jstring JNICALL Java_mu_alma_gtasa_port_GameActivity_nativeSampScoreboard(JNIEnv *env, jclass clazz)
 {
-    char text[4096];
+    static char text[65536];
 
     (void)clazz;
     PortSampScoreboard(text, sizeof(text));
@@ -326,7 +326,7 @@ JNIEXPORT jstring JNICALL Java_mu_alma_gtasa_port_GameActivity_nativeSampKillfee
 
 JNIEXPORT jstring JNICALL Java_mu_alma_gtasa_port_GameActivity_nativeSampTextDraws(JNIEnv *env, jclass clazz)
 {
-    char text[8192];
+    static char text[32768];
     (void)clazz;
     PortSampTextDraws(text, sizeof(text));
     return (*env)->NewStringUTF(env, text);
