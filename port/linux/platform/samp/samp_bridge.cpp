@@ -89,6 +89,12 @@ static CVector s_scriptCamPos(1093.0f, -2036.0f, 90.0f);
 static CVector s_scriptCamLook(384.0f, -1557.0f, 20.0f);
 static CVector s_scriptCamLoadedPos(0.0f, 0.0f, -9999.0f);
 static float s_nameTagDist = 70.0f;
+static int s_localInterior = 0;
+static int s_localVirtualWorld = 0;
+static int s_lastReportedInterior = 0;
+static float s_serverGravity = 0.008f;
+static int s_camAttachObjectId = -1;
+static int s_lastSpectateKey = -1;
 static unsigned int s_lastSyncMs = 0;
 static char s_host[128];
 static int s_port = 7777;
@@ -167,6 +173,10 @@ struct ServerObjSlot {
     int model;
     int requested;
     int moving;
+    int interior;
+    int virtualWorld;
+    int materialSeq;
+    CVector serverPos;
     CVector curPos;
     CVector curRotDeg;
     CVector moveTarget;
@@ -181,6 +191,8 @@ struct ServerPickupSlot {
     int pickupId;
     int model;
     int gtaIndex;
+    int interior;
+    int virtualWorld;
     CVector pos;
 };
 static ServerPickupSlot s_pickups[SAMP_DL_MAX_PICKUPS];
@@ -190,6 +202,8 @@ struct ActorSlot {
     int actorId;
     int skin;
     int requestedSkin;
+    int interior;
+    int virtualWorld;
     CPed *ped;
 };
 static ActorSlot s_actors[256];
@@ -234,6 +248,12 @@ static void InitSlotIndexes()
     memset(s_customIndex, 0xFF, sizeof(s_customIndex));
     s_nextPedSlot = s_nextVehSlot = s_nextObjSlot = 0;
     s_nextPickupSlot = s_nextActorSlot = s_nextAttachedSlot = 0;
+}
+
+static int WorldMatches(int interior, int virtualWorld)
+{
+    return (interior < 0 || interior == s_localInterior) &&
+           (virtualWorld < 0 || virtualWorld == s_localVirtualWorld);
 }
 
 static int s_normalCpActive = 0;
@@ -589,6 +609,9 @@ static ServerObjSlot *FindOrAllocObjSlot(int objectId)
             memset(&s_objects[i], 0, sizeof(s_objects[i]));
             s_objects[i].used = 1;
             s_objects[i].objectId = objectId;
+            s_objects[i].interior = -1;
+            s_objects[i].virtualWorld = -1;
+            s_objects[i].materialSeq = -1;
             if (objectId >= 0 && objectId < SAMP_OBJ_INDEX_SIZE)
                 s_objIndex[objectId] = (short)i;
             return &s_objects[i];
@@ -933,6 +956,19 @@ static void SyncObjects(float dt)
         if (gtaModel < 0) continue;
         ServerObjSlot *slot = FindOrAllocObjSlot(so.objectId);
         if (!slot) continue;
+        slot->interior = so.interior;
+        slot->virtualWorld = so.virtualWorld;
+        slot->serverPos = CVector(so.pos[0], so.pos[1], so.pos[2]);
+        if (!WorldMatches(so.interior, so.virtualWorld)) {
+            if (slot->obj && CPools::GetObjectPool().IsValidPtr(slot->obj)) {
+                CWorld::Remove(slot->obj);
+                delete slot->obj;
+            }
+            slot->obj = NULL;
+            slot->model = 0;
+            slot->requested = 0;
+            continue;
+        }
 
         // Distance streaming like PC: only materialise objects inside their
         // draw distance, so far mapping cannot exhaust the object pool and
@@ -979,6 +1015,7 @@ static void SyncObjects(float dt)
             obj->m_nPhysicalFlags.bInfiniteMassFixed = true;
             obj->m_nPhysicalFlags.bDoGravity = false;
             obj->SetUsesCollision(true);
+            obj->SetAreaCode((uint8)(so.interior >= 0 ? so.interior : AREA_CODE_ALL));
             {
                 CBaseModelInfo *mi = CModelInfo::GetModelInfo(gtaModel);
                 if (mi) {
@@ -1089,6 +1126,17 @@ static void SyncActors()
             }
         }
         if (!slot) continue;
+        slot->interior = ac.interior;
+        slot->virtualWorld = ac.virtualWorld;
+        if (!WorldMatches(ac.interior, ac.virtualWorld)) {
+            if (slot->ped && CPools::GetPedPool().IsValidPtr(slot->ped)) {
+                CWorld::Remove(slot->ped);
+                delete slot->ped;
+            }
+            slot->ped = NULL;
+            slot->skin = -1;
+            continue;
+        }
         int desired = ResolvePedModel(ac.skin, ac.customSkin);
         CVector pos(ac.pos[0], ac.pos[1], ac.pos[2]);
         if (!slot->ped) {
@@ -1104,6 +1152,7 @@ static void SyncActors()
             if (!ped) continue;
             ped->SetCharCreatedBy(MISSION_CHAR);
             ped->m_nPhysicalFlags.bDoGravity = false;
+            ped->SetAreaCode((uint8)(ac.interior >= 0 ? ac.interior : AREA_CODE_ALL));
             ped->GetPedIntelligence()->FlushIntelligence();
             slot->ped = ped;
             slot->skin = desired;
@@ -1267,6 +1316,15 @@ static void SyncPickups()
         if (slotIdx >= 0 && (!s_pickups[slotIdx].used || s_pickups[slotIdx].pickupId != pk.pickupId))
             slotIdx = -1;
         if (slotIdx >= 0) {
+            s_pickups[slotIdx].interior = pk.interior;
+            s_pickups[slotIdx].virtualWorld = pk.virtualWorld;
+            if (!WorldMatches(pk.interior, pk.virtualWorld)) {
+                if (s_pickups[slotIdx].gtaIndex > 0) {
+                    CPickups::RemovePickUp(s_pickups[slotIdx].gtaIndex);
+                    s_pickups[slotIdx].gtaIndex = 0;
+                }
+                continue;
+            }
             if (pdistSq < 2.25f && s_pickups[slotIdx].gtaIndex > 0) {
                 // Walked into the pickup: tell the server (OnPlayerPickUpPickup)
                 SampDlSendPickupPickup(pk.pickupId);
@@ -1285,6 +1343,7 @@ static void SyncPickups()
             continue;
         }
         if (pdistSq > 200.0f * 200.0f) continue;
+        if (!WorldMatches(pk.interior, pk.virtualWorld)) continue;
         int gtaModel = ResolveObjectModel(pk.model);
         if (gtaModel <= 0 || !CStreaming::HasModelLoaded(gtaModel)) {
             if (gtaModel > 0 && gtaModel < NUM_STOCK_MODEL_INFOS)
@@ -1301,6 +1360,8 @@ static void SyncPickups()
                 s_pickups[i].pickupId = pk.pickupId;
                 s_pickups[i].model = gtaModel;
                 s_pickups[i].gtaIndex = idx;
+                s_pickups[i].interior = pk.interior;
+                s_pickups[i].virtualWorld = pk.virtualWorld;
                 s_pickups[i].pos = CVector(pk.pos[0], pk.pos[1], pk.pos[2]);
                 if (pk.pickupId >= 0 && pk.pickupId < SAMP_PICKUP_INDEX_SIZE)
                     s_pickupIndex[pk.pickupId] = (short)i;
@@ -1442,6 +1503,9 @@ static void UpdateProjectedOverlays(CPlayerPed *localPed)
     SampDlPollLabels(labels, SAMP_DL_MAX_LABELS, &lcount);
     for (int i = 0; i < lcount && n < (int)sizeof(buf) - 256; i++) {
         SampDlLabel lb = labels[i];
+        if (lb.attachedPlayerId < 0 && lb.attachedVehicleId < 0 &&
+            !WorldMatches(lb.interior, lb.virtualWorld))
+            continue;
         if (lb.attachedPlayerId >= 0) {
             RemotePedSlot *att = FindPedSlot(lb.attachedPlayerId);
             if (att) {
@@ -1676,6 +1740,23 @@ extern "C" void PortSampStartConnect(void)
 
 extern "C" int PortSampIsActive(void) { return s_sampEnabled; }
 
+static uint16_t ReadPadKeys(uint16_t *lr, uint16_t *ud)
+{
+    CPad *pad = CPad::GetPad(0);
+    *lr = (uint16_t)(pad ? pad->NewState.LeftStickX : 0);
+    *ud = (uint16_t)(pad ? pad->NewState.LeftStickY : 0);
+    uint16_t keys = 0;
+    if (pad) {
+        if (pad->NewState.ButtonSquare) keys |= 32;
+        if (pad->NewState.ButtonTriangle) keys |= 16;
+        if (pad->NewState.ButtonCross) keys |= 8;
+        if (pad->NewState.ButtonCircle) keys |= 4;
+        if (pad->NewState.RightShoulder1) keys |= 128;
+        if (pad->NewState.ShockButtonL) keys |= 2;
+    }
+    return keys;
+}
+
 extern "C" void PortSampTick(void)
 {
     if (!s_sampEnabled) return;
@@ -1737,6 +1818,25 @@ extern "C" void PortSampTick(void)
     if (st.applyInterior) {
         CGame::currArea = st.setInterior;
         ped->SetAreaCode((uint8)st.setInterior);
+    }
+    s_localInterior = st.interior;
+    s_localVirtualWorld = st.virtualWorld;
+    if (st.applyGravity) {
+        float g = st.setGravity;
+        if (g < -0.1f) g = -0.1f;
+        if (g > 1.0f) g = 1.0f;
+        s_serverGravity = g;
+    }
+    if (st.applyCamAttach)
+        s_camAttachObjectId = st.camAttachObjectId;
+    // Interior-change wire: report server-set interiors and local entry/exit
+    // transitions alike, once per change, like the PC client.
+    if (st.connState == SAMP_STATE_SPAWNED && !st.spectating &&
+        CGame::currArea != s_lastReportedInterior) {
+        s_lastReportedInterior = CGame::currArea;
+        s_localInterior = CGame::currArea;
+        ped->SetAreaCode((uint8)CGame::currArea);
+        SampDlSendInteriorChange(CGame::currArea);
     }
     if (st.applyControllable) {
         if (st.controllable) CPad::GetPad(0)->EnableControlsScript();
@@ -1806,6 +1906,7 @@ extern "C" void PortSampTick(void)
             CStreaming::RequestModel(resolved, STRFLAG_FORCE_LOAD);
         s_scriptCamActive = 0;
         s_scriptCamDirty = 0;
+        s_camAttachObjectId = -1;
         TheCamera.RestoreWithJumpCut();
         TheCamera.SetCameraDirectlyBehindForFollowPed_CamOnAString();
     }
@@ -1891,22 +1992,37 @@ extern "C" void PortSampTick(void)
         CVector ep(st.explosionPos[0], st.explosionPos[1], st.explosionPos[2]);
         CExplosion::AddExplosion(NULL, NULL, (eExplosionType)st.explosionType, ep, 0, true, -1.0f, false);
     }
-    if (st.spectating && st.spectateTargetId > 0) {
+    if (st.spectating && st.spectateTargetId >= 0) {
         CVector tp(0.0f, 0.0f, 0.0f);
+        float theading = 0.0f;
         int haveTarget = 0;
         if (st.spectateIsVehicle) {
             RemoteVehSlot *slot = FindVehSlot(st.spectateTargetId);
-            if (slot) { tp = slot->curPos; haveTarget = 1; }
+            if (slot) { tp = slot->curPos; theading = slot->curHeading; haveTarget = 1; }
         } else {
             RemotePedSlot *slot = FindPedSlot(st.spectateTargetId);
-            if (slot) { tp = slot->curPos; haveTarget = 1; }
+            if (slot) { tp = slot->curPos; theading = slot->curHeading; haveTarget = 1; }
         }
         if (haveTarget) {
-            s_scriptCamPos = CVector(tp.x - 6.0f, tp.y - 6.0f, tp.z + 3.0f);
-            s_scriptCamLook = tp;
+            // SPECTATE_MODE_NORMAL=1 follows behind, FIXED=2 keeps the
+            // camera where it was and only tracks, SIDE=3 offsets sideways.
+            int key = st.spectateTargetId * 8 + st.spectateMode * 2 + st.spectateIsVehicle;
+            float fx = -sinf(theading), fy = cosf(theading);
+            if (st.spectateMode == 2) {
+                if (key != s_lastSpectateKey)
+                    s_scriptCamPos = CVector(tp.x - fx * 8.0f, tp.y - fy * 8.0f, tp.z + 3.0f);
+            } else if (st.spectateMode == 3) {
+                s_scriptCamPos = CVector(tp.x + fy * 7.0f, tp.y - fx * 7.0f, tp.z + 2.0f);
+            } else {
+                s_scriptCamPos = CVector(tp.x - fx * 6.0f, tp.y - fy * 6.0f, tp.z + 3.0f);
+            }
+            s_lastSpectateKey = key;
+            s_scriptCamLook = CVector(tp.x, tp.y, tp.z + 0.5f);
             s_scriptCamActive = 1;
             s_scriptCamDirty = 1;
         }
+    } else {
+        s_lastSpectateKey = -1;
     }
     if (st.applyHealth) ped->m_nHealth = st.setHealth;
     if (st.applyArmour) ped->m_nArmour = st.setArmour;
@@ -2002,9 +2118,59 @@ extern "C" void PortSampTick(void)
         UpdateProjectedOverlays(ped);
     }
 
+    // Server gravity: the engine hardcodes 0.008 in ApplyGravity, so cancel
+    // the difference each frame on the local ped / driven vehicle. Net
+    // acceleration becomes the server value (0 = weightless jumps, moon
+    // gravity = slow falls). Suspension/buoyancy keep stock constants.
+    if (st.connState == SAMP_STATE_SPAWNED && !st.spectating &&
+        s_serverGravity != 0.008f) {
+        float delta = (0.008f - s_serverGravity) * CTimer::GetTimeStep();
+        if (ped->m_pMyVehicle && ped->m_pMyVehicle->pDriver == ped)
+            ped->m_pMyVehicle->m_vecMoveSpeed.z += delta;
+        else if (!ped->m_pMyVehicle)
+            ped->m_vecMoveSpeed.z += delta;
+    }
+
+    // AttachCameraToObject: camera sits on the object and keeps its current
+    // look direction as the object moves (PC behaviour).
+    if (s_camAttachObjectId >= 0) {
+        ServerObjSlot *slot = FindObjSlot(s_camAttachObjectId);
+        if (slot) {
+            CVector op = (slot->obj && CPools::GetObjectPool().IsValidPtr(slot->obj))
+                             ? slot->obj->GetPosition() : slot->serverPos;
+            CVector lookDir = s_scriptCamLook - s_scriptCamPos;
+            float len = lookDir.Magnitude();
+            if (len < 0.01f) {
+                float rz = slot->curRotDeg.z * (SAMP_PI / 180.0f);
+                lookDir = CVector(-sinf(rz), cosf(rz), 0.0f);
+                len = 1.0f;
+            }
+            s_scriptCamPos = op;
+            s_scriptCamLook = op + lookDir * (10.0f / len);
+            s_scriptCamActive = 1;
+            s_scriptCamDirty = 0;
+            CVector ld = s_scriptCamPos - s_scriptCamLoadedPos;
+            if (ld.x * ld.x + ld.y * ld.y + ld.z * ld.z > 225.0f) {
+                s_scriptCamLoadedPos = s_scriptCamPos;
+                CStreaming::LoadScene(s_scriptCamPos);
+                CStreaming::LoadSceneCollision(s_scriptCamPos);
+            }
+            TheCamera.SetCamPositionForFixedMode(s_scriptCamPos, CVector(0.0f, 0.0f, 0.0f));
+            TheCamera.TakeControlNoEntity(s_scriptCamLook, CCamera::TRANS_JUMP_CUT, SCRIPT_CAM_CONTROL);
+        }
+    }
+
     unsigned int now = CTimer::GetTimeInMilliseconds();
-    if (st.connState == SAMP_STATE_SPAWNED && now - s_lastSyncMs >= 40) {
+    if ((st.connState == SAMP_STATE_SPAWNED || st.spectating) && now - s_lastSyncMs >= 40) {
         s_lastSyncMs = now;
+        if (st.spectating) {
+            // Spectating sync replaces on-foot/in-car sync entirely.
+            uint16_t lr = 0, ud = 0;
+            uint16_t keys = ReadPadKeys(&lr, &ud);
+            CVector cp = TheCamera.GetPosition();
+            float cpos[3] = {cp.x, cp.y, cp.z};
+            SampDlSendSpectatingSync(cpos, lr, ud, keys);
+        } else {
         int wep = ped->GetWeapon() ? (int)ped->GetWeapon()->GetWeaponType() : 0;
         CVehicle *myVeh = ped->m_pMyVehicle;
         int srvVehId = myVeh ? FindServerVehicleId(myVeh) : -1;
@@ -2081,24 +2247,15 @@ extern "C" void PortSampTick(void)
             SampDlSendLocalInCar(srvVehId, p, myVeh->GetHeading(), myVeh->m_nHealth,
                                  ped->GetHealth(), ped->m_nArmour, vel, wep);
         } else {
-            CPad *pad = CPad::GetPad(0);
-            uint16_t lr = (uint16_t)(pad ? pad->NewState.LeftStickX : 0);
-            uint16_t ud = (uint16_t)(pad ? pad->NewState.LeftStickY : 0);
-            uint16_t keys = 0;
-            if (pad) {
-                if (pad->NewState.ButtonSquare) keys |= 32;
-                if (pad->NewState.ButtonTriangle) keys |= 16;
-                if (pad->NewState.ButtonCross) keys |= 8;
-                if (pad->NewState.ButtonCircle) keys |= 4;
-                if (pad->NewState.RightShoulder1) keys |= 128;
-                if (pad->NewState.ShockButtonL) keys |= 2;
-            }
+            uint16_t lr = 0, ud = 0;
+            uint16_t keys = ReadPadKeys(&lr, &ud);
             int spAction = ped->m_nPedFlags.bIsDucking ? 1 : 0;
             const CVector &pos = ped->GetPosition();
             float p[3] = {pos.x, pos.y, pos.z};
             float vel[3] = {ped->m_vecMoveSpeed.x, ped->m_vecMoveSpeed.y, ped->m_vecMoveSpeed.z};
             SampDlSendLocalOnFoot(p, ped->GetHeading(), ped->GetHealth(), ped->m_nArmour, vel, wep,
                                   spAction, lr, ud, keys);
+        }
         }
     }
 }
