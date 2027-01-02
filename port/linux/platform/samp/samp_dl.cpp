@@ -582,6 +582,39 @@ static uint32_t g_lastScoreReqMs = 0;
 static uint32_t g_dlAnswerMs = 0;
 static int g_dlSilences = 0;
 
+// Per-file 0.3.DL download progress for the UI banner. dlStatus carries it
+// tab-separated so the overlay can draw name / percent / bytes / speed:
+//   DL1 \t done \t total \t fileName \t bytesDone \t bytesTotal \t bytesPerSec
+// The URL path is downloaded in Java, which substitutes its own live
+// bytes/speed into the same shape; the direct RakNet path fills them here.
+struct DlCurrent {
+    bool active = false;
+    int fileType = 0;
+    uint32_t crc = 0;
+    uint32_t size = 0;
+    uint32_t bytesDone = 0;
+    uint32_t startMs = 0;
+};
+static DlCurrent g_dlCurrent;
+
+static void UpdateDlStatusLocked()
+{
+    if (!g_dlCurrent.active) {
+        g_state.dlStatus[0] = '\0';
+        return;
+    }
+    uint32_t elapsed = NowMs() - g_dlCurrent.startMs;
+    uint32_t perSec = 0;
+    if (elapsed >= 300 && g_dlCurrent.bytesDone > 0)
+        perSec = static_cast<uint32_t>(
+            (static_cast<uint64_t>(g_dlCurrent.bytesDone) * 1000u) / elapsed);
+    std::snprintf(g_state.dlStatus, sizeof(g_state.dlStatus),
+                  "DL1\t%d\t%d\t0x%08X.%s\t%u\t%u\t%u",
+                  g_state.modelsDone, g_state.modelsTotal, g_dlCurrent.crc,
+                  g_dlCurrent.fileType == 2 ? "txd" : "dff",
+                  g_dlCurrent.bytesDone, g_dlCurrent.size, perSec);
+}
+
 static void SetStatusLocked(int connState, const std::string &text)
 {
     g_state.connState = connState;
@@ -608,6 +641,7 @@ static void PushChatLocked(const std::string &line, uint32_t rgbaColor = 0xFFFFF
 static void FinishAllDownloadsLocked()
 {
     g_state.isDownloading = 0;
+    g_dlCurrent.active = false;
     g_state.dlStatus[0] = '\0';
     g_dlInFlight = false;
     g_dlTask.active = 0;
@@ -638,17 +672,16 @@ static void PumpDownloadQueueLocked()
     std::string path = ModelFilePath(g_cacheDir, req.fileType, req.crc);
     if (FileExistsNonEmpty(path)) {
         g_state.modelsDone++;
-        std::snprintf(g_state.dlStatus, sizeof(g_state.dlStatus),
-                      "Checking cache... [%d/%d]", g_state.modelsDone, g_state.modelsTotal);
+        g_dlCurrent = {true, req.fileType, req.crc, req.size, req.size, NowMs()};
+        UpdateDlStatusLocked();
         PumpDownloadQueueLocked();
         return;
     }
     g_dlInFlight = true;
     g_dlAnswerMs = NowMs();
     g_state.isDownloading = 1;
-    std::snprintf(g_state.dlStatus, sizeof(g_state.dlStatus),
-                  "Downloading models... [%d/%d] (0x%08X.%s)",
-                  g_state.modelsDone, g_state.modelsTotal, req.crc, req.fileType == 2 ? "txd" : "dff");
+    g_dlCurrent = {true, req.fileType, req.crc, req.size, 0, NowMs()};
+    UpdateDlStatusLocked();
     OutMsg m;
     m.kind = OutMsg::REQUEST_MODEL_FILE;
     m.reqFileType = req.fileType;
@@ -2031,6 +2064,8 @@ static void OnRpcCustomModelsReset(RPCParameters *)
     CloseDirectDlLocked(false);
     g_state.modelsTotal = 0;
     g_state.modelsDone = 0;
+    g_dlCurrent.active = false;
+    g_state.dlStatus[0] = '\0';
     g_state.customModelsVersion++;
     fprintf(stderr, "samp-dl: RPC_ScrCustomModelsReset received\n");
 }
@@ -2111,6 +2146,11 @@ static void OnRpcModelFile(RPCParameters *p)
         g_dlTask.crc = crc;
         std::snprintf(g_dlTask.url, sizeof(g_dlTask.url), "%s", url.c_str());
         std::snprintf(g_dlTask.destPath, sizeof(g_dlTask.destPath), "%s", dest.c_str());
+        if (g_dlCurrent.active && g_dlCurrent.crc == crc) {
+            g_dlCurrent.bytesDone = 0;
+            g_dlCurrent.startMs = NowMs();
+            UpdateDlStatusLocked();
+        }
         fprintf(stderr, "samp-dl: ModelFile URL [%d/%d] 0x%08X -> %s\n",
                 g_state.modelsDone + 1, g_state.modelsTotal, crc, url.c_str());
     } else if (status == TRANSFER_BEGIN) {
@@ -2123,6 +2163,11 @@ static void OnRpcModelFile(RPCParameters *p)
         g_directDl.finalPath = ModelFilePath(g_cacheDir, ftype, crc);
         g_directDl.tempPath = g_directDl.finalPath + ".temp";
         g_directDl.fp = std::fopen(g_directDl.tempPath.c_str(), "wb");
+        if (g_dlCurrent.active && g_dlCurrent.crc == crc) {
+            g_dlCurrent.bytesDone = 0;
+            g_dlCurrent.startMs = NowMs();
+            UpdateDlStatusLocked();
+        }
         fprintf(stderr, "samp-dl: ModelFile DIRECT [%d/%d] 0x%08X.%s\n",
                 g_state.modelsDone + 1, g_state.modelsTotal, crc, ftype == 2 ? "txd" : "dff");
     } else if (status == TRANSFER_CHUNK) {
@@ -2147,8 +2192,13 @@ static void OnRpcModelFile(RPCParameters *p)
                 SRes res = LzmaDecode(outBuf, &outLen, g_directDl.compressed.data(), &inLen,
                                       kLzmaProps, LZMA_PROPS_SIZE, LZMA_FINISH_ANY, &lzStatus, &kAlloc);
                 if (res == SZ_OK && outLen == unpackedSize) {
-                    if (std::fwrite(outBuf, 1, outLen, g_directDl.fp) == outLen)
+                    if (std::fwrite(outBuf, 1, outLen, g_directDl.fp) == outLen) {
                         g_directDl.downloaded += static_cast<uint32_t>(outLen);
+                        if (g_dlCurrent.active && g_dlCurrent.crc == g_directDl.crc) {
+                            g_dlCurrent.bytesDone = g_directDl.downloaded;
+                            UpdateDlStatusLocked();
+                        }
+                    }
                 } else {
                     fprintf(stderr, "samp-dl: LZMA decode failed res=%d out=%zu exp=%u\n",
                             (int)res, (size_t)outLen, unpackedSize);
@@ -2163,9 +2213,6 @@ static void OnRpcModelFile(RPCParameters *p)
         g_dlInFlight = false;
         g_dlTask.active = 0;
         g_state.modelsDone++;
-        if (g_state.modelsTotal > 0)
-            std::snprintf(g_state.dlStatus, sizeof(g_state.dlStatus),
-                          "Downloading models... [%d/%d]", g_state.modelsDone, g_state.modelsTotal);
         PumpDownloadQueueLocked();
     }
 }

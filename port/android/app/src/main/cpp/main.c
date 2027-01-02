@@ -233,7 +233,7 @@ JNIEXPORT jstring JNICALL Java_mu_alma_gtasa_port_GameActivity_nativeSampHud(JNI
 
 JNIEXPORT jstring JNICALL Java_mu_alma_gtasa_port_GameActivity_nativeSampChatLines(JNIEnv *env, jclass clazz)
 {
-    char text[4096];
+    char text[8192];
 
     (void)clazz;
     PortSampChatLines(text, sizeof(text));

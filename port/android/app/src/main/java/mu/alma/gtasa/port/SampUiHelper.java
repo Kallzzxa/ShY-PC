@@ -5,11 +5,16 @@ import android.app.AlertDialog;
 import android.app.Dialog;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
+import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.LightingColorFilter;
+import android.graphics.Paint;
+import android.graphics.Rect;
 import android.graphics.Typeface;
-import android.graphics.drawable.BitmapDrawable;
 import android.graphics.drawable.ColorDrawable;
+import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.StateListDrawable;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.os.Handler;
@@ -66,6 +71,34 @@ final class SampUiHelper {
     private TextView statusView;
     private TextView chatView;
     private TextView gameTextView;
+    private TextView statsView;
+    private View actionBar;
+    private Button restoreBtn;
+    private Typeface auxFont;
+
+    // PC interface toggles: F7 cycles chat display (normal -> no chat ->
+    // no chat/killfeed/textdraws), F9 killfeed, F10 hide interface,
+    // F5 network stats, F11 nametags (touch: HUD tap = F7, long-press =
+    // nametags). The action bar stays in F7 mode 2 so touch users can
+    // always get back; F10 leaves only a small restore pill.
+    private int chatMode = 0;
+    private boolean killfeedOn = true;
+    private boolean hudHidden = false;
+    private boolean statsOn = false;
+
+    // PC client chat settings (/pagesize, /fontsize, /timestamp).
+    private int chatPageSize = 10;
+    private float chatFontSize = 11.5f;
+    private boolean timestampOn = false;
+    private final ArrayList<String> prevChatLines = new ArrayList<>();
+    private final ArrayList<String> prevChatStamps = new ArrayList<>();
+
+    // Live Java-side HTTP model download progress (URL transfer path).
+    private volatile boolean httpDlActive = false;
+    private volatile String httpDlName = "";
+    private volatile long httpDlDone = 0;
+    private volatile long httpDlTotal = -1;
+    private volatile long httpDlSpeed = 0;
     private SampOverlayView overlayView;
     private Dialog sampDialog;
     private Dialog scoreDialog;
@@ -109,6 +142,14 @@ final class SampUiHelper {
 
     void attach(ViewGroup root) {
         float d = activity.getResources().getDisplayMetrics().density;
+        auxFont = SampOverlayView.loadAuxFont(activity);
+        android.content.SharedPreferences prefs = activity.getSharedPreferences(
+                LauncherSettings.PREFS, Activity.MODE_PRIVATE);
+        chatPageSize = Math.max(10, Math.min(20,
+                prefs.getInt(LauncherSettings.KEY_SAMP_CHAT_PAGESIZE, 10)));
+        chatFontSize = 11.5f + Math.max(-3, Math.min(5,
+                prefs.getInt(LauncherSettings.KEY_SAMP_CHAT_FONTSIZE, 0)));
+        timestampOn = prefs.getBoolean(LauncherSettings.KEY_SAMP_CHAT_TIMESTAMP, false);
 
         // Hardware-accelerated 60 FPS overlay (nametags, 3D labels, killfeed, textdraws, 0.3.DL download banner)
         overlayView = new SampOverlayView(activity);
@@ -119,7 +160,7 @@ final class SampUiHelper {
         statusView = new TextView(activity);
         statusView.setTextColor(0xFFD8E4F2);
         statusView.setTextSize(10.5f);
-        statusView.setTypeface(Typeface.SANS_SERIF, Typeface.BOLD);
+        statusView.setTypeface(clientTypeface(true));
         statusView.setShadowLayer(2.5f, 1f, 1f, Color.BLACK);
         RelativeLayout.LayoutParams stParams = new RelativeLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -131,8 +172,8 @@ final class SampUiHelper {
 
         // PC-style transparent chatbox (no heavy box, crisp black shadow)
         chatView = new TextView(activity);
-        chatView.setTextSize(11.5f);
-        chatView.setTypeface(Typeface.SANS_SERIF, Typeface.BOLD);
+        chatView.setTextSize(chatFontSize);
+        chatView.setTypeface(clientTypeface(true));
         chatView.setShadowLayer(3f, 1f, 1f, Color.BLACK);
         chatView.setLineSpacing(0f, 1.08f);
         chatView.setMaxWidth((int) (activity.getResources().getDisplayMetrics().widthPixels * 0.56f));
@@ -160,6 +201,16 @@ final class SampUiHelper {
         View sp4 = new View(activity);
         bar.addView(sp4, new LinearLayout.LayoutParams((int) (6 * d), 1));
         bar.addView(makeBarButton(">>", d, v -> host.onClass(1)));
+        View sp5 = new View(activity);
+        bar.addView(sp5, new LinearLayout.LayoutParams((int) (6 * d), 1));
+        Button hudBtn = makeBarButton("HUD", d, v -> cycleChatMode());
+        hudBtn.setOnLongClickListener(v -> {
+            if (overlayView != null)
+                overlayView.setShowNametags(!overlayView.isShowNametags());
+            return true;
+        });
+        bar.addView(hudBtn);
+        actionBar = bar;
 
         RelativeLayout.LayoutParams barParams = new RelativeLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -180,6 +231,110 @@ final class SampUiHelper {
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         gtParams.addRule(RelativeLayout.CENTER_IN_PARENT);
         root.addView(gameTextView, gtParams);
+
+        // F5 network stats panel (top-right, under the killfeed area)
+        statsView = new TextView(activity);
+        statsView.setTextSize(10.5f);
+        statsView.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        statsView.setTextColor(0xFFD8E4F2);
+        statsView.setShadowLayer(2.5f, 1f, 1f, Color.BLACK);
+        statsView.setPadding((int) (8 * d), (int) (6 * d), (int) (8 * d), (int) (6 * d));
+        GradientDrawable statsBg = new GradientDrawable();
+        statsBg.setColor(0xB8050608);
+        statsBg.setCornerRadius(0f);
+        statsBg.setStroke((int) Math.max(1, d), 0xFF8C8C8C);
+        statsView.setBackground(statsBg);
+        statsView.setVisibility(View.GONE);
+        RelativeLayout.LayoutParams statsParams = new RelativeLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        statsParams.addRule(RelativeLayout.ALIGN_PARENT_TOP);
+        statsParams.addRule(RelativeLayout.ALIGN_PARENT_RIGHT);
+        statsParams.rightMargin = (int) (8 * d);
+        statsParams.topMargin = (int) (150 * d);
+        root.addView(statsView, statsParams);
+
+        // F10 restore pill: the one touch target left when the interface
+        // is hidden, so a phone without F-keys is never stuck.
+        restoreBtn = makeBarButton("HUD", d, v -> setHudHidden(false));
+        restoreBtn.setAlpha(0.55f);
+        restoreBtn.setVisibility(View.GONE);
+        RelativeLayout.LayoutParams restoreParams = new RelativeLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, (int) (28 * d));
+        restoreParams.addRule(RelativeLayout.ALIGN_PARENT_TOP);
+        restoreParams.addRule(RelativeLayout.CENTER_HORIZONTAL);
+        restoreParams.topMargin = (int) (5 * d);
+        root.addView(restoreBtn, restoreParams);
+    }
+
+    /** sampaux3 client face when valid, else bold/normal sans. */
+    private Typeface clientTypeface(boolean bold) {
+        if (auxFont != null)
+            return bold ? Typeface.create(auxFont, Typeface.BOLD) : auxFont;
+        return Typeface.create(Typeface.SANS_SERIF, bold ? Typeface.BOLD : Typeface.NORMAL);
+    }
+
+    // ---- PC interface toggles (F5/F6/F7/F9/F10/F11/TAB) ----
+
+    /** Returns true when the key is a SA-MP client key we consumed. */
+    boolean onSampKey(int keyCode) {
+        switch (keyCode) {
+            case KeyEvent.KEYCODE_F5:
+                statsOn = !statsOn;
+                applyVisibility();
+                return true;
+            case KeyEvent.KEYCODE_F6:
+                showChatInput();
+                return true;
+            case KeyEvent.KEYCODE_F7:
+                cycleChatMode();
+                return true;
+            case KeyEvent.KEYCODE_F9:
+                killfeedOn = !killfeedOn;
+                applyVisibility();
+                return true;
+            case KeyEvent.KEYCODE_F10:
+                setHudHidden(!hudHidden);
+                return true;
+            case KeyEvent.KEYCODE_F11:
+                if (overlayView != null)
+                    overlayView.setShowNametags(!overlayView.isShowNametags());
+                return true;
+            case KeyEvent.KEYCODE_TAB:
+                showScoreboard();
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    private void cycleChatMode() {
+        chatMode = (chatMode + 1) % 3;
+        applyVisibility();
+    }
+
+    private void setHudHidden(boolean hidden) {
+        hudHidden = hidden;
+        applyVisibility();
+    }
+
+    private void applyVisibility() {
+        if (chatView != null)
+            chatView.setVisibility(!hudHidden && chatMode == 0 ? View.VISIBLE : View.GONE);
+        if (statusView != null)
+            statusView.setVisibility(!hudHidden && chatMode < 2 ? View.VISIBLE : View.GONE);
+        if (actionBar != null)
+            actionBar.setVisibility(hudHidden ? View.GONE : View.VISIBLE);
+        if (restoreBtn != null)
+            restoreBtn.setVisibility(hudHidden ? View.VISIBLE : View.GONE);
+        if (statsView != null)
+            statsView.setVisibility(statsOn && !hudHidden ? View.VISIBLE : View.GONE);
+        if (gameTextView != null && hudHidden)
+            gameTextView.setVisibility(View.GONE);
+        if (overlayView != null) {
+            overlayView.setHudHidden(hudHidden);
+            overlayView.setShowKillfeed(killfeedOn && chatMode < 2);
+            overlayView.setShowTextDraws(chatMode < 2);
+        }
     }
 
     private Button makeBarButton(String label, float d, View.OnClickListener onClick) {
@@ -205,7 +360,7 @@ final class SampUiHelper {
 
     void updateOverlays(String overlays, String killfeed, String textDraws, String dlStatus, String dlTaskRaw) {
         if (overlayView != null)
-            overlayView.update(overlays, killfeed, textDraws, dlStatus);
+            overlayView.update(overlays, killfeed, textDraws, composeDlStatus(dlStatus));
 
         if (dlTaskRaw != null && !dlTaskRaw.isEmpty()) {
             String[] p = dlTaskRaw.split("\n", 3);
@@ -224,9 +379,39 @@ final class SampUiHelper {
         }
     }
 
+    /**
+     * While the Java HTTP downloader runs, native only knows the file
+     * queue; substitute the live bytes/speed measured here into the
+     * structured DL1 status the overlay banner parses.
+     */
+    private String composeDlStatus(String dlStatus) {
+        if (!httpDlActive || dlStatus == null || !dlStatus.startsWith("DL1\t"))
+            return dlStatus;
+        String[] c = dlStatus.split("\t", -1);
+        if (c.length < 7)
+            return dlStatus;
+        long total = httpDlTotal > 0 ? httpDlTotal : parseLongOr(c[5], -1);
+        String name = httpDlName.isEmpty() ? c[3] : httpDlName;
+        return "DL1\t" + c[1] + "\t" + c[2] + "\t" + name + "\t"
+                + httpDlDone + "\t" + total + "\t" + httpDlSpeed;
+    }
+
+    private static long parseLongOr(String v, long fallback) {
+        try {
+            return Long.parseLong(v.trim());
+        } catch (NumberFormatException e) {
+            return fallback;
+        }
+    }
+
     private void startModelDownload(final int seq, final String urlStr, final String destPath) {
         new Thread(() -> {
             boolean ok = false;
+            httpDlName = new File(destPath).getName();
+            httpDlDone = 0;
+            httpDlTotal = -1;
+            httpDlSpeed = 0;
+            httpDlActive = true;
             HttpURLConnection conn = null;
             InputStream in = null;
             FileOutputStream out = null;
@@ -244,12 +429,30 @@ final class SampUiHelper {
                 conn.setRequestProperty("User-Agent", "SAMP/0.3");
                 int code = conn.getResponseCode();
                 if (code >= 200 && code < 300) {
+                    long contentLength = conn.getContentLengthLong();
+                    if (contentLength > 0)
+                        httpDlTotal = contentLength;
                     in = conn.getInputStream();
                     out = new FileOutputStream(tmpFile);
                     byte[] buf = new byte[16384];
                     int n;
-                    while ((n = in.read(buf)) > 0)
+                    long startedMs = System.currentTimeMillis();
+                    long lastSpeedMs = startedMs;
+                    long lastSpeedBytes = 0;
+                    while ((n = in.read(buf)) > 0) {
                         out.write(buf, 0, n);
+                        httpDlDone += n;
+                        long nowMs = System.currentTimeMillis();
+                        if (nowMs - lastSpeedMs >= 250) {
+                            long instant = (httpDlDone - lastSpeedBytes) * 1000L
+                                    / Math.max(1, nowMs - lastSpeedMs);
+                            // Smooth so the banner does not jitter per chunk.
+                            httpDlSpeed = httpDlSpeed == 0 ? instant
+                                    : (httpDlSpeed * 2 + instant) / 3;
+                            lastSpeedMs = nowMs;
+                            lastSpeedBytes = httpDlDone;
+                        }
+                    }
                     out.flush();
                     out.close();
                     out = null;
@@ -269,6 +472,7 @@ final class SampUiHelper {
                 if (conn != null) conn.disconnect();
                 if (!ok && tmpFile != null && tmpFile.exists()) tmpFile.delete();
             }
+            httpDlActive = false;
             final boolean result = ok;
             handler.post(() -> host.onDownloadDone(seq, result));
         }, "samp-dl-http").start();
@@ -306,6 +510,12 @@ final class SampUiHelper {
                 overlayView.setSelectMode(sel, id -> host.onClickTextDraw(id));
             }
         }
+        if (statsView != null && hud != null && statsOn) {
+            String stats = "Network stats\n" + hud.replace(" | ", "\n")
+                    + "\nF7 chat  F9 killfeed  F10 HUD";
+            if (!stats.contentEquals(statsView.getText()))
+                statsView.setText(stats);
+        }
         if (statusView != null && hud != null) {
             if (!hud.contentEquals(statusView.getText()))
                 statusView.setText(hud);
@@ -328,12 +538,17 @@ final class SampUiHelper {
         }
 
         if (chatView != null && chatLinesRaw != null) {
+            ArrayList<String> rawLines = new ArrayList<>();
+            for (String line : chatLinesRaw.split("\n")) {
+                if (!line.isEmpty())
+                    rawLines.add(line);
+            }
+            ArrayList<String> stamps = stampChatLines(rawLines);
+            int from = Math.max(0, rawLines.size() - chatPageSize);
             SpannableStringBuilder sb = new SpannableStringBuilder();
-            String[] lines = chatLinesRaw.split("\n");
             boolean first = true;
-            for (String line : lines) {
-                if (line.isEmpty())
-                    continue;
+            for (int i = from; i < rawLines.size(); i++) {
+                String line = rawLines.get(i);
                 int tab = line.indexOf('\t');
                 int baseColor = Color.WHITE;
                 String msg = line;
@@ -347,6 +562,12 @@ final class SampUiHelper {
                 if (!first)
                     sb.append('\n');
                 first = false;
+                if (timestampOn && i < stamps.size() && !stamps.get(i).isEmpty()) {
+                    int st = sb.length();
+                    sb.append(stamps.get(i)).append(' ');
+                    sb.setSpan(new ForegroundColorSpan(0xFFAAAAAA), st, sb.length(),
+                            Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
+                }
                 appendColored(sb, msg, baseColor);
             }
             chatView.setText(sb);
@@ -397,6 +618,45 @@ final class SampUiHelper {
         }
     }
 
+    /**
+     * Client-side /timestamp: native chat has no times, so stamp each line
+     * when it first appears. The deque appends at the end and drops from
+     * the front; align the new list against the previous one by the
+     * longest suffix/prefix overlap and only stamp the genuinely new tail.
+     */
+    private ArrayList<String> stampChatLines(ArrayList<String> lines) {
+        int shift = prevChatLines.size();
+        for (int cand = 0; cand <= prevChatLines.size(); cand++) {
+            int overlap = Math.min(prevChatLines.size() - cand, lines.size());
+            boolean match = true;
+            for (int i = 0; i < overlap; i++) {
+                if (!prevChatLines.get(cand + i).equals(lines.get(i))) {
+                    match = false;
+                    break;
+                }
+            }
+            if (match) {
+                shift = cand;
+                break;
+            }
+        }
+        String now = new java.text.SimpleDateFormat("[HH:mm:ss]", java.util.Locale.US)
+                .format(new java.util.Date());
+        ArrayList<String> stamps = new ArrayList<>();
+        for (int i = 0; i < lines.size(); i++) {
+            int prevIdx = shift + i;
+            if (prevIdx < prevChatStamps.size())
+                stamps.add(prevChatStamps.get(prevIdx));
+            else
+                stamps.add(now);
+        }
+        prevChatLines.clear();
+        prevChatLines.addAll(lines);
+        prevChatStamps.clear();
+        prevChatStamps.addAll(stamps);
+        return stamps;
+    }
+
     private void showPcDialog(int dialogId, int style, String caption, String btn1, String btn2, String info) {
         dismissDialogOnly();
         if (activity.isFinishing() || activity.isDestroyed())
@@ -419,12 +679,9 @@ final class SampUiHelper {
         // 1:1 PC Caption bar from sampgui.png Rect(17, 269, 241, 287)
         FrameLayout capFrame = new FrameLayout(activity);
         if (sgCaption != null) {
-            ImageView capImg = new ImageView(activity);
-            capImg.setImageBitmap(sgCaption);
-            capImg.setScaleType(ImageView.ScaleType.FIT_XY);
-            capImg.setAlpha(0.85f);
-            capFrame.addView(capImg, new FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+            NineSliceDrawable capBg = nineSlice(sgCaption, 6, 4, 6f);
+            capBg.setAlpha(217);
+            capFrame.setBackground(capBg);
         } else {
             capFrame.setBackgroundColor(0xDD0A0A0A);
         }
@@ -433,7 +690,7 @@ final class SampUiHelper {
         appendColored(titleSp, caption, 0xFFD2D2D2);
         titleView.setText(titleSp);
         titleView.setTextSize(12f);
-        titleView.setTypeface(Typeface.SANS_SERIF, Typeface.BOLD);
+        titleView.setTypeface(clientTypeface(true));
         titleView.setShadowLayer(1.5f, 1f, 1f, Color.BLACK);
         titleView.setSingleLine(true);
         titleView.setEllipsize(TextUtils.TruncateAt.END);
@@ -470,12 +727,9 @@ final class SampUiHelper {
 
             FrameLayout listFrame = new FrameLayout(activity);
             if (sgListBg != null) {
-                ImageView bgImg = new ImageView(activity);
-                bgImg.setImageBitmap(sgListBg);
-                bgImg.setScaleType(ImageView.ScaleType.FIT_XY);
-                bgImg.setAlpha(0.85f);
-                listFrame.addView(bgImg, new FrameLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+                NineSliceDrawable listBg = nineSlice(sgListBg, 8, 8, 8f);
+                listBg.setAlpha(217);
+                listFrame.setBackground(listBg);
             }
             ScrollView sc = new ScrollView(activity);
             sc.setVerticalScrollBarEnabled(false);
@@ -526,7 +780,7 @@ final class SampUiHelper {
             appendColored(bsp, info, 0xFFBEBEBE);
             body.setText(bsp);
             body.setTextSize(11.5f);
-            body.setTypeface(Typeface.SANS_SERIF, Typeface.BOLD);
+            body.setTypeface(clientTypeface(true));
             body.setShadowLayer(1.5f, 1f, 1f, Color.BLACK);
             body.setLineSpacing(0f, 1.12f);
             content.addView(body);
@@ -544,7 +798,7 @@ final class SampUiHelper {
                         ? (InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD)
                         : InputType.TYPE_CLASS_TEXT);
                 if (sgEditBg != null) {
-                    et.setBackground(new BitmapDrawable(activity.getResources(), sgEditBg));
+                    et.setBackground(nineSlice(sgEditBg, 6, 6, 6f));
                 } else {
                     GradientDrawable inBg = new GradientDrawable();
                     inBg.setColor(0xDD000000);
@@ -615,7 +869,8 @@ final class SampUiHelper {
             w.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
             w.setDimAmount(0f);
             int targetW = (style == 2 || style == 4 || style == 5)
-                    ? (int) (screenW * 0.56f) : Math.min((int) (screenW * 0.52f), (int) (460 * d));
+                    ? Math.min((int) (screenW * 0.56f), (int) (560 * d))
+                    : Math.min((int) (screenW * 0.52f), (int) (460 * d));
             w.setLayout(targetW, ViewGroup.LayoutParams.WRAP_CONTENT);
             if (inputHolder[0] != null)
                 w.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE);
@@ -637,7 +892,7 @@ final class SampUiHelper {
             appendColored(sp, cols[c], defColor);
             tv.setText(sp);
             tv.setTextSize(11f);
-            tv.setTypeface(Typeface.SANS_SERIF, (header || selected) ? Typeface.BOLD : Typeface.NORMAL);
+            tv.setTypeface(clientTypeface(header || selected));
             tv.setShadowLayer(1.5f, 0.8f, 0.8f, Color.BLACK);
             tv.setSingleLine(true);
             tv.setEllipsize(TextUtils.TruncateAt.END);
@@ -669,9 +924,12 @@ final class SampUiHelper {
         }
         final View thumbView;
         if (sgScrollThumb != null) {
-            ImageView th = new ImageView(activity);
-            th.setImageBitmap(sgScrollThumb);
-            th.setScaleType(ImageView.ScaleType.FIT_XY);
+            View th = new View(activity);
+            // Vertical 9-slice: end caps fixed, middle stretches with list size.
+            int capY = Math.max(1, Math.round(6f * d));
+            th.setBackground(new NineSliceDrawable(sgScrollThumb,
+                    Math.max(1, sgScrollThumb.getWidth() / 2 - 1), 6,
+                    Math.max(1, scrollW / 2 - 1), capY));
             thumbView = th;
         } else {
             View th = new View(activity);
@@ -706,13 +964,19 @@ final class SampUiHelper {
         b.setText(sp);
         b.setAllCaps(false);
         b.setTextSize(11f);
-        b.setTypeface(Typeface.SANS_SERIF, Typeface.BOLD);
+        b.setTypeface(clientTypeface(true));
         b.setShadowLayer(1.5f, 1f, 1f, Color.BLACK);
         b.setMinWidth((int) (88 * d));
         b.setMinimumHeight(0);
         b.setPadding((int) (14 * d), 0, (int) (14 * d), 0);
         if (sgButton != null) {
-            b.setBackground(new BitmapDrawable(activity.getResources(), sgButton));
+            NineSliceDrawable normal = nineSlice(sgButton, 10, 8, 10f);
+            NineSliceDrawable pressed = nineSlice(sgButton, 10, 8, 10f);
+            pressed.setColorFilter(new LightingColorFilter(0xFF8A8A8A, 0x00000000));
+            StateListDrawable states = new StateListDrawable();
+            states.addState(new int[]{android.R.attr.state_pressed}, pressed);
+            states.addState(new int[]{}, normal);
+            b.setBackground(states);
         } else {
             GradientDrawable bg = new GradientDrawable();
             bg.setColor(0xDD1A1A1A);
@@ -746,8 +1010,7 @@ final class SampUiHelper {
                         chatHistoryIdx = -1;
                         if (text.equals("/q") || text.equals("/quit")) {
                             activity.finish();
-                        } else if (!text.equals("/pagesize") && !text.startsWith("/pagesize ")
-                                && !text.equals("/fontsize") && !text.startsWith("/fontsize ")) {
+                        } else if (!handleClientCommand(text)) {
                             host.onSendChat(text);
                         }
                     }
@@ -786,6 +1049,121 @@ final class SampUiHelper {
         if (chatInputDialog.getWindow() != null)
             chatInputDialog.getWindow().setSoftInputMode(
                     WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE);
+    }
+
+    /**
+     * PC client-side chat commands, handled locally like the real client
+     * (never sent to the server): /pagesize 10-20, /fontsize -3..5,
+     * /timestamp. Returns true when consumed.
+     */
+    private boolean handleClientCommand(String text) {
+        String lower = text.toLowerCase(java.util.Locale.US);
+        if (lower.equals("/timestamp")) {
+            timestampOn = !timestampOn;
+            return true;
+        }
+        if (lower.startsWith("/pagesize")) {
+            int v = parseIntOr(text.substring("/pagesize".length()).trim(), -1);
+            if (v >= 10 && v <= 20)
+                chatPageSize = v;
+            return true;
+        }
+        if (lower.startsWith("/fontsize")) {
+            int v = parseIntOr(text.substring("/fontsize".length()).trim(), 99);
+            if (v >= -3 && v <= 5) {
+                chatFontSize = 11.5f + v;
+                if (chatView != null)
+                    chatView.setTextSize(chatFontSize);
+            }
+            return true;
+        }
+        return false;
+    }
+
+    private static int parseIntOr(String v, int fallback) {
+        try {
+            return Integer.parseInt(v);
+        } catch (NumberFormatException e) {
+            return fallback;
+        }
+    }
+
+    /**
+     * 9-slice draw of a sampgui.png sprite: corners keep a fixed on-screen
+     * size and only the edges/center stretch, so borders never fatten or
+     * thin out with dialog width. That fixed-size border is the DXUT
+     * inScaled=false semantics the PC dialog uses (elements are not scaled
+     * by the resolution factor); caption/button heights are likewise fixed
+     * dp in the layouts below.
+     */
+    static final class NineSliceDrawable extends Drawable {
+        private final Bitmap bmp;
+        private final int srcCornerX;
+        private final int srcCornerY;
+        private final int dstCornerX;
+        private final int dstCornerY;
+        private final Paint paint = new Paint(Paint.FILTER_BITMAP_FLAG);
+        private final Rect src = new Rect();
+        private final Rect dst = new Rect();
+        private int alpha = 255;
+
+        NineSliceDrawable(Bitmap bmp, int srcCornerX, int srcCornerY,
+                          int dstCornerX, int dstCornerY) {
+            this.bmp = bmp;
+            this.srcCornerX = Math.max(1, Math.min(srcCornerX, bmp.getWidth() / 2));
+            this.srcCornerY = Math.max(1, Math.min(srcCornerY, bmp.getHeight() / 2));
+            this.dstCornerX = Math.max(1, dstCornerX);
+            this.dstCornerY = Math.max(1, dstCornerY);
+        }
+
+        @Override
+        public void draw(Canvas canvas) {
+            Rect b = getBounds();
+            int w = b.width(), h = b.height();
+            if (w <= 0 || h <= 0)
+                return;
+            int sw = bmp.getWidth(), sh = bmp.getHeight();
+            int dcx = Math.min(dstCornerX, w / 2);
+            int dcy = Math.min(dstCornerY, h / 2);
+            int[] sx = {0, srcCornerX, sw - srcCornerX, sw};
+            int[] sy = {0, srcCornerY, sh - srcCornerY, sh};
+            int[] dx = {b.left, b.left + dcx, b.right - dcx, b.right};
+            int[] dy = {b.top, b.top + dcy, b.bottom - dcy, b.bottom};
+            paint.setAlpha(alpha);
+            for (int row = 0; row < 3; row++) {
+                for (int col = 0; col < 3; col++) {
+                    if (dx[col + 1] <= dx[col] || dy[row + 1] <= dy[row])
+                        continue;
+                    src.set(sx[col], sy[row], sx[col + 1], sy[row + 1]);
+                    dst.set(dx[col], dy[row], dx[col + 1], dy[row + 1]);
+                    canvas.drawBitmap(bmp, src, dst, paint);
+                }
+            }
+        }
+
+        @Override
+        public void setAlpha(int a) {
+            alpha = a;
+            invalidateSelf();
+        }
+
+        @Override
+        public void setColorFilter(android.graphics.ColorFilter cf) {
+            paint.setColorFilter(cf);
+            invalidateSelf();
+        }
+
+        @Override
+        @SuppressWarnings("deprecation")
+        public int getOpacity() {
+            return android.graphics.PixelFormat.TRANSLUCENT;
+        }
+    }
+
+    private NineSliceDrawable nineSlice(Bitmap bmp, int srcCx, int srcCy, float dstDp) {
+        int dst = Math.max(1, Math.round(dstDp
+                * activity.getResources().getDisplayMetrics().density));
+        return new NineSliceDrawable(bmp, srcCx, srcCy, dst, dst);
     }
 
     private void ensureSampGuiLoaded() {
@@ -882,7 +1260,7 @@ final class SampUiHelper {
         hostTv.setText(hostTitle);
         hostTv.setTextColor(0xFFEAEAEA);
         hostTv.setTextSize(10.5f);
-        hostTv.setTypeface(Typeface.SANS_SERIF, Typeface.BOLD);
+        hostTv.setTypeface(clientTypeface(true));
         hostTv.setShadowLayer(2f, 1f, 1f, Color.BLACK);
         hostTv.setSingleLine(true);
         hostTv.setEllipsize(TextUtils.TruncateAt.END);
@@ -893,7 +1271,7 @@ final class SampUiHelper {
         countTv.setText("Players: " + shownPlayers);
         countTv.setTextColor(0xFFEAEAEA);
         countTv.setTextSize(10.5f);
-        countTv.setTypeface(Typeface.SANS_SERIF, Typeface.BOLD);
+        countTv.setTypeface(clientTypeface(true));
         countTv.setShadowLayer(2f, 1f, 1f, Color.BLACK);
         titleRow.addView(countTv);
         panel.addView(titleRow);
@@ -921,12 +1299,9 @@ final class SampUiHelper {
 
         FrameLayout listFrame = new FrameLayout(activity);
         if (sgListBg != null) {
-            ImageView bgImg = new ImageView(activity);
-            bgImg.setImageBitmap(sgListBg);
-            bgImg.setScaleType(ImageView.ScaleType.FIT_XY);
-            bgImg.setAlpha(0.88f);
-            listFrame.addView(bgImg, new FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+            NineSliceDrawable listBg = nineSlice(sgListBg, 8, 8, 8f);
+            listBg.setAlpha(224);
+            listFrame.setBackground(listBg);
         }
 
         ScrollView sc = new ScrollView(activity);
@@ -1010,7 +1385,7 @@ final class SampUiHelper {
         tv.setText(text);
         tv.setTextColor(color);
         tv.setTextSize(10.5f);
-        tv.setTypeface(Typeface.SANS_SERIF, header ? Typeface.BOLD : Typeface.NORMAL);
+        tv.setTypeface(clientTypeface(header));
         tv.setShadowLayer(1.5f, 0.8f, 0.8f, Color.BLACK);
         tv.setSingleLine(true);
         tv.setEllipsize(TextUtils.TruncateAt.END);

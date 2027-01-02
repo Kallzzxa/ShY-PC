@@ -497,6 +497,28 @@ public class GameActivity extends SDLActivity {
     }
 
     /**
+     * SA-MP PC client keys (hardware keyboard): F5 network stats, F6 chat,
+     * F7 chat display cycle, F9 killfeed, F10 hide interface, F11 nametags,
+     * TAB scoreboard. Consumed here so SDL/the game never sees them; touch
+     * equivalents live in SampUiHelper's action bar (HUD button).
+     */
+    @Override
+    public boolean dispatchKeyEvent(KeyEvent event) {
+        if (sampModeActive && sampUi != null) {
+            int code = event.getKeyCode();
+            if (code == KeyEvent.KEYCODE_F5 || code == KeyEvent.KEYCODE_F6
+                    || code == KeyEvent.KEYCODE_F7 || code == KeyEvent.KEYCODE_F9
+                    || code == KeyEvent.KEYCODE_F10 || code == KeyEvent.KEYCODE_F11
+                    || code == KeyEvent.KEYCODE_TAB) {
+                if (event.getAction() == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0)
+                    sampUi.onSampKey(code);
+                return true;
+            }
+        }
+        return super.dispatchKeyEvent(event);
+    }
+
+    /**
      * Back pauses the game (Escape, as on the PC) instead of killing it on a
      * stray press; the game's own menu quits it.
      */
