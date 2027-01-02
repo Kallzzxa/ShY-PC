@@ -203,6 +203,39 @@ struct AttachedSlot {
 };
 static AttachedSlot s_attached[128];
 
+// Direct id -> slot indexes so per-frame sync is O(n) instead of the old
+// O(slots x list) presence scans (2000 vehicles x 2000 list entries etc).
+// Ids outside the indexed range fall back to a linear scan.
+#define SAMP_PED_INDEX_SIZE 1024
+#define SAMP_VEH_INDEX_SIZE 2048
+#define SAMP_OBJ_INDEX_SIZE 65536
+#define SAMP_PICKUP_INDEX_SIZE 8192
+#define SAMP_ACTOR_INDEX_SIZE 1024
+#define SAMP_ATTACHED_INDEX_SIZE 10240
+#define SAMP_CUSTOM_INDEX_SIZE 60001
+static short s_pedIndex[SAMP_PED_INDEX_SIZE];
+static short s_vehIndex[SAMP_VEH_INDEX_SIZE];
+static short s_objIndex[SAMP_OBJ_INDEX_SIZE];
+static short s_pickupIndex[SAMP_PICKUP_INDEX_SIZE];
+static short s_actorIndex[SAMP_ACTOR_INDEX_SIZE];
+static short s_attachedIndex[SAMP_ATTACHED_INDEX_SIZE];
+static short s_customIndex[SAMP_CUSTOM_INDEX_SIZE];
+static int s_nextPedSlot = 0, s_nextVehSlot = 0, s_nextObjSlot = 0;
+static int s_nextPickupSlot = 0, s_nextActorSlot = 0, s_nextAttachedSlot = 0;
+
+static void InitSlotIndexes()
+{
+    memset(s_pedIndex, 0xFF, sizeof(s_pedIndex));
+    memset(s_vehIndex, 0xFF, sizeof(s_vehIndex));
+    memset(s_objIndex, 0xFF, sizeof(s_objIndex));
+    memset(s_pickupIndex, 0xFF, sizeof(s_pickupIndex));
+    memset(s_actorIndex, 0xFF, sizeof(s_actorIndex));
+    memset(s_attachedIndex, 0xFF, sizeof(s_attachedIndex));
+    memset(s_customIndex, 0xFF, sizeof(s_customIndex));
+    s_nextPedSlot = s_nextVehSlot = s_nextObjSlot = 0;
+    s_nextPickupSlot = s_nextActorSlot = s_nextAttachedSlot = 0;
+}
+
 static int s_normalCpActive = 0;
 static int s_raceCpActive = 0;
 static unsigned int s_lastForceLoadMs = 0;
@@ -216,6 +249,14 @@ static float NormaliseAngle(float a)
 
 static int FindCustomGtaModel(int serverId)
 {
+    int key = serverId + 30000;
+    if (key >= 0 && key < SAMP_CUSTOM_INDEX_SIZE) {
+        int i = s_customIndex[key];
+        if (i >= 0 && s_customSlots[i].used && !s_customSlots[i].failed &&
+            s_customSlots[i].serverId == serverId)
+            return s_customSlots[i].gtaModel;
+        return -1;
+    }
     for (int i = 0; i < NUM_CUSTOM_MODEL_INFOS; i++) {
         if (s_customSlots[i].used && !s_customSlots[i].failed && s_customSlots[i].serverId == serverId)
             return s_customSlots[i].gtaModel;
@@ -263,14 +304,9 @@ static void SyncCustomModels(int version)
     for (int i = 0; i < count && loadedThisTick < 2; i++) {
         const SampDlCustomModel &cm = list[i];
         if (!cm.ready) continue;
-        int exists = 0;
-        for (int s = 0; s < NUM_CUSTOM_MODEL_INFOS; s++) {
-            if (s_customSlots[s].used && s_customSlots[s].serverId == cm.serverId) {
-                exists = 1;
-                break;
-            }
-        }
-        if (exists) continue;
+        int ckey = cm.serverId + 30000;
+        if (ckey >= 0 && ckey < SAMP_CUSTOM_INDEX_SIZE && s_customIndex[ckey] >= 0)
+            continue;
         if (s_nextCustomSlot >= NUM_CUSTOM_MODEL_INFOS) break;
 
         int isPed = (cm.type == 1) ? 1 : 0;
@@ -284,6 +320,8 @@ static void SyncCustomModels(int version)
         memset(&slot, 0, sizeof(slot));
         slot.used = 1;
         slot.serverId = cm.serverId;
+        if (ckey >= 0 && ckey < SAMP_CUSTOM_INDEX_SIZE)
+            s_customIndex[ckey] = (short)slotIdx;
         slot.baseModel = cm.baseModel;
         slot.gtaModel = gtaModel;
         slot.isPed = isPed;
@@ -407,6 +445,9 @@ static void DriverAnimation(CVehicle *veh, AssocGroupId &group, AnimationId &ani
 
 static void RemoveRemotePed(RemotePedSlot &slot)
 {
+    if (slot.playerId >= 0 && slot.playerId < SAMP_PED_INDEX_SIZE &&
+        s_pedIndex[slot.playerId] == (short)(&slot - s_remotePeds))
+        s_pedIndex[slot.playerId] = -1;
     if (slot.ped && CPools::GetPedPool().IsValidPtr(slot.ped)) {
         CWorld::Remove(slot.ped);
         delete slot.ped;
@@ -420,6 +461,9 @@ static void RemoveRemotePed(RemotePedSlot &slot)
 
 static void RemoveRemoteVeh(RemoteVehSlot &slot)
 {
+    if (slot.vehicleId >= 0 && slot.vehicleId < SAMP_VEH_INDEX_SIZE &&
+        s_vehIndex[slot.vehicleId] == (short)(&slot - s_remoteVehs))
+        s_vehIndex[slot.vehicleId] = -1;
     CPed *local = CWorld::Players[0].pPed;
     if (slot.veh && CPools::GetVehiclePool().IsValidPtr(slot.veh)) {
         if (!local || local->m_pMyVehicle != slot.veh) {
@@ -434,6 +478,9 @@ static void RemoveRemoteVeh(RemoteVehSlot &slot)
 
 static void RemoveServerObj(ServerObjSlot &slot)
 {
+    if (slot.objectId >= 0 && slot.objectId < SAMP_OBJ_INDEX_SIZE &&
+        s_objIndex[slot.objectId] == (short)(&slot - s_objects))
+        s_objIndex[slot.objectId] = -1;
     if (slot.obj && CPools::GetObjectPool().IsValidPtr(slot.obj)) {
         CWorld::Remove(slot.obj);
         delete slot.obj;
@@ -442,36 +489,68 @@ static void RemoveServerObj(ServerObjSlot &slot)
     slot.objectId = -1;
 }
 
-static RemotePedSlot *FindOrAllocPedSlot(int playerId)
+static RemotePedSlot *FindPedSlot(int playerId)
 {
+    if (playerId >= 0 && playerId < SAMP_PED_INDEX_SIZE) {
+        int i = s_pedIndex[playerId];
+        return (i >= 0 && s_remotePeds[i].used && s_remotePeds[i].playerId == playerId)
+                   ? &s_remotePeds[i] : NULL;
+    }
     for (int i = 0; i < SAMP_DL_MAX_REMOTE_PLAYERS; i++)
         if (s_remotePeds[i].used && s_remotePeds[i].playerId == playerId)
             return &s_remotePeds[i];
-    for (int i = 0; i < SAMP_DL_MAX_REMOTE_PLAYERS; i++) {
+    return NULL;
+}
+
+static RemotePedSlot *FindOrAllocPedSlot(int playerId)
+{
+    RemotePedSlot *found = FindPedSlot(playerId);
+    if (found) return found;
+    for (int n = 0; n < SAMP_DL_MAX_REMOTE_PLAYERS; n++) {
+        int i = (s_nextPedSlot + n) % SAMP_DL_MAX_REMOTE_PLAYERS;
         if (!s_remotePeds[i].used) {
+            s_nextPedSlot = i + 1;
             memset(&s_remotePeds[i], 0, sizeof(s_remotePeds[i]));
             s_remotePeds[i].used = 1;
             s_remotePeds[i].playerId = playerId;
             s_remotePeds[i].skin = -1;
             s_remotePeds[i].requestedSkin = -1;
             s_remotePeds[i].inVehicleId = -1;
+            if (playerId >= 0 && playerId < SAMP_PED_INDEX_SIZE)
+                s_pedIndex[playerId] = (short)i;
             return &s_remotePeds[i];
         }
     }
     return NULL;
 }
 
-static RemoteVehSlot *FindOrAllocVehSlot(int vehicleId)
+static RemoteVehSlot *FindVehSlot(int vehicleId)
 {
+    if (vehicleId >= 0 && vehicleId < SAMP_VEH_INDEX_SIZE) {
+        int i = s_vehIndex[vehicleId];
+        return (i >= 0 && s_remoteVehs[i].used && s_remoteVehs[i].vehicleId == vehicleId)
+                   ? &s_remoteVehs[i] : NULL;
+    }
     for (int i = 0; i < SAMP_DL_MAX_REMOTE_VEHICLES; i++)
         if (s_remoteVehs[i].used && s_remoteVehs[i].vehicleId == vehicleId)
             return &s_remoteVehs[i];
-    for (int i = 0; i < SAMP_DL_MAX_REMOTE_VEHICLES; i++) {
+    return NULL;
+}
+
+static RemoteVehSlot *FindOrAllocVehSlot(int vehicleId)
+{
+    RemoteVehSlot *found = FindVehSlot(vehicleId);
+    if (found) return found;
+    for (int n = 0; n < SAMP_DL_MAX_REMOTE_VEHICLES; n++) {
+        int i = (s_nextVehSlot + n) % SAMP_DL_MAX_REMOTE_VEHICLES;
         if (!s_remoteVehs[i].used) {
+            s_nextVehSlot = i + 1;
             memset(&s_remoteVehs[i], 0, sizeof(s_remoteVehs[i]));
             s_remoteVehs[i].used = 1;
             s_remoteVehs[i].vehicleId = vehicleId;
             s_remoteVehs[i].driverId = -1;
+            if (vehicleId >= 0 && vehicleId < SAMP_VEH_INDEX_SIZE)
+                s_vehIndex[vehicleId] = (short)i;
             return &s_remoteVehs[i];
         }
     }
@@ -480,25 +559,38 @@ static RemoteVehSlot *FindOrAllocVehSlot(int vehicleId)
 
 static CVehicle *FindVehicleByServerId(int vehicleId)
 {
-    if (vehicleId < 0) return NULL;
-    for (int i = 0; i < SAMP_DL_MAX_REMOTE_VEHICLES; i++) {
-        if (s_remoteVehs[i].used && s_remoteVehs[i].vehicleId == vehicleId &&
-            s_remoteVehs[i].veh && CPools::GetVehiclePool().IsValidPtr(s_remoteVehs[i].veh))
-            return s_remoteVehs[i].veh;
+    RemoteVehSlot *slot = FindVehSlot(vehicleId);
+    if (slot && slot->veh && CPools::GetVehiclePool().IsValidPtr(slot->veh))
+        return slot->veh;
+    return NULL;
+}
+
+static ServerObjSlot *FindObjSlot(int objectId)
+{
+    if (objectId >= 0 && objectId < SAMP_OBJ_INDEX_SIZE) {
+        int i = s_objIndex[objectId];
+        return (i >= 0 && s_objects[i].used && s_objects[i].objectId == objectId)
+                   ? &s_objects[i] : NULL;
     }
+    for (int i = 0; i < SAMP_DL_MAX_OBJECTS; i++)
+        if (s_objects[i].used && s_objects[i].objectId == objectId)
+            return &s_objects[i];
     return NULL;
 }
 
 static ServerObjSlot *FindOrAllocObjSlot(int objectId)
 {
-    for (int i = 0; i < SAMP_DL_MAX_OBJECTS; i++)
-        if (s_objects[i].used && s_objects[i].objectId == objectId)
-            return &s_objects[i];
-    for (int i = 0; i < SAMP_DL_MAX_OBJECTS; i++) {
+    ServerObjSlot *found = FindObjSlot(objectId);
+    if (found) return found;
+    for (int n = 0; n < SAMP_DL_MAX_OBJECTS; n++) {
+        int i = (s_nextObjSlot + n) % SAMP_DL_MAX_OBJECTS;
         if (!s_objects[i].used) {
+            s_nextObjSlot = i + 1;
             memset(&s_objects[i], 0, sizeof(s_objects[i]));
             s_objects[i].used = 1;
             s_objects[i].objectId = objectId;
+            if (objectId >= 0 && objectId < SAMP_OBJ_INDEX_SIZE)
+                s_objIndex[objectId] = (short)i;
             return &s_objects[i];
         }
     }
@@ -511,13 +603,15 @@ static void SyncRemoteVehicles(float dt)
     int count = 0;
     SampDlPollRemoteVehicles(list, SAMP_DL_MAX_REMOTE_VEHICLES, &count);
 
-    for (int i = 0; i < SAMP_DL_MAX_REMOTE_VEHICLES; i++) {
-        if (!s_remoteVehs[i].used) continue;
-        int found = 0;
+    {
+        static unsigned char seen[SAMP_DL_MAX_REMOTE_VEHICLES];
+        memset(seen, 0, sizeof(seen));
         for (int j = 0; j < count; j++) {
-            if (list[j].vehicleId == s_remoteVehs[i].vehicleId) { found = 1; break; }
+            RemoteVehSlot *slot = FindVehSlot(list[j].vehicleId);
+            if (slot) seen[slot - s_remoteVehs] = 1;
         }
-        if (!found) RemoveRemoteVeh(s_remoteVehs[i]);
+        for (int i = 0; i < SAMP_DL_MAX_REMOTE_VEHICLES; i++)
+            if (s_remoteVehs[i].used && !seen[i]) RemoveRemoteVeh(s_remoteVehs[i]);
     }
 
     // Frame-rate independent exponential smoothing (exact smooth feel at 20..120 FPS)
@@ -619,13 +713,15 @@ static void SyncRemotePlayers(float dt)
     int count = 0;
     SampDlPollRemotePlayers(list, SAMP_DL_MAX_REMOTE_PLAYERS, &count);
 
-    for (int i = 0; i < SAMP_DL_MAX_REMOTE_PLAYERS; i++) {
-        if (!s_remotePeds[i].used) continue;
-        int found = 0;
+    {
+        static unsigned char seen[SAMP_DL_MAX_REMOTE_PLAYERS];
+        memset(seen, 0, sizeof(seen));
         for (int j = 0; j < count; j++) {
-            if (list[j].playerId == s_remotePeds[i].playerId) { found = 1; break; }
+            RemotePedSlot *slot = FindPedSlot(list[j].playerId);
+            if (slot) seen[slot - s_remotePeds] = 1;
         }
-        if (!found) RemoveRemotePed(s_remotePeds[i]);
+        for (int i = 0; i < SAMP_DL_MAX_REMOTE_PLAYERS; i++)
+            if (s_remotePeds[i].used && !seen[i]) RemoveRemotePed(s_remotePeds[i]);
     }
 
     // Frame-rate independent exponential smoothing for butter-smooth remote players
@@ -817,13 +913,15 @@ static void SyncObjects(float dt)
     int count = 0;
     SampDlPollObjects(list, SAMP_DL_MAX_OBJECTS, &count);
 
-    for (int i = 0; i < SAMP_DL_MAX_OBJECTS; i++) {
-        if (!s_objects[i].used) continue;
-        int found = 0;
+    {
+        static unsigned char seen[SAMP_DL_MAX_OBJECTS];
+        memset(seen, 0, sizeof(seen));
         for (int j = 0; j < count; j++) {
-            if (list[j].objectId == s_objects[i].objectId) { found = 1; break; }
+            ServerObjSlot *slot = FindObjSlot(list[j].objectId);
+            if (slot) seen[slot - s_objects] = 1;
         }
-        if (!found) RemoveServerObj(s_objects[i]);
+        for (int i = 0; i < SAMP_DL_MAX_OBJECTS; i++)
+            if (s_objects[i].used && !seen[i]) RemoveServerObj(s_objects[i]);
     }
 
     int queuedNewModel = 0;
@@ -948,35 +1046,47 @@ static void SyncActors()
     static SampDlActor list[256];
     int count = 0;
     SampDlPollActors(list, 256, &count);
-    for (int i = 0; i < 256; i++) {
-        if (!s_actors[i].used) continue;
-        int found = 0;
-        for (int j = 0; j < count; j++)
-            if (list[j].actorId == s_actors[i].actorId) { found = 1; break; }
-        if (!found) {
+    {
+        static unsigned char seen[256];
+        memset(seen, 0, sizeof(seen));
+        for (int j = 0; j < count; j++) {
+            int id = list[j].actorId;
+            if (id >= 0 && id < SAMP_ACTOR_INDEX_SIZE && s_actorIndex[id] >= 0)
+                seen[s_actorIndex[id]] = 1;
+        }
+        for (int i = 0; i < 256; i++) {
+            if (!s_actors[i].used || seen[i]) continue;
             if (s_actors[i].ped && CPools::GetPedPool().IsValidPtr(s_actors[i].ped)) {
                 CWorld::Remove(s_actors[i].ped);
                 delete s_actors[i].ped;
             }
+            if (s_actors[i].actorId >= 0 && s_actors[i].actorId < SAMP_ACTOR_INDEX_SIZE &&
+                s_actorIndex[s_actors[i].actorId] == i)
+                s_actorIndex[s_actors[i].actorId] = -1;
             memset(&s_actors[i], 0, sizeof(s_actors[i]));
         }
     }
     for (int j = 0; j < count; j++) {
         const SampDlActor &ac = list[j];
         ActorSlot *slot = NULL;
-        for (int i = 0; i < 256; i++)
-            if (s_actors[i].used && s_actors[i].actorId == ac.actorId) { slot = &s_actors[i]; break; }
+        if (ac.actorId >= 0 && ac.actorId < SAMP_ACTOR_INDEX_SIZE && s_actorIndex[ac.actorId] >= 0)
+            slot = &s_actors[s_actorIndex[ac.actorId]];
         if (!slot) {
-            for (int i = 0; i < 256; i++)
+            for (int n = 0; n < 256; n++) {
+                int i = (s_nextActorSlot + n) % 256;
                 if (!s_actors[i].used) {
+                    s_nextActorSlot = i + 1;
                     memset(&s_actors[i], 0, sizeof(s_actors[i]));
                     s_actors[i].used = 1;
                     s_actors[i].actorId = ac.actorId;
                     s_actors[i].skin = -1;
                     s_actors[i].requestedSkin = -1;
+                    if (ac.actorId >= 0 && ac.actorId < SAMP_ACTOR_INDEX_SIZE)
+                        s_actorIndex[ac.actorId] = (short)i;
                     slot = &s_actors[i];
                     break;
                 }
+            }
         }
         if (!slot) continue;
         int desired = ResolvePedModel(ac.skin, ac.customSkin);
@@ -1025,16 +1135,23 @@ static void SyncAttachedObjects(CPlayerPed *localPed, int localId)
     static SampDlAttachedObject list[128];
     int count = 0;
     SampDlPollAttachedObjects(list, 128, &count);
-    for (int i = 0; i < 128; i++) {
-        if (!s_attached[i].used) continue;
-        int found = 0;
-        for (int j = 0; j < count; j++)
-            if (list[j].playerId == s_attached[i].playerId && list[j].slot == s_attached[i].slot) { found = 1; break; }
-        if (!found) {
+    {
+        static unsigned char seen[128];
+        memset(seen, 0, sizeof(seen));
+        for (int j = 0; j < count; j++) {
+            int key = list[j].playerId * 10 + list[j].slot;
+            if (key >= 0 && key < SAMP_ATTACHED_INDEX_SIZE && s_attachedIndex[key] >= 0)
+                seen[s_attachedIndex[key]] = 1;
+        }
+        for (int i = 0; i < 128; i++) {
+            if (!s_attached[i].used || seen[i]) continue;
             if (s_attached[i].obj && CPools::GetObjectPool().IsValidPtr(s_attached[i].obj)) {
                 CWorld::Remove(s_attached[i].obj);
                 delete s_attached[i].obj;
             }
+            int key = s_attached[i].playerId * 10 + s_attached[i].slot;
+            if (key >= 0 && key < SAMP_ATTACHED_INDEX_SIZE && s_attachedIndex[key] == i)
+                s_attachedIndex[key] = -1;
             memset(&s_attached[i], 0, sizeof(s_attached[i]));
         }
     }
@@ -1046,27 +1163,32 @@ static void SyncAttachedObjects(CPlayerPed *localPed, int localId)
             owner = localPed;
             heading = localPed->GetHeading();
         } else {
-            for (int i = 0; i < SAMP_DL_MAX_REMOTE_PLAYERS; i++)
-                if (s_remotePeds[i].used && s_remotePeds[i].playerId == ao.playerId && s_remotePeds[i].ped) {
-                    owner = s_remotePeds[i].ped;
-                    heading = s_remotePeds[i].curHeading;
-                    break;
-                }
+            RemotePedSlot *ownerSlot = FindPedSlot(ao.playerId);
+            if (ownerSlot && ownerSlot->ped) {
+                owner = ownerSlot->ped;
+                heading = ownerSlot->curHeading;
+            }
         }
         if (!owner) continue;
         AttachedSlot *slot = NULL;
-        for (int i = 0; i < 128; i++)
-            if (s_attached[i].used && s_attached[i].playerId == ao.playerId && s_attached[i].slot == ao.slot) { slot = &s_attached[i]; break; }
+        int akey = ao.playerId * 10 + ao.slot;
+        if (akey >= 0 && akey < SAMP_ATTACHED_INDEX_SIZE && s_attachedIndex[akey] >= 0)
+            slot = &s_attached[s_attachedIndex[akey]];
         if (!slot) {
-            for (int i = 0; i < 128; i++)
+            for (int n = 0; n < 128; n++) {
+                int i = (s_nextAttachedSlot + n) % 128;
                 if (!s_attached[i].used) {
+                    s_nextAttachedSlot = i + 1;
                     memset(&s_attached[i], 0, sizeof(s_attached[i]));
                     s_attached[i].used = 1;
                     s_attached[i].playerId = ao.playerId;
                     s_attached[i].slot = ao.slot;
+                    if (akey >= 0 && akey < SAMP_ATTACHED_INDEX_SIZE)
+                        s_attachedIndex[akey] = (short)i;
                     slot = &s_attached[i];
                     break;
                 }
+            }
         }
         if (!slot) continue;
         int gtaModel = ResolveObjectModel(ao.model);
@@ -1115,15 +1237,21 @@ static void SyncPickups()
     int count = 0;
     SampDlPollPickups(list, SAMP_DL_MAX_PICKUPS, &count);
 
-    for (int i = 0; i < SAMP_DL_MAX_PICKUPS; i++) {
-        if (!s_pickups[i].used) continue;
-        int found = 0;
+    {
+        static unsigned char seen[SAMP_DL_MAX_PICKUPS];
+        memset(seen, 0, sizeof(seen));
         for (int j = 0; j < count; j++) {
-            if (list[j].pickupId == s_pickups[i].pickupId) { found = 1; break; }
+            int id = list[j].pickupId;
+            if (id >= 0 && id < SAMP_PICKUP_INDEX_SIZE && s_pickupIndex[id] >= 0)
+                seen[s_pickupIndex[id]] = 1;
         }
-        if (!found) {
+        for (int i = 0; i < SAMP_DL_MAX_PICKUPS; i++) {
+            if (!s_pickups[i].used || seen[i]) continue;
             if (s_pickups[i].gtaIndex > 0)
                 CPickups::RemovePickUp(s_pickups[i].gtaIndex);
+            if (s_pickups[i].pickupId >= 0 && s_pickups[i].pickupId < SAMP_PICKUP_INDEX_SIZE &&
+                s_pickupIndex[s_pickups[i].pickupId] == i)
+                s_pickupIndex[s_pickups[i].pickupId] = -1;
             memset(&s_pickups[i], 0, sizeof(s_pickups[i]));
         }
     }
@@ -1134,10 +1262,10 @@ static void SyncPickups()
         const SampDlPickup &pk = list[j];
         float pdx = pk.pos[0] - localPos.x, pdy = pk.pos[1] - localPos.y;
         float pdistSq = pdx * pdx + pdy * pdy;
-        int slotIdx = -1;
-        for (int i = 0; i < SAMP_DL_MAX_PICKUPS; i++) {
-            if (s_pickups[i].used && s_pickups[i].pickupId == pk.pickupId) { slotIdx = i; break; }
-        }
+        int slotIdx = (pk.pickupId >= 0 && pk.pickupId < SAMP_PICKUP_INDEX_SIZE)
+                          ? s_pickupIndex[pk.pickupId] : -1;
+        if (slotIdx >= 0 && (!s_pickups[slotIdx].used || s_pickups[slotIdx].pickupId != pk.pickupId))
+            slotIdx = -1;
         if (slotIdx >= 0) {
             if (pdistSq < 2.25f && s_pickups[slotIdx].gtaIndex > 0) {
                 // Walked into the pickup: tell the server (OnPlayerPickUpPickup)
@@ -1163,8 +1291,10 @@ static void SyncPickups()
                 CStreaming::RequestModel(gtaModel, STRFLAG_FORCE_LOAD);
             continue;
         }
-        for (int i = 0; i < SAMP_DL_MAX_PICKUPS; i++) {
+        for (int n = 0; n < SAMP_DL_MAX_PICKUPS; n++) {
+            int i = (s_nextPickupSlot + n) % SAMP_DL_MAX_PICKUPS;
             if (!s_pickups[i].used) {
+                s_nextPickupSlot = i + 1;
                 int32 idx = CPickups::GenerateNewOne(CVector(pk.pos[0], pk.pos[1], pk.pos[2]),
                                                      (uint32)gtaModel, PICKUP_ON_STREET, 0, 0, false, NULL);
                 s_pickups[i].used = 1;
@@ -1172,6 +1302,8 @@ static void SyncPickups()
                 s_pickups[i].model = gtaModel;
                 s_pickups[i].gtaIndex = idx;
                 s_pickups[i].pos = CVector(pk.pos[0], pk.pos[1], pk.pos[2]);
+                if (pk.pickupId >= 0 && pk.pickupId < SAMP_PICKUP_INDEX_SIZE)
+                    s_pickupIndex[pk.pickupId] = (short)i;
                 break;
             }
         }
@@ -1311,21 +1443,19 @@ static void UpdateProjectedOverlays(CPlayerPed *localPed)
     for (int i = 0; i < lcount && n < (int)sizeof(buf) - 256; i++) {
         SampDlLabel lb = labels[i];
         if (lb.attachedPlayerId >= 0) {
-            for (int k = 0; k < SAMP_DL_MAX_REMOTE_PLAYERS; k++)
-                if (s_remotePeds[k].used && s_remotePeds[k].playerId == lb.attachedPlayerId) {
-                    lb.pos[0] += s_remotePeds[k].curPos.x;
-                    lb.pos[1] += s_remotePeds[k].curPos.y;
-                    lb.pos[2] += s_remotePeds[k].curPos.z;
-                    break;
-                }
+            RemotePedSlot *att = FindPedSlot(lb.attachedPlayerId);
+            if (att) {
+                lb.pos[0] += att->curPos.x;
+                lb.pos[1] += att->curPos.y;
+                lb.pos[2] += att->curPos.z;
+            }
         } else if (lb.attachedVehicleId >= 0) {
-            for (int k = 0; k < SAMP_DL_MAX_REMOTE_VEHICLES; k++)
-                if (s_remoteVehs[k].used && s_remoteVehs[k].vehicleId == lb.attachedVehicleId) {
-                    lb.pos[0] += s_remoteVehs[k].curPos.x;
-                    lb.pos[1] += s_remoteVehs[k].curPos.y;
-                    lb.pos[2] += s_remoteVehs[k].curPos.z;
-                    break;
-                }
+            RemoteVehSlot *att = FindVehSlot(lb.attachedVehicleId);
+            if (att) {
+                lb.pos[0] += att->curPos.x;
+                lb.pos[1] += att->curPos.y;
+                lb.pos[2] += att->curPos.z;
+            }
         }
         float dx = lb.pos[0] - localPos.x;
         float dy = lb.pos[1] - localPos.y;
@@ -1514,6 +1644,7 @@ extern "C" void PortSampInitialise(void)
     memset(s_pickups, 0, sizeof(s_pickups));
     memset(s_actors, 0, sizeof(s_actors));
     memset(s_attached, 0, sizeof(s_attached));
+    InitSlotIndexes();
 
     char cacheRoot[512];
     char modelsDir[540];
@@ -1764,15 +1895,11 @@ extern "C" void PortSampTick(void)
         CVector tp(0.0f, 0.0f, 0.0f);
         int haveTarget = 0;
         if (st.spectateIsVehicle) {
-            for (int i = 0; i < SAMP_DL_MAX_REMOTE_VEHICLES; i++)
-                if (s_remoteVehs[i].used && s_remoteVehs[i].vehicleId == st.spectateTargetId) {
-                    tp = s_remoteVehs[i].curPos; haveTarget = 1; break;
-                }
+            RemoteVehSlot *slot = FindVehSlot(st.spectateTargetId);
+            if (slot) { tp = slot->curPos; haveTarget = 1; }
         } else {
-            for (int i = 0; i < SAMP_DL_MAX_REMOTE_PLAYERS; i++)
-                if (s_remotePeds[i].used && s_remotePeds[i].playerId == st.spectateTargetId) {
-                    tp = s_remotePeds[i].curPos; haveTarget = 1; break;
-                }
+            RemotePedSlot *slot = FindPedSlot(st.spectateTargetId);
+            if (slot) { tp = slot->curPos; haveTarget = 1; }
         }
         if (haveTarget) {
             s_scriptCamPos = CVector(tp.x - 6.0f, tp.y - 6.0f, tp.z + 3.0f);
