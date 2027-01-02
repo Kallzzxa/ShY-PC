@@ -41,6 +41,7 @@ typedef struct SampDlRemotePlayer {
     uint32_t color;
     float pos[3];
     float vel[3];
+    float quat[4];     // w, x, y, z (SA-MP wire conjugate quaternion)
     float headingRad;
     int health;
     int armour;
@@ -49,7 +50,16 @@ typedef struct SampDlRemotePlayer {
     int inVehicleId;   // -1 = on foot
     int seatId;        // 0 = driver, 1+ = passenger
     int dirtyPos;
+    uint16_t lrAnalog;
+    uint16_t udAnalog;
     uint16_t keys;
+    uint16_t surfInfo;
+    float surfOffset[3];
+    uint32_t currentAnimId;
+    uint32_t syncSeq;
+    uint32_t lastRecvTickMs;
+    float lateMs;
+    float usualLateMs;
     int animSeq;
     char animLib[20];
     char animName[28];
@@ -69,11 +79,21 @@ typedef struct SampDlRemoteVehicle {
     int driverId;      // -1 = empty
     float pos[3];
     float vel[3];
+    float quat[4];     // w, x, y, z (SA-MP wire conjugate quaternion)
     float headingRad;
     float health;
     int color1;
     int color2;
+    int sirenOn;
+    int landingGear;
     int dirtyPos;
+    uint32_t syncSeq;
+    uint32_t lastRecvTickMs;
+    float lateMs;
+    float usualLateMs;
+    float turnSpeed;
+    float turnFrom[3];
+    uint32_t turnTickMs;
 } SampDlRemoteVehicle;
 
 typedef struct SampDlObject {
@@ -304,10 +324,11 @@ int SampDlPollDialog(SampDlDialog *out);
 int SampDlPollDownloadTask(SampDlDownloadTask *out);
 void SampDlCompleteDownloadTask(int seq, int success);
 void SampDlSendDialogResponse(int dialogId, int button, int listItem, const char *input);
-void SampDlSendLocalOnFoot(const float pos[3], float headingRad, float health, float armour,
+uint32_t SampDlNowMs(void);
+void SampDlSendLocalOnFoot(const float pos[3], const float quat[4], float headingRad, float health, float armour,
                            const float vel[3], int weaponId, int specialAction,
                            uint16_t lrAnalog, uint16_t udAnalog, uint16_t wKeys);
-void SampDlSendLocalInCar(int vehicleId, const float pos[3], float headingRad, float carHealth,
+void SampDlSendLocalInCar(int vehicleId, const float pos[3], const float quat[4], float headingRad, float carHealth,
                           float playerHealth, float playerArmour, const float vel[3], int weaponId);
 void SampDlSendChat(const char *text);
 void SampDlSendSpawn(void);

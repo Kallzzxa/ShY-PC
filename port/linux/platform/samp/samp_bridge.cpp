@@ -8,6 +8,7 @@
 //  - Server objects (+ MoveObject/StopObject), pickups, checkpoints, RemoveBuildingForPlayer
 //  - PutPlayerInVehicle / RemovePlayerFromVehicle
 #include "samp_bridge.h"
+#include "samp_anims.h"
 #include "samp_archive.h"
 #include "samp_dl.h"
 
@@ -47,6 +48,7 @@
 #include "Renderer/specialfx.h"
 #include "Renderer/weather.h"
 #include "RwStuff/TxdStore.h"
+#include "Task/TaskAnims.h"
 #include "Vehicles/Vehicle.h"
 #include "Weapons/Weapon.h"
 #include "Weapons/WeaponInfo.h"
@@ -129,9 +131,15 @@ struct RemotePedSlot {
     CVector curPos;
     CVector targetPos;
     CVector vel;
+    CVector speedFromError;
     float curHeading;
     float targetHeading;
+    float targetQuat[4]; // w, x, y, z (SA-MP wire conjugate quaternion)
     float animSpeed;
+    uint32_t lastSyncSeq;
+    uint32_t appliedPackedAnim;
+    int lastBlendGrp;
+    int lastBlendAnim;
     uint32_t lastAnimSeq;
     uint32_t lastClearAnimSeq;
     int customAnimActive;
@@ -152,8 +160,11 @@ struct RemoteVehSlot {
     CVector curPos;
     CVector targetPos;
     CVector vel;
+    float targetQuat[4]; // w, x, y, z (SA-MP wire conjugate quaternion)
     float curHeading;
     float targetHeading;
+    uint32_t lastSyncSeq;
+    uint32_t lastTouchTickMs;
     CVehicle *veh;
 };
 static RemoteVehSlot s_remoteVehs[SAMP_DL_MAX_REMOTE_VEHICLES];
@@ -483,8 +494,89 @@ static ServerObjSlot *FindOrAllocObjSlot(int objectId)
     return NULL;
 }
 
+// Exact ReSAMP GameQuaternion.cpp (SA-MP wire quaternion is conjugate of standard, w >= 0)
+static float SampQuatTerm(float fTerm, float fSign)
+{
+    float f = sqrtf(fTerm < 0.0f ? 0.0f : fTerm) * 0.5f;
+    return fSign < 0.0f ? -f : f;
+}
+
+static void SampQuatNorm(float q[4])
+{
+    float len = sqrtf(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]);
+    if (len < 0.000001f) { q[0] = 1.0f; q[1] = q[2] = q[3] = 0.0f; return; }
+    q[0] /= len; q[1] /= len; q[2] /= len; q[3] /= len;
+}
+
+static void SampQuatFromMatrix(const CMatrix &mat, float q[4])
+{
+    const CVector &r = mat.GetRight();
+    const CVector &u = mat.GetForward();
+    const CVector &a = mat.GetUp();
+    q[0] = SampQuatTerm(r.x + u.y + a.z + 1.0f, 1.0f);
+    q[1] = SampQuatTerm(r.x + 1.0f - u.y - a.z, a.y - u.z);
+    q[2] = SampQuatTerm(1.0f - r.x + u.y - a.z, r.z - a.x);
+    q[3] = SampQuatTerm(1.0f - r.x - u.y + a.z, u.x - r.y);
+    SampQuatNorm(q);
+}
+
+static void SampQuatToMatrix(const float q[4], CMatrix &mat)
+{
+    float w = q[0], x = q[1], y = q[2], z = q[3];
+    float ww = w * w, xx = x * x, yy = y * y, zz = z * z;
+    mat.GetRight() = CVector(xx - yy - zz + ww, 2.0f * (x * y - w * z), 2.0f * (w * y + x * z));
+    mat.GetForward() = CVector(2.0f * (w * z + x * y), yy - xx - zz + ww, 2.0f * (y * z - w * x));
+    mat.GetUp() = CVector(2.0f * (x * z - w * y), 2.0f * (w * x + y * z), zz - (xx + yy) + ww);
+}
+
+static void SampQuatSlerp(const float a[4], const float bIn[4], float t, float out[4])
+{
+    float b[4] = {bIn[0], bIn[1], bIn[2], bIn[3]};
+    float fCos = a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3];
+    if (fCos < 0.0f) { fCos = -fCos; b[0] = -b[0]; b[1] = -b[1]; b[2] = -b[2]; b[3] = -b[3]; }
+    float fA, fB;
+    if (fCos > 0.9999f) {
+        fA = 1.0f - t;
+        fB = t;
+    } else {
+        if (fCos > 1.0f) fCos = 1.0f;
+        float fTheta = acosf(fCos);
+        float fSin = sinf(fTheta);
+        if (fSin < 0.00001f) { fA = 1.0f - t; fB = t; }
+        else { float fInv = 1.0f / fSin; fA = sinf((1.0f - t) * fTheta) * fInv; fB = sinf(t * fTheta) * fInv; }
+    }
+    out[0] = a[0] * fA + b[0] * fB;
+    out[1] = a[1] * fA + b[1] * fB;
+    out[2] = a[2] * fA + b[2] * fB;
+    out[3] = a[3] * fA + b[3] * fB;
+    SampQuatNorm(out);
+}
+
+static CVector SampRotatedZ(const CVector &vec, float fAngle)
+{
+    float s = sinf(fAngle), c = cosf(fAngle);
+    return CVector(vec.x * c - vec.y * s, vec.x * s + vec.y * c, vec.z);
+}
+
+static float SampGetRotationLag()
+{
+    // Exact ReSAMP: powf(0.75f, CTimer::GetTimeStep() / 0.5f)
+    float ts = CTimer::GetTimeStep();
+    if (ts < 0.01f) ts = 0.01f;
+    if (ts > 5.0f) ts = 5.0f;
+    return powf(0.75f, ts / 0.5f);
+}
+
+static CVector SampGetStandingSpeed(CPed *ped, float fHeight)
+{
+    const float FALL_HEIGHT = 0.05f;
+    bool bFalls = !ped->GetIsStanding() && ped->GetPosition().z > fHeight + FALL_HEIGHT;
+    return CVector(0.0f, 0.0f, (bFalls && ped->GetMoveSpeed().z < 0.0f) ? ped->GetMoveSpeed().z : 0.0f);
+}
+
 static void SyncRemoteVehicles(float dt)
 {
+    (void)dt;
     static SampDlRemoteVehicle list[SAMP_DL_MAX_REMOTE_VEHICLES];
     int count = 0;
     SampDlPollRemoteVehicles(list, SAMP_DL_MAX_REMOTE_VEHICLES, &count);
@@ -498,11 +590,17 @@ static void SyncRemoteVehicles(float dt)
         if (!found) RemoveRemoteVeh(s_remoteVehs[i]);
     }
 
-    // Frame-rate independent exponential smoothing (exact smooth feel at 20..120 FPS)
-    float posAlpha = 1.0f - expf(-12.0f * dt);
-    if (posAlpha > 1.0f) posAlpha = 1.0f;
-    float rotAlpha = 1.0f - expf(-14.0f * dt);
-    if (rotAlpha > 1.0f) rotAlpha = 1.0f;
+    const float SYNC_MOST_AHEAD_MS = 300.0f;
+    const float SYNC_LEAST_ERROR = 0.05f;
+    const float SPEED_FROM_ERROR = 0.1f, MOST_SPEED_FROM_ERROR = 0.4f, SPEED_LEFT = 0.5f;
+    const float TELEPORT_DISTANCE = 15.0f, SPEED_FROM_ERROR_UPDATE = 0.06f;
+    const float MOST_SLOPE = 0.35f, FREE_HEIGHT = 0.2f;
+    const uint32_t PAUSED_MS = 1000, TOUCHES_FOR_MS = 300;
+    uint32_t nowMs = SampDlNowMs();
+    float rotLag = SampGetRotationLag();
+    float ts = CTimer::GetTimeStep();
+    if (ts < 0.01f) ts = 0.01f;
+    if (ts > 5.0f) ts = 5.0f;
 
     CPed *local = CWorld::Players[0].pPed;
     for (int j = 0; j < count; j++) {
@@ -518,6 +616,9 @@ static void SyncRemoteVehicles(float dt)
         slot->driverId = rv.driverId;
         slot->targetPos = CVector(rv.pos[0], rv.pos[1], rv.pos[2]);
         slot->vel = CVector(rv.vel[0], rv.vel[1], rv.vel[2]);
+        slot->targetQuat[0] = rv.quat[0]; slot->targetQuat[1] = rv.quat[1];
+        slot->targetQuat[2] = rv.quat[2]; slot->targetQuat[3] = rv.quat[3];
+        SampQuatNorm(slot->targetQuat);
         slot->targetHeading = rv.headingRad;
 
         if (!slot->veh) {
@@ -532,50 +633,119 @@ static void SyncRemoteVehicles(float dt)
             CVehicle *veh = CCarCtrl::GetNewVehicleDependingOnCarModel((int32)rv.model, MISSION_VEHICLE);
             if (!veh) continue;
             veh->SetStatus(STATUS_ABANDONED);
+            veh->AllocateMatrix();
             veh->SetPosition(slot->targetPos);
-            veh->SetHeading(slot->targetHeading);
+            if (veh->m_pMat) SampQuatToMatrix(slot->targetQuat, *veh->m_pMat);
             CWorld::Add(veh);
             slot->veh = veh;
             slot->model = rv.model;
             slot->curPos = slot->targetPos;
             slot->curHeading = slot->targetHeading;
+            slot->lastSyncSeq = rv.syncSeq;
         } else if (!local || local->m_pMyVehicle != slot->veh) {
-            // Velocity dead-reckoning on X/Y only (prevents Z overshoot / floating vehicles)
-            float velMagSq = slot->vel.x * slot->vel.x + slot->vel.y * slot->vel.y;
-            if (velMagSq > 0.000001f && velMagSq < 2.5f) {
-                slot->targetPos.x += slot->vel.x * (dt * 50.0f);
-                slot->targetPos.y += slot->vel.y * (dt * 50.0f);
+            CVehicle *veh = slot->veh;
+            bool bUpdate = (rv.syncSeq != slot->lastSyncSeq);
+            if (bUpdate) slot->lastSyncSeq = rv.syncSeq;
+
+            veh->m_nHealth = rv.health > 0.0f ? rv.health : 1000.0f;
+            veh->m_nVehicleFlags.bSirenOrAlarm = (rv.sirenOn != 0);
+
+            // Only actively drive-sync vehicles that have a driver packet
+            if (rv.driverId >= 0) {
+                // Exact ReSAMP GetDrivenPlace
+                CVector placePos = slot->targetPos;
+                CVector placeSpeed(0.0f, 0.0f, 0.0f);
+                CMatrix placeMat;
+                SampQuatToMatrix(slot->targetQuat, placeMat);
+                if (slot->vel.x != 0.0f || slot->vel.y != 0.0f || slot->vel.z != 0.0f) {
+                    float fAhead = float(int32_t(nowMs - rv.lastRecvTickMs)) + rv.lateMs;
+                    if (fAhead < 0.0f) fAhead = 0.0f;
+                    float clampedAhead = (fAhead < SYNC_MOST_AHEAD_MS) ? fAhead : SYNC_MOST_AHEAD_MS;
+                    float fSteps = clampedAhead * (50.0f / 1000.0f);
+                    float fAngle = rv.turnSpeed * fSteps;
+                    CVector vecAhead = SampRotatedZ(slot->vel, fAngle * 0.5f) * fSteps;
+                    int32 vtype = veh->GetBaseVehicleType();
+                    if (vtype != VEHICLE_TYPE_PLANE && vtype != VEHICLE_TYPE_HELI) {
+                        float fMostH = vecAhead.Magnitude2D() * MOST_SLOPE + FREE_HEIGHT;
+                        if (vecAhead.z < -fMostH) vecAhead.z = -fMostH;
+                        if (vecAhead.z > fMostH) vecAhead.z = fMostH;
+                    }
+                    placePos = placePos + vecAhead;
+                    placeMat.GetRight() = SampRotatedZ(placeMat.GetRight(), fAngle);
+                    placeMat.GetForward() = SampRotatedZ(placeMat.GetForward(), fAngle);
+                    placeMat.GetUp() = SampRotatedZ(placeMat.GetUp(), fAngle);
+                    if (fAhead <= SYNC_MOST_AHEAD_MS)
+                        placeSpeed = SampRotatedZ(slot->vel, fAngle);
+                }
+
+                // Exact ReSAMP UpdateInCarPosition
+                if (bUpdate || (nowMs - rv.lastRecvTickMs) <= PAUSED_MS) {
+                    CVector vecDelta = placePos - veh->GetPosition();
+                    float dzAbs = fabsf(vecDelta.z);
+                    int32 vtype = veh->GetBaseVehicleType();
+                    float fMaxZ = ((vtype == VEHICLE_TYPE_PLANE || vtype == VEHICLE_TYPE_HELI || vtype == VEHICLE_TYPE_BOAT) ? 2.0f : 0.5f)
+                                  + fabsf(placePos.z - slot->targetPos.z);
+                    bool bHeld = veh->GetHasHitWall() || veh->GetIsStuck();
+                    bool bFar = vecDelta.Magnitude2D() > TELEPORT_DISTANCE;
+                    if (bUpdate && (bFar || dzAbs > fMaxZ)) {
+                        CVector vecTo = placePos;
+                        if (!bFar && !bHeld)
+                            vecTo = vecTo - CVector(vecDelta.x, vecDelta.y, 0.0f);
+                        veh->SetPosition(vecTo);
+                        veh->SetMoveSpeed(placeSpeed);
+                    } else {
+                        if (local && (veh->GetHasCollidedWith(local) || (local->m_pMyVehicle && veh->GetHasCollidedWith(local->m_pMyVehicle))))
+                            slot->lastTouchTickMs = nowMs;
+                        bool touchingOurs = slot->lastTouchTickMs && (nowMs - slot->lastTouchTickMs) < TOUCHES_FOR_MS;
+                        CVector vecSpeed = veh->GetMoveSpeed();
+                        if (!touchingOurs) {
+                            float fErr = vecDelta.Magnitude2D();
+                            CVector vecWanted = placeSpeed;
+                            if (fErr > SYNC_LEAST_ERROR) {
+                                float k = MOST_SPEED_FROM_ERROR / fErr;
+                                if (SPEED_FROM_ERROR < k) k = SPEED_FROM_ERROR;
+                                vecWanted = vecWanted + vecDelta * k;
+                            }
+                            float fLeft = (bUpdate && bHeld) ? 0.0f : powf(SPEED_LEFT, ts);
+                            vecSpeed.x = vecWanted.x + (vecSpeed.x - vecWanted.x) * fLeft;
+                            vecSpeed.y = vecWanted.y + (vecSpeed.y - vecWanted.y) * fLeft;
+                        } else if (bUpdate) {
+                            vecSpeed.x = placeSpeed.x + vecDelta.x * SPEED_FROM_ERROR_UPDATE;
+                            vecSpeed.y = placeSpeed.y + vecDelta.y * SPEED_FROM_ERROR_UPDATE;
+                        }
+                        if (bUpdate)
+                            vecSpeed.z = placeSpeed.z + (dzAbs > SYNC_LEAST_ERROR ? vecDelta.z * SPEED_FROM_ERROR_UPDATE : 0.0f);
+                        veh->SetMoveSpeed(vecSpeed);
+                    }
+                }
+
+                // Exact ReSAMP UpdateVehicleRotation (clamp turn speed + full 3D quaternion SLERP)
+                CVector vt = veh->GetTurnSpeed();
+                if (vt.x < -0.02f) vt.x = -0.02f; else if (vt.x > 0.02f) vt.x = 0.02f;
+                if (vt.y < -0.02f) vt.y = -0.02f; else if (vt.y > 0.02f) vt.y = 0.02f;
+                if (vt.z < -0.02f) vt.z = -0.02f; else if (vt.z > 0.02f) vt.z = 0.02f;
+                veh->SetTurnSpeed(vt);
+
+                veh->AllocateMatrix();
+                if (veh->m_pMat) {
+                    float qCur[4], qTo[4], qOut[4];
+                    SampQuatFromMatrix(*veh->m_pMat, qCur);
+                    SampQuatFromMatrix(placeMat, qTo);
+                    SampQuatSlerp(qTo, qCur, rotLag, qOut);
+                    SampQuatToMatrix(qOut, *veh->m_pMat);
+                    veh->UpdateRwMatrix();
+                    veh->UpdateRwFrame();
+                }
             }
-            CVector prevVehPos = slot->curPos;
-            CVector diff = slot->targetPos - slot->curPos;
-            float distSq = diff.x * diff.x + diff.y * diff.y + diff.z * diff.z;
-            if (distSq > 225.0f) {
-                slot->curPos = slot->targetPos;
-                slot->curHeading = slot->targetHeading;
-            } else {
-                slot->curPos = slot->curPos + diff * posAlpha;
-                float dAng = NormaliseAngle(slot->targetHeading - slot->curHeading);
-                slot->curHeading = NormaliseAngle(slot->curHeading + dAng * rotAlpha);
-            }
-            CVector md = slot->curPos - prevVehPos;
-            if (md.x * md.x + md.y * md.y + md.z * md.z > 0.000004f) {
-                CWorld::Remove(slot->veh);
-                slot->veh->SetPosition(slot->curPos);
-                slot->veh->SetHeading(slot->curHeading);
-                CWorld::Add(slot->veh);
-            } else {
-                slot->veh->SetHeading(slot->curHeading);
-            }
-            slot->veh->SetMoveSpeed(0.0f, 0.0f, 0.0f);
-            slot->veh->m_nHealth = rv.health > 0.0f ? rv.health : 1000.0f;
-            slot->veh->UpdateRwMatrix();
-            slot->veh->UpdateRwFrame();
+            slot->curPos = veh->GetPosition();
+            slot->curHeading = veh->GetHeading();
         }
     }
 }
 
 static void SyncRemotePlayers(float dt)
 {
+    (void)dt;
     static SampDlRemotePlayer list[SAMP_DL_MAX_REMOTE_PLAYERS];
     int count = 0;
     SampDlPollRemotePlayers(list, SAMP_DL_MAX_REMOTE_PLAYERS, &count);
@@ -589,11 +759,13 @@ static void SyncRemotePlayers(float dt)
         if (!found) RemoveRemotePed(s_remotePeds[i]);
     }
 
-    // Frame-rate independent exponential smoothing for butter-smooth remote players
-    float posAlpha = 1.0f - expf(-14.0f * dt);
-    if (posAlpha > 1.0f) posAlpha = 1.0f;
-    float rotAlpha = 1.0f - expf(-16.0f * dt);
-    if (rotAlpha > 1.0f) rotAlpha = 1.0f;
+    const uint32_t SYNC_GOES_ON_MS = 500;
+    const uint32_t SYNC_OVER_MS = 3000;
+    const float SYNC_LEAST_ERROR = 0.05f;
+    const float SPEED_FROM_ERROR = 0.15f;
+    uint32_t nowMs = SampDlNowMs();
+    float rotLag = SampGetRotationLag();
+    CPed *localPed = CWorld::Players[0].pPed;
 
     for (int j = 0; j < count; j++) {
         const SampDlRemotePlayer &rp = list[j];
@@ -612,6 +784,9 @@ static void SyncRemotePlayers(float dt)
         slot->seatId = rp.seatId;
         slot->targetPos = CVector(rp.pos[0], rp.pos[1], rp.pos[2]);
         slot->vel = CVector(rp.vel[0], rp.vel[1], rp.vel[2]);
+        slot->targetQuat[0] = rp.quat[0]; slot->targetQuat[1] = rp.quat[1];
+        slot->targetQuat[2] = rp.quat[2]; slot->targetQuat[3] = rp.quat[3];
+        SampQuatNorm(slot->targetQuat);
         slot->targetHeading = rp.headingRad;
         slot->bubbleActive = rp.bubbleActive;
         slot->bubbleColor = rp.bubbleColor;
@@ -635,120 +810,234 @@ static void SyncRemotePlayers(float dt)
             if (!ped) continue;
             ped->SetCharCreatedBy(MISSION_CHAR);
             ped->GetPedIntelligence()->SetPedDecisionMakerType(CDecisionMakerTypes::PLAYER_DECISION_MAKER);
-            // Disable GTA gravity/physics fighting remote network sync (prevents flying/sinking/double-move)
-            ped->m_nPhysicalFlags.bDoGravity = false;
+            // 1:1 SA-MP PC: KEEP gravity & collision ON so remote peds stand firmly on ground & obey real physics!
+            ped->m_nPhysicalFlags.bDoGravity = true;
             ped->m_nPhysicalFlags.bNotDamagedByCollisions = true;
+            ped->AllocateMatrix();
+            if (ped->m_pMat) SampQuatToMatrix(slot->targetQuat, *ped->m_pMat);
             slot->ped = ped;
             slot->skin = spawnModel;
             slot->curPos = slot->targetPos;
             slot->curHeading = slot->targetHeading;
+            slot->speedFromError = CVector(0.0f, 0.0f, 0.0f);
+            slot->lastSyncSeq = rp.syncSeq;
+            slot->lastBlendGrp = -1;
+            slot->lastBlendAnim = -1;
         } else if (desiredModel != slot->skin) {
             if (CStreaming::HasModelLoaded(desiredModel) && CModelInfo::GetModelInfo(desiredModel) &&
                 CModelInfo::GetModelInfo(desiredModel)->GetRwObject()) {
                 slot->ped->SetModelIndex((uint32)desiredModel);
                 slot->skin = desiredModel;
+                slot->lastBlendGrp = -1;
+                slot->lastBlendAnim = -1;
             } else if (desiredModel < NUM_STOCK_MODEL_INFOS && slot->requestedSkin != desiredModel) {
                 CStreaming::RequestModel(desiredModel, STRFLAG_FORCE_LOAD);
                 slot->requestedSkin = desiredModel;
             }
         }
 
-        if (!slot->ped) continue;
+        CPed *ped = slot->ped;
+        if (!ped) continue;
+        bool bUpdate = (rp.syncSeq != slot->lastSyncSeq);
+        if (bUpdate) slot->lastSyncSeq = rp.syncSeq;
 
+        // Inside vehicle (driver or passenger)
         CVehicle *veh = (rp.inVehicleId >= 0) ? FindVehicleByServerId(rp.inVehicleId) : NULL;
         if (veh) {
             slot->curPos = veh->GetPosition();
             slot->curHeading = veh->GetHeading();
-            CWorld::Remove(slot->ped);
-            slot->ped->SetPosition(veh->GetPosition());
-            slot->ped->SetHeading(veh->GetHeading());
-            CWorld::Add(slot->ped);
-            slot->ped->m_nPedFlags.bInVehicle = true;
-            slot->ped->m_pMyVehicle = veh;
-            slot->ped->m_nHealth = (float)slot->health;
-            slot->ped->m_nArmour = (float)slot->armour;
+            ped->SetUsesCollision(false);
+            ped->SetPosition(veh->GetPosition());
+            ped->SetHeading(veh->GetHeading());
+            ped->m_nPedFlags.bInVehicle = true;
+            ped->m_pMyVehicle = veh;
+            ped->m_nHealth = (float)(slot->health > 1 ? slot->health : 1);
+            ped->m_nArmour = (float)slot->armour;
             AssocGroupId grp; AnimationId aid;
             DriverAnimation(veh, grp, aid);
-            ForceAnimation(slot->ped, grp, aid, 1.0f);
-            slot->ped->UpdateRwMatrix();
-            slot->ped->UpdateRwFrame();
+            if (slot->lastBlendGrp != (int)grp || slot->lastBlendAnim != (int)aid) {
+                slot->lastBlendGrp = (int)grp; slot->lastBlendAnim = (int)aid;
+                if (ped->m_pRwObject)
+                    CAnimManager::BlendAnimation((RpClump *)ped->m_pRwObject, grp, aid, 8.0f);
+            }
             continue;
-        } else if (slot->ped->m_nPedFlags.bInVehicle) {
-            slot->ped->m_nPedFlags.bInVehicle = false;
-            slot->ped->m_pMyVehicle = NULL;
+        } else if (ped->m_nPedFlags.bInVehicle) {
+            ped->m_nPedFlags.bInVehicle = false;
+            ped->m_pMyVehicle = NULL;
+            ped->SetUsesCollision(true);
+            slot->lastBlendGrp = -1;
+            slot->lastBlendAnim = -1;
         }
 
-        // Smooth on-foot position interpolation with X/Y-only dead-reckoning (never extrapolate Z wildly!)
-        float velMagSq = slot->vel.x * slot->vel.x + slot->vel.y * slot->vel.y;
-        if (velMagSq > 0.000001f && velMagSq < 0.8f) {
-            slot->targetPos.x += slot->vel.x * (dt * 50.0f);
-            slot->targetPos.y += slot->vel.y * (dt * 50.0f);
+        // Surfing check (exact ReSAMP ApplySurfingMatrix)
+        bool bSurfing = false;
+        if (rp.surfInfo && rp.surfInfo != 0xFFFF && rp.surfInfo < 2000 + SAMP_DL_MAX_OBJECTS) {
+            CEntity *surfEnt = NULL;
+            if (rp.surfInfo < 2000) surfEnt = FindVehicleByServerId((int)rp.surfInfo);
+            if (surfEnt && surfEnt->m_pMat &&
+                fabsf(rp.surfOffset[0]) <= 100.0f && fabsf(rp.surfOffset[1]) <= 100.0f && fabsf(rp.surfOffset[2]) <= 100.0f) {
+                CVector off(rp.surfOffset[0], rp.surfOffset[1], rp.surfOffset[2]);
+                ped->SetUsesCollision(false);
+                ped->SetPosition((*surfEnt->m_pMat) * off);
+                bSurfing = true;
+            }
         }
-        CVector diff = slot->targetPos - slot->curPos;
-        float distSq = diff.x * diff.x + diff.y * diff.y + diff.z * diff.z;
-        CVector prevPos = slot->curPos;
-        if (distSq > 225.0f) {
-            slot->curPos = slot->targetPos;
-            slot->curHeading = slot->targetHeading;
-        } else {
-            slot->curPos = slot->curPos + diff * posAlpha;
-            float dAng = NormaliseAngle(slot->targetHeading - slot->curHeading);
-            slot->curHeading = NormaliseAngle(slot->curHeading + dAng * rotAlpha);
+        if (!bSurfing) {
+            ped->SetUsesCollision(rp.specialAction != 6); // SPECIAL_ACTION_ENTER_VEHICLE
+            ped->m_nPhysicalFlags.bDoGravity = true;
         }
 
-        float moveX = (slot->curPos.x - prevPos.x) / (dt > 0.001f ? dt : 0.016f);
-        float moveY = (slot->curPos.y - prevPos.y) / (dt > 0.001f ? dt : 0.016f);
-        float netSpd = sqrtf(slot->vel.x * slot->vel.x + slot->vel.y * slot->vel.y) * 50.0f;
-        float visSpd = sqrtf(moveX * moveX + moveY * moveY);
-        float targetSpd = netSpd > visSpd ? netSpd : visSpd;
-        slot->animSpeed = slot->animSpeed * 0.7f + targetSpd * 0.3f;
-
-        slot->ped->m_nPhysicalFlags.bDoGravity = false;
-        CVector pedDelta = slot->curPos - prevPos;
-        if (pedDelta.x * pedDelta.x + pedDelta.y * pedDelta.y + pedDelta.z * pedDelta.z > 0.000004f) {
-            CWorld::Remove(slot->ped);
-            slot->ped->SetPosition(slot->curPos);
-            slot->ped->SetHeading(slot->curHeading);
-            CWorld::Add(slot->ped);
-        } else {
-            slot->ped->SetHeading(slot->curHeading);
+        // 1:1 ReSAMP GetWalkedPlace
+        int32_t elapsedSigned = (int32_t)(nowMs - rp.lastRecvTickMs);
+        float fElapsed = float(elapsedSigned) + rp.lateMs;
+        if (fElapsed < 0.0f) fElapsed = 0.0f;
+        uint32_t nElapsed = (uint32_t)fElapsed;
+        CVector vecTarget = slot->targetPos;
+        CVector vecSynced(0.0f, 0.0f, 0.0f);
+        if (nElapsed <= SYNC_OVER_MS) {
+            uint32_t goMs = (nElapsed < SYNC_GOES_ON_MS) ? nElapsed : SYNC_GOES_ON_MS;
+            float steps = float(goMs) * (50.0f / 1000.0f);
+            vecTarget.x += slot->vel.x * steps;
+            vecTarget.y += slot->vel.y * steps;
+            vecTarget.z = slot->targetPos.z;
+            if (nElapsed <= SYNC_GOES_ON_MS) vecSynced = slot->vel;
         }
-        slot->ped->m_fCurrentHeading = slot->curHeading;
-        slot->ped->m_fDesiredHeading = slot->curHeading;
-        // Keep engine velocity zero so GTA SA does not double-apply movement on top of network interpolation
-        slot->ped->m_vecMoveSpeed = CVector(0.0f, 0.0f, 0.0f);
-        slot->ped->m_nHealth = (float)slot->health;
-        slot->ped->m_nArmour = (float)slot->armour;
-        slot->ped->m_nPedFlags.bIsDucking = (rp.specialAction == 1 || (rp.keys & 2)) ? true : false;
 
-        // Visual weapon in hand: MUST ensure weapon model is streamed/loaded before GiveWeapon (matches ReSAMP!)
-        if (rp.weapon != slot->weapon && rp.weapon >= 0 && rp.weapon < 47) {
-            if (rp.weapon == 0) {
-                slot->ped->ClearWeapons();
-                slot->weapon = 0;
-            } else {
-                CWeaponInfo *wi = CWeaponInfo::GetWeaponInfo((eWeaponType)rp.weapon, 0);
-                int wModel = wi ? wi->GetModelId() : -1;
-                int wModel2 = wi ? wi->GetModelId2() : -1;
-                int ready1 = (wModel <= 0) || CStreaming::HasModelLoaded(wModel);
-                int ready2 = (wModel2 <= 0) || CStreaming::HasModelLoaded(wModel2);
-                if (!ready1) CStreaming::RequestModel(wModel, STRFLAG_PRIORITY_LOAD | STRFLAG_FORCE_LOAD);
-                if (!ready2) CStreaming::RequestModel(wModel2, STRFLAG_PRIORITY_LOAD | STRFLAG_FORCE_LOAD);
-                if (ready1 && ready2) {
-                    slot->ped->ClearWeapons();
-                    slot->ped->GiveWeapon((eWeaponType)rp.weapon, 9999, false);
-                    slot->ped->SetCurrentWeapon((eWeaponType)rp.weapon);
-                    slot->weapon = rp.weapon;
+        // 1:1 ReSAMP UpdateOnFootPositionAndSpeed + UpdateOnFootTargetPosition
+        if (bUpdate) {
+            slot->speedFromError = CVector(0.0f, 0.0f, 0.0f);
+            ped->SetMoveSpeed(slot->vel);
+
+            // Weapon arming (wait for model to load in CStreaming, exact ReSAMP)
+            if (rp.weapon != slot->weapon && rp.weapon >= 0 && rp.weapon < 47) {
+                if (rp.weapon == 0) {
+                    ped->ClearWeapons();
+                    slot->weapon = 0;
+                } else {
+                    CWeaponInfo *wi = CWeaponInfo::GetWeaponInfo((eWeaponType)rp.weapon, 1);
+                    int wModel = wi ? wi->GetModelId() : -1;
+                    int wModel2 = wi ? wi->GetModelId2() : -1;
+                    int ready1 = (wModel <= 0) || CStreaming::HasModelLoaded(wModel);
+                    int ready2 = (wModel2 <= 0) || CStreaming::HasModelLoaded(wModel2);
+                    if (!ready1) CStreaming::RequestModel(wModel, STRFLAG_PRIORITY_LOAD | STRFLAG_FORCE_LOAD);
+                    if (!ready2) CStreaming::RequestModel(wModel2, STRFLAG_PRIORITY_LOAD | STRFLAG_FORCE_LOAD);
+                    if (ready1 && ready2) {
+                        ped->ClearWeapons();
+                        ped->GiveWeapon((eWeaponType)rp.weapon, 9999, false);
+                        ped->SetCurrentWeapon((eWeaponType)rp.weapon);
+                        slot->weapon = rp.weapon;
+                    }
+                }
+            }
+
+            if (!bSurfing) {
+                CVector vecDelta = vecTarget - ped->GetPosition();
+                float ahead2d = CVector(vecTarget.x - slot->targetPos.x, vecTarget.y - slot->targetPos.y, 0.0f).Magnitude2D();
+                float fMost = 2.0f + ahead2d;
+                if (fabsf(vecDelta.x) > fMost || fabsf(vecDelta.y) > fMost || fabsf(vecDelta.z) > 1.0f) {
+                    ped->SetPosition(vecTarget);
+                } else {
+                    CVector sp = ped->GetMoveSpeed();
+                    sp.z += vecDelta.z * 0.1f;
+                    ped->SetMoveSpeed(sp);
+                }
+            }
+
+            // 1:1 ReSAMP HandleAnimations (exact packed iCurrentAnimationID via samp_anims.h!)
+            if (rp.currentAnimId != slot->appliedPackedAnim) {
+                uint32_t dwAnim = rp.currentAnimId;
+                slot->appliedPackedAnim = dwAnim;
+                if (dwAnim != 0) {
+                    const char *combined = SampGetAnimationName((short)(dwAnim & 0xFFFF));
+                    if (combined) {
+                        const char *sep = strchr(combined, ':');
+                        if (sep) {
+                            char lib[24] = {0}, name[32] = {0};
+                            size_t lLen = (size_t)(sep - combined);
+                            if (lLen > 0 && lLen < sizeof(lib) && strlen(sep + 1) < sizeof(name)) {
+                                memcpy(lib, combined, lLen);
+                                snprintf(name, sizeof(name), "%s", sep + 1);
+                                float fDelta = (float)((dwAnim >> 16) & 0xFF);
+                                if (fDelta < 1.0f) fDelta = 4.0f;
+                                uint32_t dwFlags = dwAnim >> 24;
+                                int32_t aFlags = ABA_FLAG_ISPLAYING;
+                                if (dwFlags & 1) aFlags |= ABA_FLAG_ISLOOPED;
+                                if (dwFlags & 2) aFlags |= ABA_FLAG_CANEXTRACTVELOCITY;
+                                if (dwFlags & 4) aFlags |= ABA_FLAG_CANEXTRACTXVELOCITY;
+                                if (!(dwFlags & 8)) aFlags |= ABA_FLAG_ISFINISHAUTOREMOVE;
+                                int32 blkIdx = CAnimManager::GetAnimationBlockIndex(lib);
+                                if (blkIdx >= 0) {
+                                    CAnimBlock *blk = CAnimManager::GetAnimationBlock(blkIdx);
+                                    if (blk && !blk->m_loaded) {
+                                        CStreaming::RequestAnimations(blkIdx, STRFLAG_FORCE_LOAD);
+                                    } else if (blk && blk->m_loaded) {
+                                        CTaskSimpleRunNamedAnim *t = new CTaskSimpleRunNamedAnim(
+                                            name, lib, aFlags, fDelta, -1, true, false, false, (dwFlags & 8) != 0);
+                                        ped->GetPedIntelligence()->GetTaskManager().SetTask(t, TASK_PRIORITY_PRIMARY, false);
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
 
-        // Apply/Clear custom animation RPCs (RPC_ScrApplyAnimation / RPC_ScrClearAnimations)
+        // Exact ReSAMP UpdateOnFootRotation (full 3D quaternion SLERP!)
+        ped->AllocateMatrix();
+        if (ped->m_pMat) {
+            float qCur[4], qOut[4];
+            SampQuatFromMatrix(*ped->m_pMat, qCur);
+            SampQuatSlerp(slot->targetQuat, qCur, rotLag, qOut);
+            SampQuatToMatrix(qOut, *ped->m_pMat);
+            const CVector &fwd = ped->m_pMat->GetForward();
+            float fHeading = atan2f(-fwd.x, fwd.y);
+            if (fHeading < 0.0f) fHeading += 2.0f * SAMP_PI;
+            ped->m_fCurrentHeading = fHeading;
+            ped->m_fDesiredHeading = fHeading;
+            slot->curHeading = fHeading;
+        }
+
+        // Exact ReSAMP ProcessSpecialActions (crouch via SetTaskDuckSecondary!)
+        if (rp.specialAction == 1 || (rp.keys & 2)) {
+            if (!ped->m_nPedFlags.bIsDucking)
+                ped->GetPedIntelligence()->SetTaskDuckSecondary(0);
+        } else if (ped->m_nPedFlags.bIsDucking) {
+            ped->m_nPedFlags.bIsDucking = false;
+        }
+
+        // Velocity correction every frame (exact ReSAMP: NO CWorld::Remove/Add spam!)
+        if (!bSurfing) {
+            if (slot->vel.x == 0.0f && slot->vel.y == 0.0f && slot->vel.z == 0.0f) {
+                ped->SetMoveSpeed(SampGetStandingSpeed(ped, slot->targetPos.z) + slot->speedFromError);
+            }
+            CVector vecDelta = vecTarget - ped->GetPosition();
+            CVector vecSpeed = ped->GetMoveSpeed();
+            CVector vecFromError(0.0f, 0.0f, 0.0f);
+            bool bTouchesOurs = !bUpdate && localPed && ped->GetHasCollidedWith(localPed);
+            if (!bTouchesOurs && (vecDelta.Magnitude2D() > SYNC_LEAST_ERROR || vecSynced.x != 0.0f || vecSynced.y != 0.0f))
+                vecFromError = CVector(vecDelta.x, vecDelta.y, 0.0f) * SPEED_FROM_ERROR;
+            ped->SetMoveSpeed(vecSpeed + vecFromError - slot->speedFromError);
+            slot->speedFromError = vecFromError;
+            if (nElapsed > SYNC_OVER_MS) {
+                ped->SetMoveSpeed(CVector(0.0f, 0.0f, 0.0f));
+                ped->SetPosition(slot->targetPos);
+                slot->speedFromError = CVector(0.0f, 0.0f, 0.0f);
+            }
+        }
+
+        slot->curPos = ped->GetPosition();
+        ped->m_nHealth = (float)(slot->health > 1 ? slot->health : 1);
+        ped->m_nArmour = (float)slot->armour;
+
+        // Scripted RPC_ScrApplyAnimation / RPC_ScrClearAnimations
         if (rp.clearAnimSeq != slot->lastClearAnimSeq) {
             slot->lastClearAnimSeq = rp.clearAnimSeq;
             slot->customAnimActive = 0;
             slot->customAnimLib[0] = '\0';
             slot->customAnimName[0] = '\0';
+            slot->lastBlendGrp = -1;
+            slot->lastBlendAnim = -1;
         }
         if (rp.animSeq != slot->lastAnimSeq) {
             slot->lastAnimSeq = rp.animSeq;
@@ -758,42 +1047,31 @@ static void SyncRemotePlayers(float dt)
                 slot->customAnimDelta = rp.animDelta > 0.1f ? rp.animDelta : 4.1f;
                 slot->customAnimLoop = rp.animLoop;
                 slot->customAnimActive = 1;
-            }
-        }
-
-        int playedCustomAnim = 0;
-        if (slot->customAnimActive && slot->ped->m_pRwObject) {
-            int32 blkIdx = CAnimManager::GetAnimationBlockIndex(slot->customAnimLib);
-            if (blkIdx >= 0) {
-                CAnimBlock *blk = CAnimManager::GetAnimationBlock(blkIdx);
-                if (blk && !blk->m_loaded) {
-                    CStreaming::RequestAnimations(blkIdx, STRFLAG_FORCE_LOAD);
-                } else if (blk && blk->m_loaded) {
-                    CAnimBlendHierarchy *hier = CAnimManager::GetAnimation(slot->customAnimName, blk);
-                    if (hier) {
-                        int32 aFlags = ABA_FLAG_ISPLAYING | (slot->customAnimLoop ? ABA_FLAG_ISLOOPED : ABA_FLAG_ISFINISHAUTOREMOVE);
-                        CAnimBlendAssociation *ca = CAnimManager::BlendAnimation((RpClump *)slot->ped->m_pRwObject, hier, aFlags, slot->customAnimDelta);
-                        if (ca) {
-                            ca->SetFlag(ABA_FLAG_ISPLAYING);
-                            if (slot->customAnimLoop) ca->SetFlag(ABA_FLAG_ISLOOPED);
-                            ca->SetBlend(1.0f, 0.0f);
-                            RpAnimBlendClumpUpdateAnimations((RpClump *)slot->ped->m_pRwObject, 0.0f, true);
-                            playedCustomAnim = 1;
-                        }
+                int32 blkIdx = CAnimManager::GetAnimationBlockIndex(slot->customAnimLib);
+                if (blkIdx >= 0) {
+                    CAnimBlock *blk = CAnimManager::GetAnimationBlock(blkIdx);
+                    if (blk && !blk->m_loaded) {
+                        CStreaming::RequestAnimations(blkIdx, STRFLAG_FORCE_LOAD);
+                    } else if (blk && blk->m_loaded) {
+                        int32_t aFlags = ABA_FLAG_ISPLAYING | (slot->customAnimLoop ? ABA_FLAG_ISLOOPED : ABA_FLAG_ISFINISHAUTOREMOVE);
+                        CTaskSimpleRunNamedAnim *t = new CTaskSimpleRunNamedAnim(
+                            slot->customAnimName, slot->customAnimLib, aFlags, slot->customAnimDelta, -1, true, false, false, false);
+                        ped->GetPedIntelligence()->GetTaskManager().SetTask(t, TASK_PRIORITY_PRIMARY, false);
                     }
                 }
             }
         }
 
-        if (!playedCustomAnim) {
-            // Honor server UseCJWalk setting + crouching / jumping / walk animations
-            AssocGroupId walkGrp = s_useCJWalk ? ANIM_STD_PED : slot->ped->m_motionAnimGroup;
+        // Smooth GTA SA locomotion blending (ONLY calls BlendAnimation on state CHANGE — never resets frame 0!)
+        if (!slot->customAnimActive && slot->appliedPackedAnim == 0 && ped->m_pRwObject) {
+            float netSpd = sqrtf(slot->vel.x * slot->vel.x + slot->vel.y * slot->vel.y) * 50.0f;
+            slot->animSpeed = slot->animSpeed * 0.7f + netSpd * 0.3f;
+            AssocGroupId walkGrp = s_useCJWalk ? ANIM_STD_PED : ped->m_motionAnimGroup;
             eMoveState animState;
             AnimationId animId;
-            float rate = 1.0f;
-            if (rp.keys & 32) {
+            if (rp.keys & 0x20) {
                 animState = PEDMOVE_RUN; animId = ANIM_STD_JUMP_LAUNCH;
-            } else if (slot->ped->m_nPedFlags.bIsDucking) {
+            } else if (ped->m_nPedFlags.bIsDucking) {
                 animState = (slot->animSpeed > 0.35f) ? PEDMOVE_WALK : PEDMOVE_STILL;
                 animId = (slot->animSpeed > 0.35f) ? ANIM_STD_WEAPON_CROUCH_FWD : ANIM_STD_WEAPON_CROUCH;
             } else if (slot->animSpeed > 5.5f) {
@@ -805,18 +1083,14 @@ static void SyncRemotePlayers(float dt)
             } else {
                 animState = PEDMOVE_STILL; animId = ANIM_STD_IDLE;
             }
-            if (animState != PEDMOVE_STILL && animId != ANIM_STD_JUMP_LAUNCH) {
-                float nom = (animState == PEDMOVE_WALK) ? 1.2f : (animState == PEDMOVE_RUN ? 4.5f : 7.0f);
-                rate = slot->animSpeed / nom;
-                if (rate < 0.6f) rate = 0.6f;
-                if (rate > 1.6f) rate = 1.6f;
+            ped->SetMoveState(animState);
+            ped->m_eMoveStateAnim = animState;
+            if (slot->lastBlendGrp != (int)walkGrp || slot->lastBlendAnim != (int)animId) {
+                slot->lastBlendGrp = (int)walkGrp;
+                slot->lastBlendAnim = (int)animId;
+                CAnimManager::BlendAnimation((RpClump *)ped->m_pRwObject, walkGrp, animId, 8.0f);
             }
-            slot->ped->SetMoveState(animState);
-            slot->ped->m_eMoveStateAnim = animState;
-            ForceAnimation(slot->ped, walkGrp, animId, rate);
         }
-        slot->ped->UpdateRwMatrix();
-        slot->ped->UpdateRwFrame();
     }
 }
 
@@ -1523,25 +1797,41 @@ extern "C" void PortSampTick(void)
             const CVector &vp = myVeh->GetPosition();
             float p[3] = {vp.x, vp.y, vp.z};
             float vel[3] = {myVeh->m_vecMoveSpeed.x, myVeh->m_vecMoveSpeed.y, myVeh->m_vecMoveSpeed.z};
-            SampDlSendLocalInCar(srvVehId, p, myVeh->GetHeading(), myVeh->m_nHealth,
+            float q[4] = {1.0f, 0.0f, 0.0f, 0.0f};
+            if (myVeh->m_pMat) SampQuatFromMatrix(*myVeh->m_pMat, q);
+            SampDlSendLocalInCar(srvVehId, p, myVeh->m_pMat ? q : NULL, myVeh->GetHeading(), myVeh->m_nHealth,
                                  ped->GetHealth(), ped->m_nArmour, vel, wep);
         } else {
             CPad *pad = CPad::GetPad(0);
             uint16_t lr = (uint16_t)(pad ? pad->NewState.LeftStickX : 0);
             uint16_t ud = (uint16_t)(pad ? pad->NewState.LeftStickY : 0);
+            // Exact ReSAMP LocalPlayer.cpp GetKeys() mapping!
             uint16_t keys = 0;
             if (pad) {
-                if (pad->NewState.ButtonSquare) keys |= 8;
-                if (pad->NewState.ButtonTriangle) keys |= 32;
-                if (pad->NewState.ButtonCross) keys |= 4;
-                if (pad->NewState.RightShoulder1) keys |= 128;
-                if (pad->NewState.ShockButtonL) keys |= 2;
+                const CControllerState &s = pad->NewState;
+                if (s.LeftShoulder1) keys |= 0x1;
+                if (s.ShockButtonL) keys |= 0x2;
+                if (s.ButtonCircle) keys |= 0x4;
+                if (s.ButtonCross) keys |= 0x8;
+                if (s.ButtonTriangle) keys |= 0x10;
+                if (s.ButtonSquare) keys |= 0x20;
+                if (s.RightShoulder2) keys |= 0x40;
+                if (s.RightShoulder1) keys |= 0x80;
+                if (s.LeftShoulder2) keys |= 0x100;
+                if (s.ShockButtonR) keys |= 0x200;
+                if (s.m_bPedWalk) keys |= 0x400;
+                if (s.RightStickY < 0) keys |= 0x800;
+                else if (s.RightStickY > 0) keys |= 0x1000;
+                if (s.RightStickX < 0) keys |= 0x2000;
+                else if (s.RightStickX > 0) keys |= 0x4000;
             }
             int spAction = ped->m_nPedFlags.bIsDucking ? 1 : 0;
             const CVector &pos = ped->GetPosition();
             float p[3] = {pos.x, pos.y, pos.z};
             float vel[3] = {ped->m_vecMoveSpeed.x, ped->m_vecMoveSpeed.y, ped->m_vecMoveSpeed.z};
-            SampDlSendLocalOnFoot(p, ped->GetHeading(), ped->GetHealth(), ped->m_nArmour, vel, wep,
+            float q[4] = {1.0f, 0.0f, 0.0f, 0.0f};
+            if (ped->m_pMat) SampQuatFromMatrix(*ped->m_pMat, q);
+            SampDlSendLocalOnFoot(p, ped->m_pMat ? q : NULL, ped->GetHeading(), ped->GetHealth(), ped->m_nArmour, vel, wep,
                                   spAction, lr, ud, keys);
         }
     }

@@ -370,9 +370,59 @@ static void ReadNormQuat(RakNet::BitStream &bs, QuatPacked &q)
 
 static float QuatToHeadingRad(const QuatPacked &q)
 {
-    float siny = 2.0f * (q.w * q.z + q.x * q.y);
+    // SA-MP wire quaternion is conjugate of standard (w, x, y, z) -> flip z sign for standard heading
+    float siny = 2.0f * (q.x * q.y - q.w * q.z);
     float cosy = 1.0f - 2.0f * (q.y * q.y + q.z * q.z);
     return std::atan2(siny, cosy);
+}
+
+// Exact ReSAMP RemotePlayer.cpp GetWayTime / UpdateLate / UpdateInCarClock
+static float SampWayTimeMs(const float fromPos[3], const float fromVel[3],
+                           const float toPos[3], const float toVel[3])
+{
+    const float LEAST_SPEED = 0.04f, MOST_MS = 600.0f, MOST_ASIDE = 0.35f, FREE_ASIDE = 0.1f;
+    float wx = toPos[0] - fromPos[0], wy = toPos[1] - fromPos[1];
+    float sx = (fromVel[0] + toVel[0]) * 0.5f, sy = (fromVel[1] + toVel[1]) * 0.5f;
+    float fm = std::sqrt(fromVel[0] * fromVel[0] + fromVel[1] * fromVel[1]);
+    float tm = std::sqrt(toVel[0] * toVel[0] + toVel[1] * toVel[1]);
+    float sp = std::sqrt(sx * sx + sy * sy);
+    if (fm < LEAST_SPEED || tm < LEAST_SPEED || sp < LEAST_SPEED)
+        return 0.0f;
+    float aside = std::fabs(wx * sy - wy * sx) / sp;
+    float wayLen = std::sqrt(wx * wx + wy * wy);
+    float t = (wx * sx + wy * sy) / (sp * sp) * (1000.0f / 50.0f);
+    return (t > 0.0f && t < MOST_MS && aside < wayLen * MOST_ASIDE + FREE_ASIDE) ? t : 0.0f;
+}
+
+static float UpdateLateMs(float &lateMs, float &usualLateMs,
+                          const float fromPos[3], const float fromVel[3],
+                          const float toPos[3], const float toVel[3],
+                          bool goesOn, uint32_t sinceLastMs, float forgotten)
+{
+    const float MOST_LATE_MS = 300.0f, USUAL_PART = 0.05f;
+    const uint32_t PAUSED_MS = 1000;
+    float way = (goesOn && sinceLastMs < PAUSED_MS) ? SampWayTimeMs(fromPos, fromVel, toPos, toVel) : 0.0f;
+    if (way > 0.0f) {
+        lateMs = lateMs + float(sinceLastMs) - way - way * forgotten;
+        if (lateMs < 0.0f) lateMs = 0.0f;
+        if (lateMs > MOST_LATE_MS) lateMs = 0.0f;
+        usualLateMs += (lateMs - usualLateMs) * USUAL_PART;
+    } else {
+        lateMs = usualLateMs;
+    }
+    return way;
+}
+
+static void QuatForward(const float q[4], float out[3])
+{
+    // Exact CGameQuaternion::Get() forward vector
+    float w = q[0], x = q[1], y = q[2], z = q[3];
+    float len = std::sqrt(w * w + x * x + y * y + z * z);
+    if (len < 0.000001f) { out[0] = 0.0f; out[1] = 1.0f; out[2] = 0.0f; return; }
+    w /= len; x /= len; y /= len; z /= len;
+    out[0] = 2.0f * (w * z + x * y);
+    out[1] = y * y - x * x - z * z + w * w;
+    out[2] = 2.0f * (y * z - w * x);
 }
 
 static void ReadPackedVector(RakNet::BitStream &bs, Vec3Packed &v)
@@ -1147,9 +1197,13 @@ static void OnRpcWorldPlayerAdd(RPCParameters *p)
     pm.net.active = 1; pm.net.streamed = 1; pm.net.playerId = pid;
     pm.net.skin = skin; pm.net.customSkin = customSkin; pm.net.color = col;
     pm.net.pos[0] = pos[0]; pm.net.pos[1] = pos[1]; pm.net.pos[2] = pos[2];
-    pm.net.headingRad = rot * (3.14159265f / 180.0f);
+    float rad = rot * (3.14159265f / 180.0f);
+    pm.net.headingRad = rad;
+    pm.net.quat[0] = std::cos(rad * 0.5f); pm.net.quat[1] = 0.0f; pm.net.quat[2] = 0.0f; pm.net.quat[3] = -std::sin(rad * 0.5f);
     pm.net.inVehicleId = -1;
     pm.net.seatId = 0;
+    pm.net.surfInfo = INVALID_VEH_ID;
+    pm.net.lastRecvTickMs = NowMs();
     pm.net.health = 100; pm.net.dirtyPos = 1;
 }
 
@@ -1173,9 +1227,12 @@ static void OnRpcWorldVehicleAdd(RPCParameters *p)
     SampDlRemoteVehicle &rv = g_vehicles[v.vehicleId];
     rv.active = 1; rv.vehicleId = v.vehicleId; rv.model = v.iVehicleType;
     rv.pos[0] = v.vecPos.x; rv.pos[1] = v.vecPos.y; rv.pos[2] = v.vecPos.z;
-    rv.headingRad = v.fRotation * (3.14159265f / 180.0f);
+    float rad = v.fRotation * (3.14159265f / 180.0f);
+    rv.headingRad = rad;
+    rv.quat[0] = std::cos(rad * 0.5f); rv.quat[1] = 0.0f; rv.quat[2] = 0.0f; rv.quat[3] = -std::sin(rad * 0.5f);
     rv.health = std::isfinite(v.fHealth) ? v.fHealth : 1000.0f;
     rv.driverId = -1;
+    rv.lastRecvTickMs = NowMs();
     rv.color1 = v.aColor1; rv.color2 = v.aColor2; rv.dirtyPos = 1;
 }
 
@@ -1812,21 +1869,35 @@ static void OnPacketPlayerSync(RakNet::BitStream &bs)
     bs.Read(b); if (b) bs.Read(anim);
 
     if (!std::isfinite(pos.x) || !std::isfinite(pos.y) || !std::isfinite(pos.z)) return;
+    uint32_t now = NowMs();
 
     std::lock_guard<std::mutex> lock(g_lock);
     auto it = g_players.find(pid);
     if (it == g_players.end()) return;
     SampDlRemotePlayer &pl = it->second.net;
+    float newPos[3] = {pos.x, pos.y, pos.z};
+    float newVel[3] = {vel.x, vel.y, vel.z};
+    bool goesOn = (pl.streamed != 0 && pl.inVehicleId < 0 && (pl.surfInfo == 0 || pl.surfInfo == INVALID_VEH_ID));
+    UpdateLateMs(pl.lateMs, pl.usualLateMs, pl.pos, pl.vel, newPos, newVel,
+                 goesOn, pl.lastRecvTickMs ? (now - pl.lastRecvTickMs) : 0, 0.015f);
     pl.streamed = 1;
     pl.pos[0] = pos.x; pl.pos[1] = pos.y; pl.pos[2] = pos.z;
     pl.vel[0] = vel.x; pl.vel[1] = vel.y; pl.vel[2] = vel.z;
+    pl.quat[0] = q.w; pl.quat[1] = q.x; pl.quat[2] = q.y; pl.quat[3] = q.z;
     pl.headingRad = QuatToHeadingRad(q);
     pl.health = hp; pl.armour = ar;
     pl.weapon = wep & 0x3F;
     pl.specialAction = action;
+    pl.lrAnalog = lr;
+    pl.udAnalog = ud;
     pl.keys = keys;
+    pl.surfInfo = surfInfo;
+    pl.surfOffset[0] = surfOff.x; pl.surfOffset[1] = surfOff.y; pl.surfOffset[2] = surfOff.z;
+    pl.currentAnimId = (static_cast<int32_t>(anim) < 0) ? 0u : anim;
     pl.inVehicleId = -1;
     pl.seatId = 0;
+    pl.lastRecvTickMs = now;
+    pl.syncSeq++;
     pl.dirtyPos = 1;
 }
 
@@ -1834,27 +1905,57 @@ static void OnPacketVehicleSync(RakNet::BitStream &bs)
 {
     uint16_t pid = 0, vid = 0, lr = 0, ud = 0, keys = 0, carHpU16 = 0, trailer = 0;
     QuatPacked q = {1, 0, 0, 0}; Vec3Packed pos = {0}, vel = {0};
-    uint8_t hp = 100, ar = 0, wep = 0; bool b = false; uint32_t trainSpd = 0;
+    uint8_t hp = 100, ar = 0, wep = 0; bool b = false, bSiren = false, bGear = false; uint32_t trainSpd = 0;
 
     if (!bs.Read(pid) || !bs.Read(vid) || !bs.Read(lr) || !bs.Read(ud) || !bs.Read(keys)) return;
     ReadNormQuat(bs, q);
     if (!bs.Read(reinterpret_cast<char *>(&pos), sizeof(pos))) return;
     ReadPackedVector(bs, vel);
     bs.Read(carHpU16); ReadHealthArmour(bs, hp, ar); bs.Read(wep);
-    bs.Read(b); bs.Read(b);
+    bs.Read(bSiren); bs.Read(bGear);
     bs.Read(b); if (b) bs.Read(trainSpd);
     bs.Read(b); if (b) bs.Read(trailer);
     if (!std::isfinite(pos.x) || !std::isfinite(pos.y) || !std::isfinite(pos.z)) return;
+    uint32_t now = NowMs();
 
     std::lock_guard<std::mutex> lock(g_lock);
     auto it = g_vehicles.find(vid);
     if (it != g_vehicles.end()) {
         SampDlRemoteVehicle &rv = it->second;
+        float newPos[3] = {pos.x, pos.y, pos.z};
+        float newVel[3] = {vel.x, vel.y, vel.z};
+        float newQ[4] = {q.w, q.x, q.y, q.z};
+        bool goesOn = (rv.driverId == pid);
+        float driven = UpdateLateMs(rv.lateMs, rv.usualLateMs, rv.pos, rv.vel, newPos, newVel,
+                                    goesOn, rv.lastRecvTickMs ? (now - rv.lastRecvTickMs) : 0, 0.005f);
+        float vecTo[3], vecFrom[3];
+        QuatForward(newQ, vecTo);
+        if (driven > 0.0f) QuatForward(rv.quat, vecFrom);
+        else { vecFrom[0] = rv.turnFrom[0]; vecFrom[1] = rv.turnFrom[1]; vecFrom[2] = rv.turnFrom[2]; }
+        float elapsed = (driven > 0.0f) ? driven : float(rv.turnTickMs ? (now - rv.turnTickMs) : 0);
+        if (driven > 0.0f || elapsed >= 70.0f) {
+            rv.turnFrom[0] = vecTo[0]; rv.turnFrom[1] = vecTo[1]; rv.turnFrom[2] = vecTo[2];
+            rv.turnTickMs = now;
+            rv.turnSpeed = 0.0f;
+            float fMag = std::sqrt(vecFrom[0] * vecFrom[0] + vecFrom[1] * vecFrom[1]);
+            float tMag = std::sqrt(vecTo[0] * vecTo[0] + vecTo[1] * vecTo[1]);
+            if (elapsed > 0.0f && elapsed <= 400.0f && fMag >= 0.3f && tMag >= 0.3f) {
+                float ang = std::atan2(vecFrom[0] * vecTo[1] - vecFrom[1] * vecTo[0],
+                                       vecFrom[0] * vecTo[0] + vecFrom[1] * vecTo[1]);
+                float spd = ang / (elapsed * (50.0f / 1000.0f));
+                if (std::fabs(spd) < 0.08f) rv.turnSpeed = spd;
+            }
+        }
         rv.pos[0] = pos.x; rv.pos[1] = pos.y; rv.pos[2] = pos.z;
         rv.vel[0] = vel.x; rv.vel[1] = vel.y; rv.vel[2] = vel.z;
+        rv.quat[0] = q.w; rv.quat[1] = q.x; rv.quat[2] = q.y; rv.quat[3] = q.z;
         rv.headingRad = QuatToHeadingRad(q);
         rv.health = static_cast<float>(carHpU16);
+        rv.sirenOn = bSiren ? 1 : 0;
+        rv.landingGear = bGear ? 1 : 0;
         rv.driverId = pid;
+        rv.lastRecvTickMs = now;
+        rv.syncSeq++;
         rv.dirtyPos = 1;
     }
     auto pit = g_players.find(pid);
@@ -1865,9 +1966,14 @@ static void OnPacketVehicleSync(RakNet::BitStream &bs)
         pl.seatId = 0;
         pl.pos[0] = pos.x; pl.pos[1] = pos.y; pl.pos[2] = pos.z;
         pl.vel[0] = vel.x; pl.vel[1] = vel.y; pl.vel[2] = vel.z;
+        pl.quat[0] = q.w; pl.quat[1] = q.x; pl.quat[2] = q.y; pl.quat[3] = q.z;
         pl.headingRad = QuatToHeadingRad(q);
         pl.health = hp; pl.armour = ar;
         pl.weapon = wep & 0x3F;
+        pl.keys = keys;
+        pl.lrAnalog = lr; pl.udAnalog = ud;
+        pl.lastRecvTickMs = now;
+        pl.syncSeq++;
         pl.dirtyPos = 1;
     }
 }
@@ -2426,7 +2532,12 @@ extern "C" void SampDlSendDialogResponse(int dialogId, int button, int listItem,
     g_outQueue.push_back(std::move(m));
 }
 
-extern "C" void SampDlSendLocalOnFoot(const float pos[3], float headingRad, float health, float armour,
+extern "C" uint32_t SampDlNowMs(void)
+{
+    return NowMs();
+}
+
+extern "C" void SampDlSendLocalOnFoot(const float pos[3], const float quat[4], float headingRad, float health, float armour,
                                       const float vel[3], int weaponId, int specialAction,
                                       uint16_t lrAnalog, uint16_t udAnalog, uint16_t wKeys)
 {
@@ -2438,8 +2549,13 @@ extern "C" void SampDlSendLocalOnFoot(const float pos[3], float headingRad, floa
     m.onfoot.wKeys = wKeys;
     m.onfoot.vecPos = {pos[0], pos[1], pos[2]};
     m.onfoot.vecMoveSpeed = {vel[0], vel[1], vel[2]};
-    float half = headingRad * 0.5f;
-    m.onfoot.quat = {std::cos(half), 0.0f, 0.0f, std::sin(half)};
+    if (quat) {
+        m.onfoot.quat = {quat[0], quat[1], quat[2], quat[3]};
+    } else {
+        float half = headingRad * 0.5f;
+        // SA-MP wire quaternion is conjugate of standard
+        m.onfoot.quat = {std::cos(half), 0.0f, 0.0f, -std::sin(half)};
+    }
     m.onfoot.byteHealth = static_cast<uint8_t>(std::max(0.0f, std::min(100.0f, health)));
     m.onfoot.byteArmour = static_cast<uint8_t>(std::max(0.0f, std::min(100.0f, armour)));
     m.onfoot.byteCurrentWeapon = static_cast<uint8_t>(weaponId & 0x3F);
@@ -2449,15 +2565,19 @@ extern "C" void SampDlSendLocalOnFoot(const float pos[3], float headingRad, floa
     if (g_outQueue.size() < 64) g_outQueue.push_back(std::move(m));
 }
 
-extern "C" void SampDlSendLocalInCar(int vehicleId, const float pos[3], float headingRad, float carHealth,
+extern "C" void SampDlSendLocalInCar(int vehicleId, const float pos[3], const float quat[4], float headingRad, float carHealth,
                                      float playerHealth, float playerArmour, const float vel[3], int weaponId)
 {
     OutMsg m;
     m.kind = OutMsg::INCAR;
     std::memset(&m.incar, 0, sizeof(m.incar));
     m.incar.vehicleId = static_cast<uint16_t>(vehicleId);
-    float half = headingRad * 0.5f;
-    m.incar.quat = {std::cos(half), 0.0f, 0.0f, std::sin(half)};
+    if (quat) {
+        m.incar.quat = {quat[0], quat[1], quat[2], quat[3]};
+    } else {
+        float half = headingRad * 0.5f;
+        m.incar.quat = {std::cos(half), 0.0f, 0.0f, -std::sin(half)};
+    }
     m.incar.vecPos = {pos[0], pos[1], pos[2]};
     m.incar.vecMoveSpeed = {vel[0], vel[1], vel[2]};
     m.incar.fCarHealth = carHealth;
