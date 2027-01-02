@@ -48,6 +48,8 @@
 #include "Renderer/specialfx.h"
 #include "Renderer/weather.h"
 #include "RwStuff/TxdStore.h"
+#include "RwStuff/handy.h"
+#include "../dialog_font.h"
 #include "Vehicles/Vehicle.h"
 #include "Weapons/Weapon.h"
 #include "Weapons/explosion.h"
@@ -176,6 +178,7 @@ struct ServerObjSlot {
     int interior;
     int virtualWorld;
     int materialSeq;
+    int materialCloned;
     CVector serverPos;
     CVector curPos;
     CVector curRotDeg;
@@ -213,6 +216,9 @@ struct AttachedSlot {
     int playerId;
     int slot;
     int model;
+    int materialCloned;
+    uint32_t color1;
+    uint32_t color2;
     CObject *obj;
 };
 static AttachedSlot s_attached[128];
@@ -930,6 +936,426 @@ static void SyncRemotePlayers(float dt)
     }
 }
 
+// ---- Object material / material-text rendering ----
+// GTA instances share geometry between every object of a model, so a server
+// material must never be written into the shared geometry. The first time a
+// material (or attached-object colour) is applied to an entity its geometry
+// is deep-copied per atomic and only that private copy is mutated afterwards.
+static RwRGBA SampArgbToRw(uint32_t c)
+{
+    RwRGBA out;
+    out.alpha = (uint8_t)(c >> 24);
+    out.red = (uint8_t)(c >> 16);
+    out.green = (uint8_t)(c >> 8);
+    out.blue = (uint8_t)c;
+    if (c == 0) {
+        out.red = out.green = out.blue = out.alpha = 255;
+    } else if (out.alpha == 0) {
+        out.alpha = 255;
+    }
+    return out;
+}
+
+static RpGeometry *CloneGeometryForMaterial(RpGeometry *src)
+{
+    if (!src || src->numVertices <= 0 || src->numTriangles <= 0)
+        return NULL;
+    RpMorphTarget *srcMt = RpGeometryGetMorphTarget(src, 0);
+    if (!srcMt || !srcMt->verts || !src->triangles)
+        return NULL; // native/instanced geometry without CPU data
+    uint32_t format = RpGeometryGetFlags(src) & rpGEOMETRYFLAGSMASK;
+    int texSets = RpGeometryGetNumTexCoordSets(src);
+    if (texSets < 0) texSets = 0;
+    if (texSets > rwMAXTEXTURECOORDS) texSets = rwMAXTEXTURECOORDS;
+    if (texSets == 1)
+        format |= rpGEOMETRYTEXTURED;
+    else if (texSets >= 2)
+        format |= rpGEOMETRYTEXTURED2 | rpGEOMETRYTEXCOORDSETS(texSets);
+    RpGeometry *dst = RpGeometryCreate(src->numVertices, src->numTriangles, format);
+    if (!dst)
+        return NULL;
+    RpMorphTarget *dstMt = RpGeometryGetMorphTarget(dst, 0);
+    if (!dstMt || !dstMt->verts || !dst->triangles) {
+        RpGeometryDestroy(dst);
+        return NULL;
+    }
+    memcpy(dstMt->verts, srcMt->verts, src->numVertices * sizeof(RwV3d));
+    if (srcMt->normals && dstMt->normals)
+        memcpy(dstMt->normals, srcMt->normals, src->numVertices * sizeof(RwV3d));
+    if (src->preLitLum && dst->preLitLum)
+        memcpy(dst->preLitLum, src->preLitLum, src->numVertices * sizeof(RwRGBA));
+    for (int i = 0; i < texSets; i++) {
+        RwTexCoords *srcUv = RpGeometryGetVertexTexCoords(src, i + 1);
+        RwTexCoords *dstUv = RpGeometryGetVertexTexCoords(dst, i + 1);
+        if (srcUv && dstUv)
+            memcpy(dstUv, srcUv, src->numVertices * sizeof(RwTexCoords));
+    }
+    int numMats = RpGeometryGetNumMaterials(src);
+    for (int i = 0; i < numMats; i++) {
+        RpMaterial *srcMat = RpGeometryGetMaterial(src, i);
+        RpMaterial *mat = srcMat ? RpMaterialClone(srcMat) : RpMaterialCreate();
+        if (!mat) {
+            RpGeometryDestroy(dst);
+            return NULL;
+        }
+        _rpMaterialListAppendMaterial(&dst->matList, mat);
+        RpMaterialDestroy(mat); // the list holds its own reference
+    }
+    memcpy(dst->triangles, src->triangles, src->numTriangles * sizeof(RpTriangle));
+    for (int i = 0; i < src->numTriangles; i++) {
+        int matIndex = dst->triangles[i].matIndex;
+        if (matIndex < 0 || matIndex >= RpGeometryGetNumMaterials(dst))
+            matIndex = 0;
+        if (RpGeometryGetNumMaterials(dst) > 0)
+            RpGeometryTriangleSetMaterial(dst, &dst->triangles[i],
+                                          RpGeometryGetMaterial(dst, matIndex));
+    }
+    dstMt->boundingSphere = srcMt->boundingSphere;
+    RpGeometryUnlock(dst);
+    dst->flags |= rpGEOMETRYPOSITIONS;
+    return dst;
+}
+
+struct CloneAtomicsCtx {
+    int cloned;
+    int failed;
+};
+static RpAtomic *CloneAtomicGeometryCB(RpAtomic *atomic, void *data)
+{
+    CloneAtomicsCtx *ctx = (CloneAtomicsCtx *)data;
+    RpGeometry *src = atomic ? RpAtomicGetGeometry(atomic) : NULL;
+    if (!src)
+        return atomic;
+    RpGeometry *dst = CloneGeometryForMaterial(src);
+    if (!dst) {
+        ctx->failed++;
+        return atomic;
+    }
+    if (!RpAtomicSetGeometry(atomic, dst, rpATOMICSAMEBOUNDINGSPHERE)) {
+        RpGeometryDestroy(dst);
+        ctx->failed++;
+        return atomic;
+    }
+    RpGeometryDestroy(dst); // atomic holds its own reference
+    ctx->cloned++;
+    return atomic;
+}
+
+// Deep-copy every atomic geometry of an entity once. Returns 1 when the
+// entity is safe to mutate (already cloned, or cloned now).
+static int EnsurePrivateGeometry(CEntity *ent, int *clonedFlag)
+{
+    if (*clonedFlag)
+        return 1;
+    if (!ent || !ent->GetRwObject())
+        return 0;
+    CloneAtomicsCtx ctx;
+    ctx.cloned = 0;
+    ctx.failed = 0;
+    if (RwObjectGetType(ent->GetRwObject()) == rpATOMIC) {
+        CloneAtomicGeometryCB((RpAtomic *)ent->GetRwObject(), &ctx);
+    } else if (RwObjectGetType(ent->GetRwObject()) == rpCLUMP) {
+        RpClumpForAllAtomics((RpClump *)ent->GetRwObject(), CloneAtomicGeometryCB, &ctx);
+    } else {
+        return 0;
+    }
+    if (ctx.cloned <= 0 || ctx.failed > 0)
+        return 0;
+    *clonedFlag = 1;
+    return 1;
+}
+
+static RwTexture *FindMaterialTexture(const SampDlObject &so)
+{
+    if (!so.materialTexture[0])
+        return NULL;
+    // 1) TXD named by the server, if that slot exists and is loaded.
+    if (so.materialTxd[0]) {
+        int32_t txdSlot = CTxdStore::FindTxdSlot(so.materialTxd);
+        if (txdSlot >= 0 && CTxdStore::IsValidSlot(txdSlot)) {
+            RwTexDictionary *txd = CTxdStore::GetTxd(txdSlot);
+            if (txd) {
+                RwTexture *tex = RwTexDictionaryFindNamedTexture(txd, so.materialTexture);
+                if (tex)
+                    return tex;
+            }
+            CStreaming::RequestTxd(txdSlot, STRFLAG_PRIORITY_LOAD | STRFLAG_FORCE_LOAD);
+        }
+    }
+    // 2) TXD of the source model the server named.
+    int srcModel = ResolveObjectModel(so.materialModel);
+    if (srcModel > 0 && srcModel < NUM_MODEL_INFOS) {
+        CBaseModelInfo *mi = CModelInfo::GetModelInfo(srcModel);
+        if (mi) {
+            int32_t txdSlot = mi->GetTexDictionary();
+            if (txdSlot >= 0 && CTxdStore::IsValidSlot(txdSlot)) {
+                RwTexDictionary *txd = CTxdStore::GetTxd(txdSlot);
+                if (txd) {
+                    RwTexture *tex = RwTexDictionaryFindNamedTexture(txd, so.materialTexture);
+                    if (tex)
+                        return tex;
+                }
+                CStreaming::RequestTxd(txdSlot, STRFLAG_PRIORITY_LOAD | STRFLAG_FORCE_LOAD);
+            }
+            if (srcModel < NUM_STOCK_MODEL_INFOS)
+                CStreaming::RequestModel(srcModel, STRFLAG_PRIORITY_LOAD | STRFLAG_FORCE_LOAD);
+        }
+    }
+    // 3) Whatever dictionary is current (covers already-loaded TXDs).
+    RwTexDictionary *cur = RwTexDictionaryGetCurrent();
+    if (cur)
+        return RwTexDictionaryFindNamedTexture(cur, so.materialTexture);
+    return NULL;
+}
+
+static void MaterialTextSize(int sizeEnum, int *w, int *h)
+{
+    // SA-MP OBJECT_MATERIAL_SIZE_* values.
+    switch (sizeEnum) {
+    case 10: *w = 32; *h = 32; break;
+    case 20: *w = 64; *h = 32; break;
+    case 30: *w = 64; *h = 64; break;
+    case 40: *w = 128; *h = 32; break;
+    case 50: *w = 128; *h = 64; break;
+    case 60: *w = 128; *h = 128; break;
+    case 70: *w = 256; *h = 32; break;
+    case 80: *w = 256; *h = 64; break;
+    case 100: *w = 256; *h = 256; break;
+    case 110: *w = 512; *h = 64; break;
+    case 120: *w = 512; *h = 128; break;
+    case 130: *w = 512; *h = 256; break;
+    case 140: *w = 512; *h = 512; break;
+    case 90:
+    default: *w = 256; *h = 128; break;
+    }
+}
+
+// Render material text into a fresh texture with the bundled 8x16 bitmap
+// font. The server font name cannot be honoured without that font file, so
+// glyphs differ from PC; size, colours, bold and alignment are honoured.
+static RwTexture *CreateMaterialTextTexture(const SampDlObject &so)
+{
+    int w = 256, h = 128;
+    MaterialTextSize(so.materialSize, &w, &h);
+    RwRaster *raster = RwRasterCreate(w, h, 32, rwRASTERTYPETEXTURE | rwRASTERFORMAT8888);
+    if (!raster)
+        return NULL;
+    uint8_t *pixels = RwRasterLock(raster, 0, rwRASTERLOCKWRITE | rwRASTERLOCKNOFETCH);
+    if (!pixels) {
+        RwRasterDestroy(raster);
+        return NULL;
+    }
+    int stride = RwRasterGetStride(raster);
+    RwRGBA bg = SampArgbToRw(so.materialBgColor);
+    RwRGBA fg = SampArgbToRw(so.materialColor);
+    for (int y = 0; y < h; y++) {
+        uint8_t *row = pixels + y * stride;
+        for (int x = 0; x < w; x++) {
+            row[x * 4 + 0] = bg.red;
+            row[x * 4 + 1] = bg.green;
+            row[x * 4 + 2] = bg.blue;
+            row[x * 4 + 3] = bg.alpha;
+        }
+    }
+    // Split into lines, then draw each line scaled from the 8x16 glyphs.
+    const char *text = so.materialText;
+    int lineCount = 1;
+    for (const char *p = text; *p; p++)
+        if (*p == '\n') lineCount++;
+    int fontSize = so.materialFontSize > 0 ? so.materialFontSize : 24;
+    float scale = fontSize / 16.0f;
+    if (scale < 0.5f) scale = 0.5f;
+    if (scale > 8.0f) scale = 8.0f;
+    int glyphW = (int)(8.0f * scale + 0.5f);
+    int glyphH = (int)(16.0f * scale + 0.5f);
+    if (glyphW < 1) glyphW = 1;
+    if (glyphH < 1) glyphH = 1;
+    int totalTextH = glyphH * lineCount;
+    int startY = (h - totalTextH) / 2;
+    if (startY < 0) startY = 0;
+    const char *lineStart = text;
+    for (int line = 0; line < lineCount; line++) {
+        const char *lineEnd = lineStart;
+        while (*lineEnd && *lineEnd != '\n') lineEnd++;
+        int len = (int)(lineEnd - lineStart);
+        int textW = len * glyphW;
+        int startX = 0;
+        if (so.materialAlign == 1) // center
+            startX = (w - textW) / 2;
+        else if (so.materialAlign == 2) // right
+            startX = w - textW;
+        if (startX < 0) startX = 0;
+        for (int i = 0; i < len; i++) {
+            unsigned char ch = (unsigned char)lineStart[i];
+            if (ch < 32 || ch > 126)
+                ch = '?';
+            const unsigned char *glyph = dialogFont[ch - 32];
+            int passes = so.materialBold ? 2 : 1;
+            for (int pass = 0; pass < passes; pass++) {
+                int baseX = startX + i * glyphW + pass;
+                int baseY = startY + line * glyphH;
+                for (int gy = 0; gy < glyphH; gy++) {
+                    int y = baseY + gy;
+                    if (y < 0 || y >= h) continue;
+                    int srcRow = (int)(gy / scale);
+                    if (srcRow > 15) srcRow = 15;
+                    unsigned char bits = glyph[srcRow];
+                    if (!bits) continue;
+                    uint8_t *row = pixels + y * stride;
+                    for (int gx = 0; gx < glyphW; gx++) {
+                        int x = baseX + gx;
+                        if (x < 0 || x >= w) continue;
+                        int srcCol = (int)(gx / scale);
+                        if (srcCol > 7) srcCol = 7;
+                        if (bits & (0x80 >> srcCol)) {
+                            row[x * 4 + 0] = fg.red;
+                            row[x * 4 + 1] = fg.green;
+                            row[x * 4 + 2] = fg.blue;
+                            row[x * 4 + 3] = fg.alpha;
+                        }
+                    }
+                }
+            }
+        }
+        lineStart = (*lineEnd == '\n') ? lineEnd + 1 : lineEnd;
+    }
+    RwRasterUnlock(raster);
+    RwTexture *tex = RwTextureCreate(raster);
+    if (!tex) {
+        RwRasterDestroy(raster);
+        return NULL;
+    }
+    RwTextureSetName(tex, "samp_mattext");
+    RwTextureSetFilterMode(tex, rwFILTERLINEAR);
+    RwTextureSetAddressing(tex, rwTEXTUREADDRESSCLAMP);
+    return tex;
+}
+
+struct ApplyMaterialCtx {
+    const SampDlObject *so;
+    RwTexture *texture; // owned by caller until applied
+    int applied;
+};
+static RpAtomic *ApplyMaterialCB(RpAtomic *atomic, void *data)
+{
+    ApplyMaterialCtx *ctx = (ApplyMaterialCtx *)data;
+    RpGeometry *geom = atomic ? RpAtomicGetGeometry(atomic) : NULL;
+    if (!geom)
+        return atomic;
+    int idx = ctx->so->materialIndex;
+    if (idx < 0 || idx >= RpGeometryGetNumMaterials(geom))
+        return atomic;
+    RpMaterial *oldMat = RpGeometryGetMaterial(geom, idx);
+    if (!oldMat)
+        return atomic;
+    RpMaterial *mat = RpMaterialClone(oldMat);
+    if (!mat)
+        return atomic;
+    if (ctx->texture)
+        RpMaterialSetTexture(mat, ctx->texture);
+    RwRGBA col = SampArgbToRw(ctx->so->materialColor);
+    if (ctx->so->materialType == 2)
+        col.red = col.green = col.blue = col.alpha = 255; // text texture carries the colours
+    RpMaterialSetColor(mat, &col);
+    if (RpGeometryReplaceOldMaterialWithNewMaterial(geom, oldMat, mat))
+        ctx->applied++;
+    RpMaterialDestroy(mat); // geometry list/mesh hold their own references
+    return atomic;
+}
+
+static int ApplyObjectMaterial(ServerObjSlot *slot, const SampDlObject &so)
+{
+    if (!slot->obj || so.materialType == 0)
+        return 1;
+    if (!EnsurePrivateGeometry(slot->obj, &slot->materialCloned))
+        return 0;
+    RwTexture *tex = NULL;
+    int ownedTex = 0;
+    if (so.materialType == 1) {
+        tex = FindMaterialTexture(so);
+        if (!tex)
+            return 0; // TXD not loaded yet; retry next tick
+    } else if (so.materialType == 2) {
+        tex = CreateMaterialTextTexture(so);
+        if (!tex)
+            return 0;
+        ownedTex = 1;
+    } else {
+        return 1;
+    }
+    ApplyMaterialCtx ctx;
+    ctx.so = &so;
+    ctx.texture = tex;
+    ctx.applied = 0;
+    if (RwObjectGetType(slot->obj->GetRwObject()) == rpATOMIC) {
+        ApplyMaterialCB((RpAtomic *)slot->obj->GetRwObject(), &ctx);
+    } else if (RwObjectGetType(slot->obj->GetRwObject()) == rpCLUMP) {
+        RpClumpForAllAtomics((RpClump *)slot->obj->GetRwObject(), ApplyMaterialCB, &ctx);
+    }
+    if (ownedTex)
+        RwTextureDestroy(tex); // material holds its own reference
+    return ctx.applied > 0;
+}
+
+struct ApplyAttachedColorCtx {
+    uint32_t color1;
+    uint32_t color2;
+    int applied;
+};
+static RpAtomic *ApplyAttachedColorCB(RpAtomic *atomic, void *data)
+{
+    ApplyAttachedColorCtx *ctx = (ApplyAttachedColorCtx *)data;
+    RpGeometry *geom = atomic ? RpAtomicGetGeometry(atomic) : NULL;
+    if (!geom)
+        return atomic;
+    int numMats = RpGeometryGetNumMaterials(geom);
+    for (int i = 0; i < numMats && i < 2; i++) {
+        uint32_t c = (i == 0) ? ctx->color1 : ctx->color2;
+        if (c == 0)
+            continue;
+        RpMaterial *oldMat = RpGeometryGetMaterial(geom, i);
+        if (!oldMat)
+            continue;
+        RpMaterial *mat = RpMaterialClone(oldMat);
+        if (!mat)
+            continue;
+        RwRGBA col = SampArgbToRw(c);
+        RpMaterialSetColor(mat, &col);
+        if (RpGeometryReplaceOldMaterialWithNewMaterial(geom, oldMat, mat))
+            ctx->applied++;
+        RpMaterialDestroy(mat);
+    }
+    return atomic;
+}
+
+static void ApplyAttachedColors(AttachedSlot *slot, const SampDlAttachedObject &ao)
+{
+    if (!slot->obj)
+        return;
+    if (slot->color1 == ao.color1 && slot->color2 == ao.color2)
+        return;
+    if (ao.color1 == 0 && ao.color2 == 0) {
+        slot->color1 = ao.color1;
+        slot->color2 = ao.color2;
+        return;
+    }
+    if (!EnsurePrivateGeometry(slot->obj, &slot->materialCloned))
+        return;
+    ApplyAttachedColorCtx ctx;
+    ctx.color1 = ao.color1;
+    ctx.color2 = ao.color2;
+    ctx.applied = 0;
+    if (RwObjectGetType(slot->obj->GetRwObject()) == rpATOMIC) {
+        ApplyAttachedColorCB((RpAtomic *)slot->obj->GetRwObject(), &ctx);
+    } else if (RwObjectGetType(slot->obj->GetRwObject()) == rpCLUMP) {
+        RpClumpForAllAtomics((RpClump *)slot->obj->GetRwObject(), ApplyAttachedColorCB, &ctx);
+    }
+    if (ctx.applied > 0) {
+        slot->color1 = ao.color1;
+        slot->color2 = ao.color2;
+    }
+}
+
 static void SyncObjects(float dt)
 {
     static SampDlObject list[SAMP_DL_MAX_OBJECTS];
@@ -967,6 +1393,8 @@ static void SyncObjects(float dt)
             slot->obj = NULL;
             slot->model = 0;
             slot->requested = 0;
+            slot->materialSeq = -1;
+            slot->materialCloned = 0;
             continue;
         }
 
@@ -983,6 +1411,8 @@ static void SyncObjects(float dt)
             slot->obj = NULL;
             slot->model = 0;
             slot->requested = 0;
+            slot->materialSeq = -1;
+            slot->materialCloned = 0;
             continue;
         }
         if (!slot->obj && odistSq > dd * dd) continue;
@@ -990,6 +1420,8 @@ static void SyncObjects(float dt)
         if (slot->obj && !CPools::GetObjectPool().IsValidPtr(slot->obj)) {
             slot->obj = NULL;
             slot->model = 0;
+            slot->materialSeq = -1;
+            slot->materialCloned = 0;
         }
         if (slot->obj && slot->model != gtaModel) {
             CWorld::Remove(slot->obj);
@@ -997,6 +1429,8 @@ static void SyncObjects(float dt)
             slot->obj = NULL;
             slot->model = 0;
             slot->requested = 0;
+            slot->materialSeq = -1;
+            slot->materialCloned = 0;
         }
         if (!slot->obj) {
             if (!CStreaming::HasModelLoaded(gtaModel)) {
@@ -1032,6 +1466,8 @@ static void SyncObjects(float dt)
             CWorld::Add(obj);
             slot->obj = obj;
             slot->model = gtaModel;
+            slot->materialSeq = -1;
+            slot->materialCloned = 0;
         } else {
             int moved = 0;
             if (so.dirty) {
@@ -1066,6 +1502,10 @@ static void SyncObjects(float dt)
                 slot->obj->UpdateRwMatrix();
                 slot->obj->UpdateRwFrame();
             }
+        }
+        if (slot->obj && so.materialSeq != slot->materialSeq) {
+            if (ApplyObjectMaterial(slot, so))
+                slot->materialSeq = so.materialSeq;
         }
     }
     if (queuedNewModel) {
@@ -1246,6 +1686,9 @@ static void SyncAttachedObjects(CPlayerPed *localPed, int localId)
             CWorld::Remove(slot->obj);
             delete slot->obj;
             slot->obj = NULL;
+            slot->materialCloned = 0;
+            slot->color1 = 0;
+            slot->color2 = 0;
         }
         if (!slot->obj) {
             if (!CStreaming::HasModelLoaded(gtaModel)) {
@@ -1262,21 +1705,72 @@ static void SyncAttachedObjects(CPlayerPed *localPed, int localId)
             CWorld::Add(obj);
             slot->obj = obj;
             slot->model = gtaModel;
+            slot->materialCloned = 0;
+            slot->color1 = 0;
+            slot->color2 = 0;
         }
-        // Bone approximation: offset rotated by owner heading (exact bone matrices later)
-        float c = cosf(heading), sn = sinf(heading);
-        CVector op = owner->GetPosition();
-        CVector wp(op.x + ao.offset[0] * c - ao.offset[1] * sn,
-                   op.y + ao.offset[0] * sn + ao.offset[1] * c,
-                   op.z + ao.offset[2]);
-        CWorld::Remove(slot->obj);
-        slot->obj->SetPosition(wp);
-        slot->obj->SetOrientation(ao.rot[0] * (SAMP_PI / 180.0f),
-                                  ao.rot[1] * (SAMP_PI / 180.0f),
-                                  heading + ao.rot[2] * (SAMP_PI / 180.0f));
-        CWorld::Add(slot->obj);
-        slot->obj->UpdateRwMatrix();
-        slot->obj->UpdateRwFrame();
+        ApplyAttachedColors(slot, ao);
+        // Real bone matrix: SA-MP bone id -> GTA bonetag (same mapping the
+        // engine uses for ped nodes), composed with the server offset,
+        // Euler rotation and scale. Heading approximation only as fallback
+        // when the owner has no skinned hierarchy yet.
+        static const int kSampBoneTags[19] = {
+            -1, BONETAG_SPINE1, BONETAG_HEAD, BONETAG_L_UPPERARM, BONETAG_R_UPPERARM,
+            BONETAG_L_HAND, BONETAG_R_HAND, BONETAG_L_THIGH, BONETAG_R_THIGH,
+            BONETAG_L_FOOT, BONETAG_R_FOOT, BONETAG_R_CALF, BONETAG_L_CALF,
+            BONETAG_L_FOREARM, BONETAG_R_FOREARM, BONETAG_L_CLAVICLE, BONETAG_R_CLAVICLE,
+            BONETAG_NECK, BONETAG_JAW
+        };
+        int placedByBone = 0;
+        if (ao.bone >= 1 && ao.bone <= 18 && owner->GetRwObject() &&
+            RwObjectGetType(owner->GetRwObject()) == rpCLUMP) {
+            owner->UpdateRpHAnim();
+            RpHAnimHierarchy *hier =
+                GetAnimHierarchyFromSkinClump((RpClump *)owner->GetRwObject());
+            if (hier) {
+                int32_t boneIndex = RpHAnimIDGetIndex(hier, kSampBoneTags[ao.bone]);
+                RwMatrix *boneMats = RpHAnimHierarchyGetMatrixArray(hier);
+                if (boneIndex >= 0 && boneMats) {
+                    RwMatrix offset;
+                    RwMatrixSetIdentity(&offset);
+                    RwV3d scale = {ao.scale[0] != 0.0f ? ao.scale[0] : 1.0f,
+                                   ao.scale[1] != 0.0f ? ao.scale[1] : 1.0f,
+                                   ao.scale[2] != 0.0f ? ao.scale[2] : 1.0f};
+                    RwMatrixScale(&offset, &scale, rwCOMBINEREPLACE);
+                    RwV3d axisX = {1.0f, 0.0f, 0.0f};
+                    RwV3d axisY = {0.0f, 1.0f, 0.0f};
+                    RwV3d axisZ = {0.0f, 0.0f, 1.0f};
+                    RwMatrixRotate(&offset, &axisX, ao.rot[0], rwCOMBINEPOSTCONCAT);
+                    RwMatrixRotate(&offset, &axisY, ao.rot[1], rwCOMBINEPOSTCONCAT);
+                    RwMatrixRotate(&offset, &axisZ, ao.rot[2], rwCOMBINEPOSTCONCAT);
+                    RwV3d trans = {ao.offset[0], ao.offset[1], ao.offset[2]};
+                    RwMatrixTranslate(&offset, &trans, rwCOMBINEPOSTCONCAT);
+                    RwMatrix world;
+                    RwMatrixMultiply(&world, &offset, &boneMats[boneIndex]);
+                    CWorld::Remove(slot->obj);
+                    slot->obj->SetMatrix(CMatrix(&world, false));
+                    CWorld::Add(slot->obj);
+                    slot->obj->UpdateRwMatrix();
+                    slot->obj->UpdateRwFrame();
+                    placedByBone = 1;
+                }
+            }
+        }
+        if (!placedByBone) {
+            float c = cosf(heading), sn = sinf(heading);
+            CVector op = owner->GetPosition();
+            CVector wp(op.x + ao.offset[0] * c - ao.offset[1] * sn,
+                       op.y + ao.offset[0] * sn + ao.offset[1] * c,
+                       op.z + ao.offset[2]);
+            CWorld::Remove(slot->obj);
+            slot->obj->SetPosition(wp);
+            slot->obj->SetOrientation(ao.rot[0] * (SAMP_PI / 180.0f),
+                                      ao.rot[1] * (SAMP_PI / 180.0f),
+                                      heading + ao.rot[2] * (SAMP_PI / 180.0f));
+            CWorld::Add(slot->obj);
+            slot->obj->UpdateRwMatrix();
+            slot->obj->UpdateRwFrame();
+        }
     }
 }
 
