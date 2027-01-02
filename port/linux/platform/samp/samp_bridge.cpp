@@ -773,6 +773,8 @@ static void SyncObjects(float dt)
     }
 
     int queuedNewModel = 0;
+    CPlayerPed *localPed = FindPlayerPed(0);
+    CVector localPos = localPed ? localPed->GetPosition() : CVector(0.0f, 0.0f, 0.0f);
     for (int j = 0; j < count; j++) {
         const SampDlObject &so = list[j];
         int gtaModel = ResolveObjectModel(so.model);
@@ -780,13 +782,30 @@ static void SyncObjects(float dt)
         ServerObjSlot *slot = FindOrAllocObjSlot(so.objectId);
         if (!slot) continue;
 
+        // Distance streaming like PC: only materialise objects inside their
+        // draw distance, so far mapping cannot exhaust the object pool and
+        // starve nearby mapping. Hysteresis avoids pop-in thrash at the edge.
+        float dd = so.drawDist > 0.0f ? so.drawDist : 300.0f;
+        if (dd > 1000.0f) dd = 1000.0f;
+        float odx = so.pos[0] - localPos.x, ody = so.pos[1] - localPos.y;
+        float odistSq = odx * odx + ody * ody;
+        if (slot->obj && odistSq > (dd * 1.25f) * (dd * 1.25f)) {
+            CWorld::Remove(slot->obj);
+            delete slot->obj;
+            slot->obj = NULL;
+            slot->model = 0;
+            slot->requested = 0;
+            continue;
+        }
+        if (!slot->obj && odistSq > dd * dd) continue;
+
         if (slot->obj && !CPools::GetObjectPool().IsValidPtr(slot->obj)) {
             slot->obj = NULL;
             slot->model = 0;
         }
         if (!slot->obj) {
             if (!CStreaming::HasModelLoaded(gtaModel)) {
-                if (gtaModel < NUM_STOCK_MODEL_INFOS && !slot->requested) {
+                if (gtaModel < NUM_STOCK_MODEL_INFOS) {
                     CStreaming::RequestModel(gtaModel, STRFLAG_PRIORITY_LOAD | STRFLAG_FORCE_LOAD);
                     slot->requested = 1;
                     queuedNewModel = 1;

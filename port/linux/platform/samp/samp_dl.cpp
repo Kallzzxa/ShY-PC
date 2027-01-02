@@ -1192,6 +1192,7 @@ static void OnRpcCreateObject(RPCParameters *p)
     o.active = 1; o.objectId = oid; o.model = model;
     o.pos[0] = pos.x; o.pos[1] = pos.y; o.pos[2] = pos.z;
     o.rotDeg[0] = rot.x; o.rotDeg[1] = rot.y; o.rotDeg[2] = rot.z;
+    o.drawDist = (std::isfinite(drawDist) && drawDist > 0.0f) ? drawDist : 300.0f;
     o.dirty = 1;
 }
 

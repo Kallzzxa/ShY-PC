@@ -81,6 +81,7 @@ typedef struct SampDlObject {
     float moveTarget[3];
     float moveRotDeg[3];
     float moveSpeed;
+    float drawDist;
     int dirty;
 } SampDlObject;
 
