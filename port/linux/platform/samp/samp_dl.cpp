@@ -1183,7 +1183,9 @@ static void OnRpcCreateObject(RPCParameters *p)
         !bs.Read(pos.x) || !bs.Read(pos.y) || !bs.Read(pos.z) ||
         !bs.Read(rot.x) || !bs.Read(rot.y) || !bs.Read(rot.z) ||
         !bs.Read(drawDist)) return;
-    if (model <= 0 || model >= 20000 || !std::isfinite(pos.x) || !std::isfinite(pos.y) || !std::isfinite(pos.z)) return;
+    // Accept both stock objects (1..19999) AND 0.3.DL custom objects (-1000..-30000)!
+    bool validModel = (model > 0 && model < 20000) || (model <= -1000 && model >= -30000);
+    if (!validModel || !std::isfinite(pos.x) || !std::isfinite(pos.y) || !std::isfinite(pos.z)) return;
     std::lock_guard<std::mutex> lock(g_lock);
     if (g_objects.size() >= SAMP_DL_MAX_OBJECTS && g_objects.find(oid) == g_objects.end()) return;
     SampDlObject &o = g_objects[oid];

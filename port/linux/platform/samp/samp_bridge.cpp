@@ -32,6 +32,7 @@
 #include "ModelInfo/PedModelInfo.h"
 #include "ModelInfo/VehicleModelInfo.h"
 #include "Objects/CutsceneObject.h"
+#include "Objects/DummyObject.h"
 #include "Objects/Object.h"
 #include "Peds/Ped.h"
 #include "Peds/PedIntelligence.h"
@@ -171,6 +172,7 @@ static ServerPickupSlot s_pickups[SAMP_DL_MAX_PICKUPS];
 
 static int s_normalCpActive = 0;
 static int s_raceCpActive = 0;
+static unsigned int s_lastForceLoadMs = 0;
 
 static float NormaliseAngle(float a)
 {
@@ -220,7 +222,7 @@ static void SyncCustomModels(int version)
         return;
     s_lastCustomModelsVer = version;
 
-    SampDlCustomModel list[SAMP_DL_MAX_CUSTOM_MODELS];
+    static SampDlCustomModel list[SAMP_DL_MAX_CUSTOM_MODELS];
     int count = 0;
     SampDlPollCustomModels(list, SAMP_DL_MAX_CUSTOM_MODELS, &count);
 
@@ -736,7 +738,7 @@ static void SyncRemotePlayers(float dt)
 
 static void SyncObjects(float dt)
 {
-    SampDlObject list[SAMP_DL_MAX_OBJECTS];
+    static SampDlObject list[SAMP_DL_MAX_OBJECTS];
     int count = 0;
     SampDlPollObjects(list, SAMP_DL_MAX_OBJECTS, &count);
 
@@ -749,6 +751,7 @@ static void SyncObjects(float dt)
         if (!found) RemoveServerObj(s_objects[i]);
     }
 
+    int queuedNewModel = 0;
     for (int j = 0; j < count; j++) {
         const SampDlObject &so = list[j];
         int gtaModel = ResolveObjectModel(so.model);
@@ -763,8 +766,9 @@ static void SyncObjects(float dt)
         if (!slot->obj) {
             if (!CStreaming::HasModelLoaded(gtaModel)) {
                 if (gtaModel < NUM_STOCK_MODEL_INFOS && !slot->requested) {
-                    CStreaming::RequestModel(gtaModel, STRFLAG_FORCE_LOAD);
+                    CStreaming::RequestModel(gtaModel, STRFLAG_PRIORITY_LOAD | STRFLAG_FORCE_LOAD);
                     slot->requested = 1;
+                    queuedNewModel = 1;
                 }
                 continue;
             }
@@ -815,11 +819,18 @@ static void SyncObjects(float dt)
             }
         }
     }
+    if (queuedNewModel) {
+        unsigned int now = CTimer::GetTimeInMilliseconds();
+        if (now - s_lastForceLoadMs >= 250) {
+            s_lastForceLoadMs = now;
+            CStreaming::LoadAllRequestedModels(true);
+        }
+    }
 }
 
 static void SyncPickups()
 {
-    SampDlPickup list[SAMP_DL_MAX_PICKUPS];
+    static SampDlPickup list[SAMP_DL_MAX_PICKUPS];
     int count = 0;
     SampDlPollPickups(list, SAMP_DL_MAX_PICKUPS, &count);
 
@@ -914,6 +925,26 @@ static void ProcessRemoveBuildings()
             }
         }
     }
+    // Also remove matching props/trees/signs from CDummyPool (exact SA-MP PC behavior)
+    CDummyPool &dpool = CPools::GetDummyPool();
+    int32 dsz = dpool.GetSize();
+    for (int i = 0; i < dsz; i++) {
+        CDummy *dm = dpool.GetSlot(i);
+        if (!dm) continue;
+        int32 mdl = (int32)dm->GetModelIndex();
+        const CVector &dp = dm->GetPosition();
+        for (int r = 0; r < n; r++) {
+            if (reqs[r].modelId != -1 && reqs[r].modelId != mdl) continue;
+            float dx = dp.x - reqs[r].pos[0];
+            float dy = dp.y - reqs[r].pos[1];
+            float dz = dp.z - reqs[r].pos[2];
+            if (dx * dx + dy * dy + dz * dz <= reqs[r].radius * reqs[r].radius) {
+                CWorld::Remove(dm);
+                dm->SetUsesCollision(false);
+                break;
+            }
+        }
+    }
 }
 
 static int FindServerVehicleId(CVehicle *veh)
@@ -959,7 +990,7 @@ static void UpdateProjectedOverlays(CPlayerPed *localPed)
         }
     }
 
-    SampDlLabel labels[SAMP_DL_MAX_LABELS];
+    static SampDlLabel labels[SAMP_DL_MAX_LABELS];
     int lcount = 0;
     SampDlPollLabels(labels, SAMP_DL_MAX_LABELS, &lcount);
     for (int i = 0; i < lcount && n < (int)sizeof(buf) - 256; i++) {
@@ -1050,7 +1081,7 @@ static void UpdateUiBuffers(const SampDlState &st)
                        scores[i].playerId, rgb, scores[i].name, scores[i].score, scores[i].ping);
     }
 
-    SampDlTextDraw tds[SAMP_DL_MAX_TEXTDRAWS];
+    static SampDlTextDraw tds[SAMP_DL_MAX_TEXTDRAWS];
     int tdCount = 0;
     SampDlPollTextDraws(tds, SAMP_DL_MAX_TEXTDRAWS, &tdCount);
     char tdBuf[8192];
