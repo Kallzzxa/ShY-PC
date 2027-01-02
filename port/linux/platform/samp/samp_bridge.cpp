@@ -49,6 +49,7 @@
 #include "RwStuff/TxdStore.h"
 #include "Vehicles/Vehicle.h"
 #include "Weapons/Weapon.h"
+#include "Weapons/explosion.h"
 #include "skeleton/skeleton.h"
 
 #include <math.h>
@@ -178,6 +179,15 @@ struct ServerPickupSlot {
     CVector pos;
 };
 static ServerPickupSlot s_pickups[SAMP_DL_MAX_PICKUPS];
+
+struct ActorSlot {
+    int used;
+    int actorId;
+    int skin;
+    int requestedSkin;
+    CPed *ped;
+};
+static ActorSlot s_actors[256];
 
 static int s_normalCpActive = 0;
 static int s_raceCpActive = 0;
@@ -578,6 +588,9 @@ static void SyncRemoteVehicles(float dt)
             } else {
                 slot->veh->SetHeading(slot->curHeading);
             }
+            if (rv.params[0] <= 1) slot->veh->SetEngineOn(rv.params[0] != 0);
+            if (rv.params[1] <= 1) slot->veh->m_nVehicleFlags.bLightsOn = rv.params[1] != 0;
+            if (rv.params[3] <= 1) slot->veh->SetCarDoorLocks(rv.params[3] ? CARLOCK_LOCKED : CARLOCK_UNLOCKED);
             slot->veh->SetMoveSpeed(slot->vel.x, slot->vel.y, slot->vel.z);
             slot->veh->m_nHealth = rv.health > 0.0f ? rv.health : 1000.0f;
             slot->veh->UpdateRwMatrix();
@@ -914,6 +927,83 @@ static void SyncObjects(float dt)
     }
 }
 
+
+static void SyncActors()
+{
+    static SampDlActor list[256];
+    int count = 0;
+    SampDlPollActors(list, 256, &count);
+    for (int i = 0; i < 256; i++) {
+        if (!s_actors[i].used) continue;
+        int found = 0;
+        for (int j = 0; j < count; j++)
+            if (list[j].actorId == s_actors[i].actorId) { found = 1; break; }
+        if (!found) {
+            if (s_actors[i].ped && CPools::GetPedPool().IsValidPtr(s_actors[i].ped)) {
+                CWorld::Remove(s_actors[i].ped);
+                delete s_actors[i].ped;
+            }
+            memset(&s_actors[i], 0, sizeof(s_actors[i]));
+        }
+    }
+    for (int j = 0; j < count; j++) {
+        const SampDlActor &ac = list[j];
+        ActorSlot *slot = NULL;
+        for (int i = 0; i < 256; i++)
+            if (s_actors[i].used && s_actors[i].actorId == ac.actorId) { slot = &s_actors[i]; break; }
+        if (!slot) {
+            for (int i = 0; i < 256; i++)
+                if (!s_actors[i].used) {
+                    memset(&s_actors[i], 0, sizeof(s_actors[i]));
+                    s_actors[i].used = 1;
+                    s_actors[i].actorId = ac.actorId;
+                    s_actors[i].skin = -1;
+                    s_actors[i].requestedSkin = -1;
+                    slot = &s_actors[i];
+                    break;
+                }
+        }
+        if (!slot) continue;
+        int desired = ResolvePedModel(ac.skin, ac.customSkin);
+        CVector pos(ac.pos[0], ac.pos[1], ac.pos[2]);
+        if (!slot->ped) {
+            if (desired <= 0 || !CStreaming::HasModelLoaded(desired) ||
+                !CModelInfo::GetModelInfo(desired) || !CModelInfo::GetModelInfo(desired)->GetRwObject()) {
+                if (desired > 0 && desired < NUM_STOCK_MODEL_INFOS && slot->requestedSkin != desired) {
+                    CStreaming::RequestModel(desired, STRFLAG_FORCE_LOAD);
+                    slot->requestedSkin = desired;
+                }
+                continue;
+            }
+            CPed *ped = CPopulation::AddPed(PEDTYPE_CIVMALE, (uint32)desired, pos, false);
+            if (!ped) continue;
+            ped->SetCharCreatedBy(MISSION_CHAR);
+            ped->m_nPhysicalFlags.bDoGravity = false;
+            ped->GetPedIntelligence()->FlushIntelligence();
+            slot->ped = ped;
+            slot->skin = desired;
+        }
+        if (ac.dirty || slot->skin != desired) {
+            if (slot->skin != desired && CStreaming::HasModelLoaded(desired) &&
+                CModelInfo::GetModelInfo(desired) && CModelInfo::GetModelInfo(desired)->GetRwObject()) {
+                slot->ped->SetModelIndex((uint32)desired);
+                slot->skin = desired;
+            }
+            CWorld::Remove(slot->ped);
+            slot->ped->SetPosition(pos);
+            float rad = ac.headingDeg * (SAMP_PI / 180.0f);
+            slot->ped->SetHeading(rad);
+            slot->ped->m_fCurrentHeading = rad;
+            slot->ped->m_fDesiredHeading = rad;
+            CWorld::Add(slot->ped);
+        }
+        slot->ped->m_nHealth = ac.health > 0.0f ? ac.health : 100.0f;
+        slot->ped->m_vecMoveSpeed = CVector(0.0f, 0.0f, 0.0f);
+        slot->ped->UpdateRwMatrix();
+        slot->ped->UpdateRwFrame();
+    }
+}
+
 static void SyncPickups()
 {
     static SampDlPickup list[SAMP_DL_MAX_PICKUPS];
@@ -1103,7 +1193,24 @@ static void UpdateProjectedOverlays(CPlayerPed *localPed)
     int lcount = 0;
     SampDlPollLabels(labels, SAMP_DL_MAX_LABELS, &lcount);
     for (int i = 0; i < lcount && n < (int)sizeof(buf) - 256; i++) {
-        const SampDlLabel &lb = labels[i];
+        SampDlLabel lb = labels[i];
+        if (lb.attachedPlayerId >= 0) {
+            for (int k = 0; k < SAMP_DL_MAX_REMOTE_PLAYERS; k++)
+                if (s_remotePeds[k].used && s_remotePeds[k].playerId == lb.attachedPlayerId) {
+                    lb.pos[0] += s_remotePeds[k].curPos.x;
+                    lb.pos[1] += s_remotePeds[k].curPos.y;
+                    lb.pos[2] += s_remotePeds[k].curPos.z;
+                    break;
+                }
+        } else if (lb.attachedVehicleId >= 0) {
+            for (int k = 0; k < SAMP_DL_MAX_REMOTE_VEHICLES; k++)
+                if (s_remoteVehs[k].used && s_remoteVehs[k].vehicleId == lb.attachedVehicleId) {
+                    lb.pos[0] += s_remoteVehs[k].curPos.x;
+                    lb.pos[1] += s_remoteVehs[k].curPos.y;
+                    lb.pos[2] += s_remoteVehs[k].curPos.z;
+                    break;
+                }
+        }
         float dx = lb.pos[0] - localPos.x;
         float dy = lb.pos[1] - localPos.y;
         float dz = lb.pos[2] - localPos.z;
@@ -1122,6 +1229,26 @@ static void UpdateProjectedOverlays(CPlayerPed *localPed)
                 n += snprintf(buf + n, sizeof(buf) - n, "L\t%.4f\t%.4f\t%06X\t%s\n",
                               nx, ny, rgb, single);
             }
+        }
+    }
+
+    {
+        static SampDlGangZone zones[256];
+        int zcount = 0;
+        SampDlPollGangZones(zones, 256, &zcount);
+        for (int i = 0; i < zcount && n < (int)sizeof(buf) - 128; i++) {
+            unsigned int col = zones[i].flashing ? zones[i].flashColor : zones[i].color;
+            n += snprintf(buf + n, sizeof(buf) - n, "G\t%.1f\t%.1f\t%.1f\t%.1f\t%08X\t%d\n",
+                          zones[i].minX, zones[i].minY, zones[i].maxX, zones[i].maxY, col,
+                          zones[i].flashing);
+        }
+        static SampDlMapIcon icons[SAMP_DL_MAX_MAP_ICONS];
+        int icount = 0;
+        SampDlPollMapIcons(icons, SAMP_DL_MAX_MAP_ICONS, &icount);
+        for (int i = 0; i < icount && n < (int)sizeof(buf) - 128; i++) {
+            n += snprintf(buf + n, sizeof(buf) - n, "M\t%.1f\t%.1f\t%d\t%08X\t%d\n",
+                          icons[i].pos[0], icons[i].pos[1], icons[i].markerType,
+                          icons[i].color, icons[i].style);
         }
     }
 
@@ -1262,6 +1389,7 @@ extern "C" void PortSampInitialise(void)
     memset(s_remoteVehs, 0, sizeof(s_remoteVehs));
     memset(s_objects, 0, sizeof(s_objects));
     memset(s_pickups, 0, sizeof(s_pickups));
+    memset(s_actors, 0, sizeof(s_actors));
 
     char cacheRoot[512];
     char modelsDir[540];
@@ -1469,6 +1597,38 @@ extern "C" void PortSampTick(void)
             TheCamera.TakeControlNoEntity(s_scriptCamLook, CCamera::TRANS_JUMP_CUT, SCRIPT_CAM_CONTROL);
         }
     }
+    if (ped->GetWantedLevel() != st.wantedLevel)
+        ped->SetWantedLevelNoDrop(st.wantedLevel);
+    if (st.applyVelocity && !preSpawnOrSpec)
+        ped->m_vecMoveSpeed = CVector(st.setVelocity[0], st.setVelocity[1], st.setVelocity[2]);
+    if (st.applySpecialAction) {
+        ped->m_nPedFlags.bIsDucking = (st.specialAction == 1);
+    }
+    if (st.applyExplosion) {
+        CVector ep(st.explosionPos[0], st.explosionPos[1], st.explosionPos[2]);
+        CExplosion::AddExplosion(NULL, NULL, (eExplosionType)st.explosionType, ep, 0, true, -1.0f, false);
+    }
+    if (st.spectating && st.spectateTargetId > 0) {
+        CVector tp(0.0f, 0.0f, 0.0f);
+        int haveTarget = 0;
+        if (st.spectateIsVehicle) {
+            for (int i = 0; i < SAMP_DL_MAX_REMOTE_VEHICLES; i++)
+                if (s_remoteVehs[i].used && s_remoteVehs[i].vehicleId == st.spectateTargetId) {
+                    tp = s_remoteVehs[i].curPos; haveTarget = 1; break;
+                }
+        } else {
+            for (int i = 0; i < SAMP_DL_MAX_REMOTE_PLAYERS; i++)
+                if (s_remotePeds[i].used && s_remotePeds[i].playerId == st.spectateTargetId) {
+                    tp = s_remotePeds[i].curPos; haveTarget = 1; break;
+                }
+        }
+        if (haveTarget) {
+            s_scriptCamPos = CVector(tp.x - 6.0f, tp.y - 6.0f, tp.z + 3.0f);
+            s_scriptCamLook = tp;
+            s_scriptCamActive = 1;
+            s_scriptCamDirty = 1;
+        }
+    }
     if (st.applyHealth) ped->m_nHealth = st.setHealth;
     if (st.applyArmour) ped->m_nArmour = st.setArmour;
     if (st.applyMoneySet) {
@@ -1556,6 +1716,7 @@ extern "C" void PortSampTick(void)
         SyncRemoteVehicles(dt);
         SyncRemotePlayers(dt);
         SyncObjects(dt);
+        SyncActors();
         SyncPickups();
         SyncCheckpoints();
         UpdateProjectedOverlays(ped);

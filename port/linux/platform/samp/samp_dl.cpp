@@ -130,6 +130,32 @@ enum {
     RPC_OnPlayerGiveTakeDamage = 115,
     RPC_OnPlayerInteriorChange = 118,
     RPC_OnPlayerPickUpPickup = 131,
+    RPC_ScrSetVehicleParams = 24,
+    RPC_ScrPlayAudioStream = 41,
+    RPC_ScrStopAudioStream = 42,
+    RPC_ScrSetPlayerVirtualWorld = 48,
+    RPC_ScrSetPlayerMapIcon = 56,
+    RPC_ScrCreateExplosion = 79,
+    RPC_ScrSetObjectMaterial = 84,
+    RPC_ScrStopFlashGangZone = 85,
+    RPC_ScrSetPlayerSpecialAction = 88,
+    RPC_ScrSetPlayerFightingStyle = 89,
+    RPC_ScrSetPlayerVelocity = 90,
+    RPC_ScrShowGangZone = 108,
+    RPC_ScrSetPlayerAttachedObject = 113,
+    RPC_ScrHideGangZone = 120,
+    RPC_ScrFlashGangZone = 121,
+    RPC_ScrPlayerSpectatePlayer = 126,
+    RPC_ScrPlayerSpectateVehicle = 127,
+    RPC_ScrSetPlayerWantedLevel = 133,
+    RPC_ScrRemovePlayerMapIcon = 144,
+    RPC_ScrShowActor = 171,
+    RPC_ScrHideActor = 172,
+    RPC_ScrApplyActorAnimation = 173,
+    RPC_ScrClearActorAnimations = 174,
+    RPC_ScrSetActorFacingAngle = 175,
+    RPC_ScrSetActorPos = 176,
+    RPC_ScrSetActorHealth = 178,
 };
 
 enum {
@@ -515,6 +541,11 @@ static std::map<int, SampDlObject> g_objects;
 static std::map<int, SampDlPickup> g_pickups;
 static std::map<int, SampDlLabel> g_labels;
 static std::map<int, SampDlTextDraw> g_textDraws;
+static std::map<int, SampDlGangZone> g_gangZones;
+static std::map<int, SampDlMapIcon> g_mapIcons;
+static std::map<int, SampDlActor> g_actors;
+static std::map<int, SampDlAttachedObject> g_attached; // key playerId*10+slot
+static std::deque<uint32_t> g_killExpireMs;
 static std::map<int, SampDlCustomModel> g_customModels;
 static std::deque<SampDlRemoveBuilding> g_removeBuildings;
 static SampDlCheckpoint g_checkpoint;
@@ -766,8 +797,11 @@ static void OnRpcDeathMessage(RPCParameters *p)
         }
     }
     g_kills.push_front(ke);
-    while (g_kills.size() > SAMP_DL_MAX_KILLFEED)
+    g_killExpireMs.push_front(NowMs() + 6000);
+    while (g_kills.size() > SAMP_DL_MAX_KILLFEED) {
         g_kills.pop_back();
+        g_killExpireMs.pop_back();
+    }
 }
 
 static void OnRpcRequestClass(RPCParameters *p)
@@ -1180,7 +1214,17 @@ static void OnRpcWorldVehicleAdd(RPCParameters *p)
     rv.headingRad = v.fRotation * (3.14159265f / 180.0f);
     rv.health = std::isfinite(v.fHealth) ? v.fHealth : 1000.0f;
     rv.driverId = -1;
-    rv.color1 = v.aColor1; rv.color2 = v.aColor2; rv.dirtyPos = 1;
+    rv.color1 = v.cColor1 >= 0 ? v.cColor1 : v.aColor1;
+    rv.color2 = v.cColor2 >= 0 ? v.cColor2 : v.aColor2;
+    rv.dirtyPos = 1;
+    rv.doorDamage = v.dwDoorDamageStatus;
+    rv.panelDamage = v.dwPanelDamageStatus;
+    rv.lightDamage = v.byteLightDamageStatus;
+    rv.tireDamage = v.byteTireDamageStatus;
+    std::memcpy(rv.mods, v.byteModSlots, sizeof(rv.mods));
+    rv.paintjob = v.bytePaintjob;
+    rv.interior = v.byteInterior;
+    std::memset(rv.params, 0xFF, sizeof(rv.params));
 }
 
 static void OnRpcWorldVehicleRemove(RPCParameters *p)
@@ -1400,6 +1444,9 @@ static void OnRpcCreate3DTextLabel(RPCParameters *p)
     lb.active = 1; lb.labelId = lid; lb.color = col;
     lb.pos[0] = pos.x; lb.pos[1] = pos.y; lb.pos[2] = pos.z;
     lb.drawDist = dist > 1.0f ? dist : 50.0f;
+    lb.testLOS = los;
+    lb.attachedPlayerId = attachedPid == 0xFFFF ? -1 : attachedPid;
+    lb.attachedVehicleId = attachedVid == 0xFFFF ? -1 : attachedVid;
     std::snprintf(lb.text, sizeof(lb.text), "%s", CleanText(text).c_str());
 }
 
@@ -1430,6 +1477,12 @@ static void OnRpcShowTextDraw(RPCParameters *p)
     td.lineWidth = fmt.fLineWidth; td.lineHeight = fmt.fLineHeight;
     td.bgColor = fmt.dwBackgroundColor;
     td.flags = fmt.byteFlags; td.style = fmt.byteStyle;
+    td.selectable = fmt.byteSelectable;
+    td.shadow = fmt.byteShadow; td.outline = fmt.byteOutline;
+    td.modelId = fmt.wModelID;
+    td.modelRot[0] = fmt.vecRot.x; td.modelRot[1] = fmt.vecRot.y; td.modelRot[2] = fmt.vecRot.z;
+    td.modelZoom = fmt.fZoom;
+    td.modelColor1 = fmt.wColor1; td.modelColor2 = fmt.wColor2;
     std::snprintf(td.text, sizeof(td.text), "%s", CleanText(buf.data()).c_str());
 }
 
@@ -1452,6 +1505,247 @@ static void OnRpcHideTextDraw(RPCParameters *p)
     uint16_t tid = 0; if (!bs.Read(tid)) return;
     std::lock_guard<std::mutex> lock(g_lock);
     g_textDraws.erase(tid);
+}
+
+
+static void OnRpcShowGangZone(RPCParameters *p)
+{
+    RakNet::BitStream bs(p->input, (p->numberOfBitsOfData + 7) / 8, false);
+    int16_t zid = 0; float minX = 0, minY = 0, maxX = 0, maxY = 0; uint32_t col = 0;
+    if (!bs.Read(zid) || !bs.Read(minX) || !bs.Read(minY) || !bs.Read(maxX) || !bs.Read(maxY) || !bs.Read(col)) return;
+    std::lock_guard<std::mutex> lock(g_lock);
+    if (g_gangZones.size() >= SAMP_DL_MAX_GANGZONES && g_gangZones.find(zid) == g_gangZones.end()) return;
+    SampDlGangZone &gz = g_gangZones[zid];
+    gz.active = 1; gz.zoneId = zid;
+    gz.minX = minX; gz.minY = minY; gz.maxX = maxX; gz.maxY = maxY;
+    gz.color = col;
+}
+static void OnRpcHideGangZone(RPCParameters *p)
+{
+    RakNet::BitStream bs(p->input, (p->numberOfBitsOfData + 7) / 8, false);
+    int16_t zid = 0; if (!bs.Read(zid)) return;
+    std::lock_guard<std::mutex> lock(g_lock);
+    g_gangZones.erase(zid);
+}
+static void OnRpcFlashGangZone(RPCParameters *p)
+{
+    RakNet::BitStream bs(p->input, (p->numberOfBitsOfData + 7) / 8, false);
+    int16_t zid = 0; uint32_t col = 0;
+    if (!bs.Read(zid) || !bs.Read(col)) return;
+    std::lock_guard<std::mutex> lock(g_lock);
+    auto it = g_gangZones.find(zid);
+    if (it != g_gangZones.end()) { it->second.flashing = 1; it->second.flashColor = col; }
+}
+static void OnRpcStopFlashGangZone(RPCParameters *p)
+{
+    RakNet::BitStream bs(p->input, (p->numberOfBitsOfData + 7) / 8, false);
+    int16_t zid = 0; if (!bs.Read(zid)) return;
+    std::lock_guard<std::mutex> lock(g_lock);
+    auto it = g_gangZones.find(zid);
+    if (it != g_gangZones.end()) it->second.flashing = 0;
+}
+static void OnRpcSetPlayerMapIcon(RPCParameters *p)
+{
+    RakNet::BitStream bs(p->input, (p->numberOfBitsOfData + 7) / 8, false);
+    uint8_t slot = 0, marker = 0, style = 0; Vec3Packed pos = {0}; uint32_t col = 0;
+    if (!bs.Read(slot) || !bs.Read(pos.x) || !bs.Read(pos.y) || !bs.Read(pos.z) ||
+        !bs.Read(marker) || !bs.Read(col) || !bs.Read(style)) return;
+    std::lock_guard<std::mutex> lock(g_lock);
+    SampDlMapIcon &mi = g_mapIcons[slot];
+    mi.active = 1; mi.slot = slot;
+    mi.pos[0] = pos.x; mi.pos[1] = pos.y; mi.pos[2] = pos.z;
+    mi.markerType = marker; mi.color = col; mi.style = style;
+}
+static void OnRpcRemovePlayerMapIcon(RPCParameters *p)
+{
+    RakNet::BitStream bs(p->input, (p->numberOfBitsOfData + 7) / 8, false);
+    uint8_t slot = 0; if (!bs.Read(slot)) return;
+    std::lock_guard<std::mutex> lock(g_lock);
+    g_mapIcons.erase(slot);
+}
+static void OnRpcSetPlayerWantedLevel(RPCParameters *p)
+{
+    RakNet::BitStream bs(p->input, (p->numberOfBitsOfData + 7) / 8, false);
+    uint8_t lvl = 0; if (!bs.Read(lvl)) return;
+    std::lock_guard<std::mutex> lock(g_lock);
+    g_state.wantedLevel = lvl > 6 ? 6 : lvl;
+}
+static void OnRpcSetPlayerFightingStyle(RPCParameters *p)
+{
+    RakNet::BitStream bs(p->input, (p->numberOfBitsOfData + 7) / 8, false);
+    uint16_t pid = 0; uint8_t style = 0;
+    if (!bs.Read(pid) || !bs.Read(style)) return;
+    std::lock_guard<std::mutex> lock(g_lock);
+    if (pid == g_state.playerId) g_state.fightingStyle = style;
+}
+static void OnRpcPlayAudioStream(RPCParameters *p)
+{
+    RakNet::BitStream bs(p->input, (p->numberOfBitsOfData + 7) / 8, false);
+    std::string url; Vec3Packed pos = {0}; float radius = 0; uint8_t usePos = 0;
+    if (!ReadText8(bs, url, 255)) return;
+    bs.Read(pos.x); bs.Read(pos.y); bs.Read(pos.z); bs.Read(radius); bs.Read(usePos);
+    std::lock_guard<std::mutex> lock(g_lock);
+    g_state.audioSeq++;
+    std::snprintf(g_state.audioUrl, sizeof(g_state.audioUrl), "%s", url.c_str());
+    g_state.audioPos[0] = pos.x; g_state.audioPos[1] = pos.y; g_state.audioPos[2] = pos.z;
+    g_state.audioRadius = radius; g_state.audioUsePos = usePos;
+}
+static void OnRpcStopAudioStream(RPCParameters *)
+{
+    std::lock_guard<std::mutex> lock(g_lock);
+    g_state.audioSeq++;
+    g_state.audioUrl[0] = '\0';
+}
+static void OnRpcSpectatePlayer(RPCParameters *p)
+{
+    RakNet::BitStream bs(p->input, (p->numberOfBitsOfData + 7) / 8, false);
+    uint16_t pid = 0; uint8_t mode = 0;
+    if (!bs.Read(pid) || !bs.Read(mode)) return;
+    std::lock_guard<std::mutex> lock(g_lock);
+    g_state.spectating = 1;
+    g_state.spectateTargetId = pid;
+    g_state.spectateIsVehicle = 0;
+    g_state.spectateMode = mode;
+}
+static void OnRpcSpectateVehicle(RPCParameters *p)
+{
+    RakNet::BitStream bs(p->input, (p->numberOfBitsOfData + 7) / 8, false);
+    uint16_t vid = 0; uint8_t mode = 0;
+    if (!bs.Read(vid) || !bs.Read(mode)) return;
+    std::lock_guard<std::mutex> lock(g_lock);
+    g_state.spectating = 1;
+    g_state.spectateTargetId = vid;
+    g_state.spectateIsVehicle = 1;
+    g_state.spectateMode = mode;
+}
+static void OnRpcSetPlayerVirtualWorld(RPCParameters *p)
+{
+    RakNet::BitStream bs(p->input, (p->numberOfBitsOfData + 7) / 8, false);
+    int32_t vw = 0; if (!bs.Read(vw)) return;
+    std::lock_guard<std::mutex> lock(g_lock);
+    g_state.virtualWorld = vw;
+}
+static void OnRpcSetPlayerVelocity(RPCParameters *p)
+{
+    RakNet::BitStream bs(p->input, (p->numberOfBitsOfData + 7) / 8, false);
+    Vec3Packed v = {0};
+    if (!bs.Read(v.x) || !bs.Read(v.y) || !bs.Read(v.z)) return;
+    std::lock_guard<std::mutex> lock(g_lock);
+    g_state.applyVelocity = 1;
+    g_state.setVelocity[0] = v.x; g_state.setVelocity[1] = v.y; g_state.setVelocity[2] = v.z;
+}
+static void OnRpcSetPlayerSpecialAction(RPCParameters *p)
+{
+    RakNet::BitStream bs(p->input, (p->numberOfBitsOfData + 7) / 8, false);
+    uint8_t act = 0; if (!bs.Read(act)) return;
+    std::lock_guard<std::mutex> lock(g_lock);
+    g_state.applySpecialAction = 1;
+    g_state.specialAction = act;
+}
+static void OnRpcCreateExplosion(RPCParameters *p)
+{
+    RakNet::BitStream bs(p->input, (p->numberOfBitsOfData + 7) / 8, false);
+    Vec3Packed pos = {0}; uint32_t type = 0; float radius = 0;
+    if (!bs.Read(pos.x) || !bs.Read(pos.y) || !bs.Read(pos.z) || !bs.Read(type) || !bs.Read(radius)) return;
+    std::lock_guard<std::mutex> lock(g_lock);
+    g_state.applyExplosion = 1;
+    g_state.explosionPos[0] = pos.x; g_state.explosionPos[1] = pos.y; g_state.explosionPos[2] = pos.z;
+    g_state.explosionType = (int)type;
+    g_state.explosionRadius = radius;
+}
+static void OnRpcSetVehicleParams(RPCParameters *p)
+{
+    RakNet::BitStream bs(p->input, (p->numberOfBitsOfData + 7) / 8, false);
+    uint16_t vid = 0; uint8_t params[16];
+    if (!bs.Read(vid) || !bs.Read(reinterpret_cast<char *>(params), 16)) return;
+    std::lock_guard<std::mutex> lock(g_lock);
+    auto it = g_vehicles.find(vid);
+    if (it != g_vehicles.end()) std::memcpy(it->second.params, params, 16);
+}
+static void OnRpcShowActor(RPCParameters *p)
+{
+    RakNet::BitStream bs(p->input, (p->numberOfBitsOfData + 7) / 8, false);
+    uint16_t aid = 0; uint32_t skin = 0, custom = 0;
+    Vec3Packed pos = {0}; float angle = 0, health = 100; uint8_t invuln = 0;
+    if (!bs.Read(aid) || !bs.Read(skin) || !bs.Read(custom) ||
+        !bs.Read(pos.x) || !bs.Read(pos.y) || !bs.Read(pos.z) ||
+        !bs.Read(angle) || !bs.Read(health) || !bs.Read(invuln)) return;
+    std::lock_guard<std::mutex> lock(g_lock);
+    if (g_actors.size() >= SAMP_DL_MAX_ACTORS && g_actors.find(aid) == g_actors.end()) return;
+    SampDlActor &ac = g_actors[aid];
+    ac.active = 1; ac.actorId = aid; ac.skin = (int)skin; ac.customSkin = (int)custom;
+    ac.pos[0] = pos.x; ac.pos[1] = pos.y; ac.pos[2] = pos.z;
+    ac.headingDeg = angle; ac.health = health; ac.invulnerable = invuln; ac.dirty = 1;
+}
+static void OnRpcHideActor(RPCParameters *p)
+{
+    RakNet::BitStream bs(p->input, (p->numberOfBitsOfData + 7) / 8, false);
+    uint16_t aid = 0; if (!bs.Read(aid)) return;
+    std::lock_guard<std::mutex> lock(g_lock);
+    g_actors.erase(aid);
+}
+static void OnRpcSetActorPos(RPCParameters *p)
+{
+    RakNet::BitStream bs(p->input, (p->numberOfBitsOfData + 7) / 8, false);
+    uint16_t aid = 0; Vec3Packed pos = {0};
+    if (!bs.Read(aid) || !bs.Read(pos.x) || !bs.Read(pos.y) || !bs.Read(pos.z)) return;
+    std::lock_guard<std::mutex> lock(g_lock);
+    auto it = g_actors.find(aid);
+    if (it != g_actors.end()) {
+        it->second.pos[0] = pos.x; it->second.pos[1] = pos.y; it->second.pos[2] = pos.z;
+        it->second.dirty = 1;
+    }
+}
+static void OnRpcSetActorFacingAngle(RPCParameters *p)
+{
+    RakNet::BitStream bs(p->input, (p->numberOfBitsOfData + 7) / 8, false);
+    uint16_t aid = 0; float angle = 0;
+    if (!bs.Read(aid) || !bs.Read(angle)) return;
+    std::lock_guard<std::mutex> lock(g_lock);
+    auto it = g_actors.find(aid);
+    if (it != g_actors.end()) { it->second.headingDeg = angle; it->second.dirty = 1; }
+}
+static void OnRpcSetActorHealth(RPCParameters *p)
+{
+    RakNet::BitStream bs(p->input, (p->numberOfBitsOfData + 7) / 8, false);
+    uint16_t aid = 0; float health = 0;
+    if (!bs.Read(aid) || !bs.Read(health)) return;
+    std::lock_guard<std::mutex> lock(g_lock);
+    auto it = g_actors.find(aid);
+    if (it != g_actors.end()) it->second.health = health;
+}
+static void OnRpcSetAttachedObject(RPCParameters *p)
+{
+    RakNet::BitStream bs(p->input, (p->numberOfBitsOfData + 7) / 8, false);
+    uint16_t pid = 0; int32_t slot = 0; bool create = false;
+    if (!bs.Read(pid) || !bs.Read(slot) || !bs.Read(create)) return;
+    std::lock_guard<std::mutex> lock(g_lock);
+    int key = (int)pid * 10 + slot;
+    if (!create) { g_attached.erase(key); return; }
+    int32_t model = 0, bone = 0;
+    Vec3Packed off = {0}, rot = {0}, scale = {0};
+    uint32_t c1 = 0, c2 = 0;
+    if (!bs.Read(model) || !bs.Read(bone) ||
+        !bs.Read(off.x) || !bs.Read(off.y) || !bs.Read(off.z) ||
+        !bs.Read(rot.x) || !bs.Read(rot.y) || !bs.Read(rot.z) ||
+        !bs.Read(scale.x) || !bs.Read(scale.y) || !bs.Read(scale.z) ||
+        !bs.Read(c1) || !bs.Read(c2)) return;
+    SampDlAttachedObject &ao = g_attached[key];
+    ao.active = 1; ao.playerId = pid; ao.slot = slot; ao.model = model; ao.bone = bone;
+    ao.offset[0] = off.x; ao.offset[1] = off.y; ao.offset[2] = off.z;
+    ao.rot[0] = rot.x; ao.rot[1] = rot.y; ao.rot[2] = rot.z;
+    ao.scale[0] = scale.x; ao.scale[1] = scale.y; ao.scale[2] = scale.z;
+    ao.color1 = c1; ao.color2 = c2;
+}
+static void OnRpcSelectTextDraw(RPCParameters *p)
+{
+    RakNet::BitStream bs(p->input, (p->numberOfBitsOfData + 7) / 8, false);
+    bool enable = false; uint32_t col = 0;
+    if (!bs.Read(enable)) return;
+    bs.Read(col);
+    std::lock_guard<std::mutex> lock(g_lock);
+    g_state.selectTextDraw = enable ? 1 : 0;
+    g_state.selectTextDrawColor = col;
 }
 
 static void OnRpcConnectionRejected(RPCParameters *p)
@@ -2049,6 +2343,30 @@ static void NetThreadMain()
     RegisterRpc(RPC_ScrCustomModelsReset, OnRpcCustomModelsReset);
     RegisterRpc(RPC_ScrModelFile, OnRpcModelFile);
     RegisterRpc(RPC_ScrModelsFinished, OnRpcModelsFinished);
+    RegisterRpc(RPC_ScrShowGangZone, OnRpcShowGangZone);
+    RegisterRpc(RPC_ScrHideGangZone, OnRpcHideGangZone);
+    RegisterRpc(RPC_ScrFlashGangZone, OnRpcFlashGangZone);
+    RegisterRpc(RPC_ScrStopFlashGangZone, OnRpcStopFlashGangZone);
+    RegisterRpc(RPC_ScrSetPlayerMapIcon, OnRpcSetPlayerMapIcon);
+    RegisterRpc(RPC_ScrRemovePlayerMapIcon, OnRpcRemovePlayerMapIcon);
+    RegisterRpc(RPC_ScrSetPlayerWantedLevel, OnRpcSetPlayerWantedLevel);
+    RegisterRpc(RPC_ScrSetPlayerFightingStyle, OnRpcSetPlayerFightingStyle);
+    RegisterRpc(RPC_ScrPlayAudioStream, OnRpcPlayAudioStream);
+    RegisterRpc(RPC_ScrStopAudioStream, OnRpcStopAudioStream);
+    RegisterRpc(RPC_ScrPlayerSpectatePlayer, OnRpcSpectatePlayer);
+    RegisterRpc(RPC_ScrPlayerSpectateVehicle, OnRpcSpectateVehicle);
+    RegisterRpc(RPC_ScrSetPlayerVirtualWorld, OnRpcSetPlayerVirtualWorld);
+    RegisterRpc(RPC_ScrSetPlayerVelocity, OnRpcSetPlayerVelocity);
+    RegisterRpc(RPC_ScrSetPlayerSpecialAction, OnRpcSetPlayerSpecialAction);
+    RegisterRpc(RPC_ScrCreateExplosion, OnRpcCreateExplosion);
+    RegisterRpc(RPC_ScrSetVehicleParams, OnRpcSetVehicleParams);
+    RegisterRpc(RPC_ScrShowActor, OnRpcShowActor);
+    RegisterRpc(RPC_ScrHideActor, OnRpcHideActor);
+    RegisterRpc(RPC_ScrSetActorPos, OnRpcSetActorPos);
+    RegisterRpc(RPC_ScrSetActorFacingAngle, OnRpcSetActorFacingAngle);
+    RegisterRpc(RPC_ScrSetActorHealth, OnRpcSetActorHealth);
+    RegisterRpc(RPC_ScrSetPlayerAttachedObject, OnRpcSetAttachedObject);
+    RegisterRpc(RPC_OnPlayerSelectTextDraw, OnRpcSelectTextDraw);
 
     g_client->SetPassword(g_pass.c_str());
     g_client->StartOccasionalPing();
@@ -2145,6 +2463,7 @@ extern "C" void SampDlStart(const char *host, int port, const char *nick, const 
         g_players.clear(); g_vehicles.clear(); g_objects.clear();
         g_pickups.clear(); g_labels.clear(); g_textDraws.clear();
         g_customModels.clear(); g_removeBuildings.clear();
+        g_gangZones.clear(); g_mapIcons.clear(); g_actors.clear(); g_attached.clear(); g_killExpireMs.clear();
         std::memset(&g_checkpoint, 0, sizeof(g_checkpoint));
         std::memset(&g_raceCheckpoint, 0, sizeof(g_raceCheckpoint));
         CloseDirectDlLocked(false);
@@ -2180,6 +2499,11 @@ extern "C" void SampDlPoll(SampDlState *out)
         out->chatColors[i] = g_chat[i].color;
         std::snprintf(out->chatLines[i], SAMP_DL_CHAT_LINE_LEN, "%s", g_chat[i].text.c_str());
     }
+    uint32_t nowMs = NowMs();
+    while (!g_kills.empty() && !g_killExpireMs.empty() && nowMs >= g_killExpireMs.back()) {
+        g_kills.pop_back();
+        g_killExpireMs.pop_back();
+    }
     out->killCount = static_cast<int>(g_kills.size());
     for (int i = 0; i < out->killCount; i++)
         out->kills[i] = g_kills[i];
@@ -2193,6 +2517,7 @@ extern "C" void SampDlPoll(SampDlState *out)
     g_state.applyMoneySet = 0; g_state.applyMoneyDelta = 0; g_state.moneyDelta = 0;
     g_state.applyResetWeapons = 0; g_state.giveWeaponCount = 0;
     g_state.applyArmedWeapon = 0; g_state.applyPutVehicle = 0; g_state.applyRemoveVehicle = 0;
+    g_state.applyVelocity = 0; g_state.applySpecialAction = 0; g_state.applyExplosion = 0;
 }
 
 extern "C" void SampDlPollRemotePlayers(SampDlRemotePlayer *out, int maxCount, int *outCount)
@@ -2504,4 +2829,54 @@ extern "C" void SampDlSendPickupPickup(int pickupId)
 {
     OutMsg m; m.kind = OutMsg::PICKUP_PICKUP; m.a = pickupId;
     QueueOut(std::move(m));
+}
+
+extern "C" void SampDlPollGangZones(SampDlGangZone *out, int maxCount, int *outCount)
+{
+    if (outCount) *outCount = 0;
+    if (!out || maxCount <= 0) return;
+    std::lock_guard<std::mutex> lock(g_lock);
+    int n = 0;
+    for (const auto &kv : g_gangZones) {
+        if (n >= maxCount) break;
+        out[n++] = kv.second;
+    }
+    if (outCount) *outCount = n;
+}
+extern "C" void SampDlPollMapIcons(SampDlMapIcon *out, int maxCount, int *outCount)
+{
+    if (outCount) *outCount = 0;
+    if (!out || maxCount <= 0) return;
+    std::lock_guard<std::mutex> lock(g_lock);
+    int n = 0;
+    for (const auto &kv : g_mapIcons) {
+        if (n >= maxCount) break;
+        out[n++] = kv.second;
+    }
+    if (outCount) *outCount = n;
+}
+extern "C" void SampDlPollActors(SampDlActor *out, int maxCount, int *outCount)
+{
+    if (outCount) *outCount = 0;
+    if (!out || maxCount <= 0) return;
+    std::lock_guard<std::mutex> lock(g_lock);
+    int n = 0;
+    for (auto &kv : g_actors) {
+        if (n >= maxCount) break;
+        out[n++] = kv.second;
+        kv.second.dirty = 0;
+    }
+    if (outCount) *outCount = n;
+}
+extern "C" void SampDlPollAttachedObjects(SampDlAttachedObject *out, int maxCount, int *outCount)
+{
+    if (outCount) *outCount = 0;
+    if (!out || maxCount <= 0) return;
+    std::lock_guard<std::mutex> lock(g_lock);
+    int n = 0;
+    for (const auto &kv : g_attached) {
+        if (n >= maxCount) break;
+        out[n++] = kv.second;
+    }
+    if (outCount) *outCount = n;
 }

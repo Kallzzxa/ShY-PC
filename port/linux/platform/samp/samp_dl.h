@@ -20,6 +20,10 @@ extern "C" {
 #define SAMP_DL_MAX_KILLFEED 5
 #define SAMP_DL_MAX_CUSTOM_MODELS 512
 #define SAMP_DL_MAX_REMOVE_BUILDINGS 512
+#define SAMP_DL_MAX_GANGZONES 1024
+#define SAMP_DL_MAX_MAP_ICONS 100
+#define SAMP_DL_MAX_ACTORS 1000
+#define SAMP_DL_MAX_ATTACHED_OBJECTS 10
 #define SAMP_DL_NAME_LEN 28
 
 enum SampDlConnState {
@@ -69,6 +73,14 @@ typedef struct SampDlRemoteVehicle {
     int color1;
     int color2;
     int dirtyPos;
+    uint8_t params[16];
+    uint32_t doorDamage;
+    uint32_t panelDamage;
+    uint8_t lightDamage;
+    uint8_t tireDamage;
+    uint8_t mods[14];
+    uint8_t paintjob;
+    int interior;
 } SampDlRemoteVehicle;
 
 typedef struct SampDlObject {
@@ -128,8 +140,54 @@ typedef struct SampDlLabel {
     uint32_t color;
     float pos[3];
     float drawDist;
+    int testLOS;
+    int attachedPlayerId;
+    int attachedVehicleId;
     char text[256];
 } SampDlLabel;
+
+typedef struct SampDlGangZone {
+    int active;
+    int zoneId;
+    float minX, minY, maxX, maxY;
+    uint32_t color;
+    int flashing;
+    uint32_t flashColor;
+} SampDlGangZone;
+
+typedef struct SampDlMapIcon {
+    int active;
+    int slot;
+    float pos[3];
+    int markerType;
+    uint32_t color;
+    int style;
+} SampDlMapIcon;
+
+typedef struct SampDlActor {
+    int active;
+    int actorId;
+    int skin;
+    int customSkin;
+    float pos[3];
+    float headingDeg;
+    float health;
+    int invulnerable;
+    int dirty;
+} SampDlActor;
+
+typedef struct SampDlAttachedObject {
+    int active;
+    int playerId;
+    int slot;
+    int model;
+    int bone;
+    float offset[3];
+    float rot[3];
+    float scale[3];
+    uint32_t color1;
+    uint32_t color2;
+} SampDlAttachedObject;
 
 typedef struct SampDlTextDraw {
     int active;
@@ -142,6 +200,14 @@ typedef struct SampDlTextDraw {
     uint32_t bgColor;
     uint8_t flags;
     uint8_t style;
+    uint8_t selectable;
+    uint8_t shadow;
+    uint8_t outline;
+    int modelId;
+    float modelRot[3];
+    float modelZoom;
+    int modelColor1;
+    int modelColor2;
     char text[256];
 } SampDlTextDraw;
 
@@ -251,6 +317,27 @@ typedef struct SampDlState {
     int putVehicleId;
     int putVehicleSeat;
     int applyRemoveVehicle;
+    int wantedLevel;
+    int fightingStyle;
+    int virtualWorld;
+    int applyVelocity;
+    float setVelocity[3];
+    int applySpecialAction;
+    int specialAction;
+    int spectateTargetId;
+    int spectateIsVehicle;
+    int spectateMode;
+    int applyExplosion;
+    float explosionPos[3];
+    int explosionType;
+    float explosionRadius;
+    int audioSeq;
+    char audioUrl[256];
+    float audioPos[3];
+    float audioRadius;
+    int audioUsePos;
+    int selectTextDraw;
+    uint32_t selectTextDrawColor;
 
     int modelsTotal;
     int modelsDone;
@@ -285,6 +372,10 @@ void SampDlPollCustomModels(SampDlCustomModel *out, int maxCount, int *outCount)
 void SampDlPollLabels(SampDlLabel *out, int maxCount, int *outCount);
 void SampDlPollTextDraws(SampDlTextDraw *out, int maxCount, int *outCount);
 void SampDlPollScoreboard(SampDlScoreEntry *out, int maxCount, int *outCount);
+void SampDlPollGangZones(SampDlGangZone *out, int maxCount, int *outCount);
+void SampDlPollMapIcons(SampDlMapIcon *out, int maxCount, int *outCount);
+void SampDlPollActors(SampDlActor *out, int maxCount, int *outCount);
+void SampDlPollAttachedObjects(SampDlAttachedObject *out, int maxCount, int *outCount);
 int SampDlPollDialog(SampDlDialog *out);
 int SampDlPollDownloadTask(SampDlDownloadTask *out);
 void SampDlCompleteDownloadTask(int seq, int success);
