@@ -94,7 +94,7 @@ static char s_overlayText[8192];
 static char s_dlStatusText[256];
 static char s_dlTaskText[1200];
 static char s_killfeedText[1024];
-static char s_textDrawText[32768];
+static char s_textDrawText[262144];
 
 struct CustomModelSlot {
     int used;
@@ -1124,7 +1124,7 @@ static void UpdateUiBuffers(const SampDlState &st)
     static SampDlTextDraw tds[SAMP_DL_MAX_TEXTDRAWS];
     int tdCount = 0;
     SampDlPollTextDraws(tds, SAMP_DL_MAX_TEXTDRAWS, &tdCount);
-    static char tdBuf[32768];
+    static char tdBuf[262144];
     int tn = 0; tdBuf[0] = '\0';
     for (int i = 0; i < tdCount && tn < (int)sizeof(tdBuf) - 256; i++) {
         unsigned int rgb = (tds[i].letterColor >> 8) & 0xFFFFFFu;

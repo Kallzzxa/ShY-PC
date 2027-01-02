@@ -326,7 +326,7 @@ JNIEXPORT jstring JNICALL Java_mu_alma_gtasa_port_GameActivity_nativeSampKillfee
 
 JNIEXPORT jstring JNICALL Java_mu_alma_gtasa_port_GameActivity_nativeSampTextDraws(JNIEnv *env, jclass clazz)
 {
-    static char text[32768];
+    static char text[262144];
     (void)clazz;
     PortSampTextDraws(text, sizeof(text));
     return (*env)->NewStringUTF(env, text);
